@@ -1,0 +1,48 @@
+{
+  "name": "@dsh-bunny/bundle",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Aggregated DeepSeek Harness bundle mounting the full dsh-bunny plugin suite.",
+  "license": "MIT",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "dist",
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": ">=0.4.0-alpha.1 <0.5.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test test/*.test.mjs",
+    "prepare": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@dsh-bunny/state": "workspace:*",
+    "@dsh-bunny/guard": "workspace:*",
+    "@dsh-bunny/steward": "workspace:*",
+    "@dsh-bunny/verifier": "workspace:*",
+    "@dsh-bunny/hive": "workspace:*"
+  },
+  "devDependencies": {
+    "@dsh-bunny/test-utils": "workspace:*"
+  }
+}

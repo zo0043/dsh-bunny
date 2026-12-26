@@ -1,0 +1,27 @@
+# Baseline zero-key headless overlay for Layer 2 E2E tests.
+# Keeps headless-startup and headless-runner active, disables live DeepSeek providers,
+# selects mock/mock as the default model, and mounts scripted-mock-llm + mock-mcp-tool.
+
+- id: llm-deepseek
+  disabled: true
+
+- id: agent-default-model
+  config:
+    provider: mock
+    model: mock
+
+# Isolate web search/fetch from any DEEPSEEK_API_KEY in the host environment.
+- id: web-deepseek-api
+  config:
+    searchApiKeyEnv: DSH_BUNNY_E2E_UNUSED_SEARCH_KEY
+    fetchApiKeyEnv: DSH_BUNNY_E2E_UNUSED_FETCH_KEY
+
+- id: web-search-deepseek
+  config:
+    apiKeyEnv: DSH_BUNNY_E2E_UNUSED_SEARCH_KEY
+
+- insert:
+    - id: scripted-mock-llm
+      name: ./fixtures/scripted-llm.mjs
+    - id: mock-mcp-tool
+      name: ./fixtures/mock-mcp-tool.mjs

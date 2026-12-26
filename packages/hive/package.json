@@ -1,0 +1,43 @@
+{
+  "name": "@dsh-bunny/hive",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Agent Hive rooms (split-work & think-independently), per-seat isolation, and unified child approval relay for DeepSeek Harness.",
+  "license": "MIT",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": ">=0.4.0-alpha.1 <0.5.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test test/*.test.mjs",
+    "prepare": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.20.1",
+    "zod": "^4.0.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@dsh-bunny/guard": "^0.1.0"
+  },
+  "devDependencies": {
+    "@dsh-bunny/guard": "workspace:*",
+    "@dsh-bunny/test-utils": "workspace:*"
+  }
+}

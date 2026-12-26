@@ -1,0 +1,36 @@
+{
+  "name": "@dsh-bunny/test-utils",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Layer 1 mock Cordis context, in-memory storageDomain, and DSH 0.4.0 service test doubles for dsh-bunny.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./dsh-types": {
+      "types": "./dist/dsh-types.d.ts",
+      "default": "./dist/dsh-types.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test test/*.test.mjs",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "zod": "^4.0.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.2.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  }
+}

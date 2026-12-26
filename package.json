@@ -1,0 +1,25 @@
+{
+  "name": "dsh-bunny-root",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "dsh-bunny — Cordis plugin suite for DeepSeek Harness (work ledger, 0.6E soft compaction, always-on steward, 2-step verifier, safety guard, and agent hive).",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "check": "pnpm -r check",
+    "test": "pnpm -r test",
+    "clean": "pnpm -r --if-present clean"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@deepseek-ai/cosmokit": "^1.10.1",
+    "@deepseek-ai/schemastery": "^3.20.1",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.9.3",
+    "zod": "^4.0.0"
+  }
+}

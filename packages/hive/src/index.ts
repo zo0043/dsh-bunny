@@ -1,0 +1,1449 @@
+/**
+ * `@dsh-bunny/hive` — Agent Hive Rooms (`split-work` & `think-independently`),
+ * Per-Seat Tool / WriteScope / SandboxPolicy Permissions, and Unified Child Approval
+ * Relay (overcoming DSH's `approvalPolicy: 'never'` delegation wall).
+ *
+ * @module @dsh-bunny/hive
+ */
+
+import { randomUUID } from 'node:crypto'
+import path from 'node:path'
+import { ConfigSchema, readConfig } from './config.js'
+import { bunnyHiveDomainSpec, type BunnyHiveDomain } from './domain.js'
+import {
+  BUILTIN_DELEGATION_TOOLS,
+  extractOutputText,
+  extractTargetPaths,
+  findOverlappingWriteScopes,
+  isFileModifyingTool,
+  isPathWithinScope,
+  matchesAnyToolPattern,
+  normalizeAbsolutePath,
+  sanitizeIndependentThinkAllowlist,
+  sanitizeSplitWorkAllowlist,
+  sanitizeSubagentName,
+  toWorkspaceRelativeScopes,
+  truncateArgumentsPreview,
+} from './scope-utils.js'
+import {
+  createHiveRoomStatusTool,
+  createHiveSeatApproveTool,
+  createHiveSplitWorkTool,
+  createHiveThinkIndependentlyTool,
+} from './tools.js'
+import type {
+  AgentLike,
+  AgentRegistryLike,
+  ApprovalDecision,
+  ApprovalTicket,
+  ApprovalTicketStatus,
+  BunnyHiveService,
+  ConfigInput,
+  HiveContextLike,
+  HiveRoomMode,
+  HiveRoomRecord,
+  ImServiceLike,
+  PreToolDecision,
+  ResolvedConfig,
+  SeatApproveRequest,
+  SeatApproveResponse,
+  SeatBinding,
+  SeatSpec,
+  SeatStatus,
+  SessionLike,
+  SplitWorkRequest,
+  SplitWorkResponse,
+  SplitWorkSeatResult,
+  SubagentActivationLike,
+  SubagentResultLike,
+  SubagentRunInfoLike,
+  TeamServiceLike,
+  ThinkIndependentlyRequest,
+  ThinkIndependentlyResponse,
+  ThinkPerspectiveResult,
+  ToolExecution,
+} from './types.js'
+
+export const name = 'bunny-hive'
+
+export const inject = [
+  'subagents',
+  'tools',
+  'sandboxPolicy',
+  'sessions',
+  'bunnyGuard',
+  'storageDomain',
+]
+
+export const Config = ConfigSchema
+
+interface ApprovalOutcome {
+  readonly approved: boolean
+  readonly status: Exclude<ApprovalTicketStatus, 'pending'>
+  readonly reason?: string
+}
+
+interface PendingApprovalEntry {
+  readonly ticket: ApprovalTicket
+  readonly resolve: (outcome: ApprovalOutcome) => void
+  readonly cleanup: () => void
+}
+
+function mapStopReasonToSeatStatus(stopReason: string): SeatStatus {
+  if (stopReason === 'completed') return 'completed'
+  if (stopReason === 'aborted') return 'aborted'
+  return 'error'
+}
+
+function buildSplitWorkPrompt(
+  roomName: string,
+  seatId: string,
+  prompt: string,
+  writeScopes: readonly string[],
+  allowedTools: readonly string[] | undefined,
+  approvalRequiredTools: readonly string[],
+): string {
+  const lines: string[] = [
+    `[Hive split-work room="${roomName}" seat="${seatId}"]`,
+    prompt.trim(),
+  ]
+  if (writeScopes.length > 0) {
+    lines.push(`Authorized write_scopes (writes outside these paths are blocked): ${writeScopes.join(', ')}`)
+  }
+  if (allowedTools !== undefined) {
+    lines.push(`Allowed tools for this seat: ${allowedTools.join(', ')}`)
+  }
+  if (approvalRequiredTools.length > 0) {
+    lines.push(`Tools requiring Lead/human approval relay: ${approvalRequiredTools.join(', ')}`)
+  }
+  return lines.join('\n\n')
+}
+
+function buildThinkIndependentlyPrompt(
+  roomName: string,
+  topic: string,
+  seatId: string,
+  angle: string,
+  extraPrompt: string | undefined,
+): string {
+  const lines: string[] = [
+    `[Hive think-independently room="${roomName}" seat="${seatId}" angle="${angle}"]`,
+    `Topic: ${topic}`,
+    `Assigned Perspective / Angle: ${angle}`,
+    'Instructions: Analyze the topic independently from your assigned angle using read-only tools only. Do not modify files, do not assume or coordinate with other seats, and present your concise independent conclusion and supporting evidence.',
+  ]
+  if (extraPrompt && extraPrompt.trim().length > 0) {
+    lines.push(`Additional perspective guidance: ${extraPrompt.trim()}`)
+  }
+  return lines.join('\n\n')
+}
+
+function buildLeadApprovalSteerText(ticket: ApprovalTicket, roomName: string): string {
+  const reasonLine = ticket.requestReason ? `\nRequest context: ${ticket.requestReason}` : ''
+  return (
+    `[Hive Child Approval Required] Room "${roomName}" (${ticket.roomId}), seat "${ticket.seatId}" `
+    + `(session ${ticket.childSessionId}) is suspended awaiting approval to call tool "${ticket.toolName}".`
+    + `\nTicket ID: ${ticket.ticketId}`
+    + `\nArguments preview: ${ticket.argumentsPreview}`
+    + reasonLine
+    + `\nRespond by calling hive_seat_approve({ ticket_id: "${ticket.ticketId}", decision: "allow-once" | "deny", reason?: "..." }).`
+  )
+}
+
+function safeResolveCwd(agent: AgentLike | undefined, ctx: HiveContextLike): string {
+  const candidate = agent?.session.header.cwd ?? ctx.sandboxPolicy.workspaceRoot
+  if (typeof candidate === 'string' && path.isAbsolute(candidate) && !candidate.includes('\0')) {
+    return candidate
+  }
+  return process.cwd()
+}
+
+export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Promise<void> {
+  const logger = ctx.logger.extend ? ctx.logger.extend('bunny-hive') : ctx.logger
+  const domain: BunnyHiveDomain = await ctx.storageDomain.open(bunnyHiveDomainSpec)
+  const roomsTable = domain.table('rooms')
+
+  let closed = false
+
+  /** Fast sessionId -> SeatBinding index (hydrated from persisted rooms and updated live). */
+  const seatBySessionId = new Map<string, SeatBinding>()
+  /** Live Lead agent refs captured when rooms are created (fallback when `ctx.get('agents')` is absent). */
+  const leadAgentBySessionId = new Map<string, AgentLike>()
+  /** Active suspended approval relay entries keyed by `ticketId`. */
+  const pendingApprovals = new Map<string, PendingApprovalEntry>()
+  /** `ticketId -> roomId` index for O(1) lookup across persisted rooms. */
+  const ticketRoomIndex = new Map<string, string>()
+  /** Per-session disposers for `sandboxPolicy.registerWritableRoot`. */
+  const writableRootDisposers = new Map<string, Array<() => void>>()
+  /** Track sessions that have already received runtime tool restrictions (idempotent across agent/created & subagent/start). */
+  const restrictedSessions = new WeakSet<SessionLike>()
+  /** Track sessions that have already received sandbox writable roots (idempotent across agent/created, subagent/start, session/created). */
+  const rootedSessions = new WeakSet<SessionLike>()
+
+  const getCfg = (): ResolvedConfig => readConfig(config)
+
+  // Hydrate indexes from persisted rooms (supports resume/restart).
+  for (const [, room] of roomsTable.entries()) {
+    for (const seat of room.seats) {
+      seatBySessionId.set(seat.childSessionId, {
+        roomId: room.roomId,
+        roomName: room.roomName,
+        leadSessionId: room.leadSessionId,
+        mode: room.mode,
+        seat,
+      })
+    }
+    for (const ticket of room.pendingApprovals) {
+      ticketRoomIndex.set(ticket.ticketId, room.roomId)
+    }
+  }
+
+  const disposeSessionWritableRoots = (sessionId: string): void => {
+    const disposers = writableRootDisposers.get(sessionId)
+    if (!disposers) return
+    writableRootDisposers.delete(sessionId)
+    for (const dispose of disposers) {
+      try {
+        dispose()
+      } catch (err) {
+        logger.debug('bunny-hive: writable root disposer failed for session %s: %s', sessionId, String(err))
+      }
+    }
+  }
+
+  ctx.effect(() => () => {
+    closed = true
+    for (const [ticketId, entry] of [...pendingApprovals.entries()]) {
+      pendingApprovals.delete(ticketId)
+      entry.cleanup()
+      entry.resolve({
+        approved: false,
+        status: 'cancelled',
+        reason: 'Hive plugin disposed while awaiting child seat approval',
+      })
+    }
+    for (const sessionId of [...writableRootDisposers.keys()]) {
+      disposeSessionWritableRoots(sessionId)
+    }
+    return domain.close()
+  }, 'bunny-hive:lifecycle')
+
+  // -------------------------------------------------------------------------
+  // Seat Lookup & Runtime Permission Binding
+  // -------------------------------------------------------------------------
+
+  const findSeatBinding = (sessionId: string): SeatBinding | undefined => {
+    const cached = seatBySessionId.get(sessionId)
+    if (cached !== undefined) return cached
+    for (const [, room] of roomsTable.entries()) {
+      const seat = room.seats.find(s => s.childSessionId === sessionId)
+      if (seat !== undefined) {
+        const binding: SeatBinding = {
+          roomId: room.roomId,
+          roomName: room.roomName,
+          leadSessionId: room.leadSessionId,
+          mode: room.mode,
+          seat,
+        }
+        seatBySessionId.set(sessionId, binding)
+        return binding
+      }
+    }
+    return undefined
+  }
+
+  const registerSeatWritableRoots = (session: SessionLike, binding: SeatBinding): void => {
+    if (binding.mode !== 'split-work') return
+    if (binding.seat.writeScopes.length === 0) return
+    if (rootedSessions.has(session)) return
+    rootedSessions.add(session)
+
+    const disposers: Array<() => void> = []
+    for (const root of binding.seat.writeScopes) {
+      if (!path.isAbsolute(root) || root.includes('\0')) continue
+      try {
+        const dispose = ctx.sandboxPolicy.registerWritableRoot(session, root)
+        disposers.push(dispose)
+      } catch (err) {
+        logger.warn(
+          'bunny-hive: failed to register writable root %s for seat %s (%s): %s',
+          root,
+          binding.seat.seatId,
+          session.id,
+          String(err),
+        )
+      }
+    }
+    if (disposers.length > 0) {
+      const existing = writableRootDisposers.get(session.id) ?? []
+      writableRootDisposers.set(session.id, [...existing, ...disposers])
+    }
+  }
+
+  const getRestrictableToolNames = (agent: AgentLike): Set<string> => {
+    const known = new Set<string>()
+    try {
+      for (const def of ctx.tools.getAll()) known.add(def.name)
+    } catch { /* ignore */ }
+    try {
+      for (const def of ctx.tools.getAll(agent)) known.add(def.name)
+    } catch { /* ignore */ }
+    known.delete('run_code')
+    return known
+  }
+
+  const applySeatToolRestriction = (agent: AgentLike, binding: SeatBinding): void => {
+    if (restrictedSessions.has(agent.session)) return
+    const scopedTools = agent.ctx?.tools
+    if (!scopedTools || typeof scopedTools.restrict !== 'function') return
+    restrictedSessions.add(agent.session)
+
+    try {
+      const restrictable = getRestrictableToolNames(agent)
+      if (binding.mode === 'think-independently') {
+        const allow = binding.seat.allowedTools ?? sanitizeIndependentThinkAllowlist(
+          getCfg().independentThinkToolAllowlist,
+          ctx.bunnyGuard,
+        )
+        const effectiveAllow = allow.filter(toolName => toolName !== 'run_code' && restrictable.has(toolName))
+        scopedTools.restrict({ allow: effectiveAllow })
+      } else if (binding.seat.allowedTools !== undefined) {
+        const allow = sanitizeSplitWorkAllowlist(binding.seat.allowedTools, ctx.bunnyGuard)
+        const effectiveAllow = allow.filter(toolName => toolName !== 'run_code' && restrictable.has(toolName))
+        scopedTools.restrict({ allow: effectiveAllow })
+      } else {
+        const effectiveDeny = BUILTIN_DELEGATION_TOOLS.filter(toolName => toolName !== 'run_code')
+        scopedTools.restrict({ deny: effectiveDeny })
+      }
+    } catch (err) {
+      logger.warn(
+        'bunny-hive: failed to restrict tools on seat %s (%s): %s',
+        binding.seat.seatId,
+        agent.session.id,
+        String(err),
+      )
+    }
+  }
+
+  // Monotonic `tools.guard` backstop enforcing per-seat tool allowlists even for tools registered after seat creation.
+  const disposeSeatToolGuard = ctx.tools.guard((exec) => {
+    const sessionId = exec.agent?.session?.id
+    if (!sessionId) return undefined
+    const binding = findSeatBinding(sessionId)
+    if (!binding) return undefined
+
+    if (binding.mode === 'think-independently') {
+      const allowed = binding.seat.allowedTools ?? sanitizeIndependentThinkAllowlist(
+        getCfg().independentThinkToolAllowlist,
+        ctx.bunnyGuard,
+      )
+      if (!allowed.includes(exec.name)) {
+        return {
+          reason: `Hive think-independently seat "${binding.seat.seatId}" in room "${binding.roomId}" is not allowed to invoke tool "${exec.name}" (allowed: [${allowed.join(', ')}]).`,
+          info: {
+            name: 'BunnyHiveError',
+            code: 'BUNNY_SEAT_TOOL_DENIED',
+          },
+        }
+      }
+      return undefined
+    }
+
+    if (binding.seat.allowedTools !== undefined && !binding.seat.allowedTools.includes(exec.name)) {
+      return {
+        reason: `Hive split-work seat "${binding.seat.seatId}" in room "${binding.roomId}" is not allowed to invoke tool "${exec.name}" (allowed: [${binding.seat.allowedTools.join(', ')}]).`,
+        info: {
+          name: 'BunnyHiveError',
+          code: 'BUNNY_SEAT_TOOL_DENIED',
+        },
+      }
+    }
+    return undefined
+  })
+  ctx.effect(() => disposeSeatToolGuard, 'bunny-hive:seat-tool-guard')
+
+  const bindSeatToAgent = (agent: AgentLike, binding: SeatBinding): void => {
+    applySeatToolRestriction(agent, binding)
+    registerSeatWritableRoots(agent.session, binding)
+  }
+
+  // Bind permissions as soon as the child agent is created (before its very first step).
+  ctx.on('agent/created', (payload: { agent?: AgentLike } | AgentLike) => {
+    const agent = payload && 'agent' in payload && payload.agent ? payload.agent : (payload as AgentLike | undefined)
+    if (!agent?.session?.id) return
+    const binding = findSeatBinding(agent.session.id)
+    if (binding === undefined) return
+    bindSeatToAgent(agent, binding)
+  })
+
+  // Also observe `subagent/start` for backends that bind after agent creation or omit agent/created.
+  ctx.on('subagent/start', (info: SubagentRunInfoLike) => {
+    if (!info?.id) return
+    const binding = findSeatBinding(info.id)
+    if (binding === undefined) return
+    const agent = ctx.get<AgentRegistryLike>('agents')?.get(info.id)
+    if (agent) {
+      bindSeatToAgent(agent, binding)
+      return
+    }
+    const session = ctx.sessions.get(info.id)
+    if (session) {
+      registerSeatWritableRoots(session, binding)
+    }
+  })
+
+  // Re-bind runtime sandbox writable roots on session resume (`session/created`).
+  ctx.on('session/created', (payload: SessionLike | { session?: SessionLike }) => {
+    const session = payload && 'session' in payload && payload.session
+      ? payload.session
+      : (payload as SessionLike | undefined)
+    if (!session?.id) return
+    const binding = findSeatBinding(session.id)
+    if (binding === undefined) return
+    registerSeatWritableRoots(session, binding)
+  })
+
+  // Clean up runtime writable root grants when child agents/sessions dispose.
+  ctx.on('agent/disposed', (payload: { agent?: AgentLike } | AgentLike) => {
+    const agent = payload && 'agent' in payload && payload.agent ? payload.agent : (payload as AgentLike | undefined)
+    const id = agent?.session?.id ?? agent?.id
+    if (id) {
+      disposeSessionWritableRoots(id)
+      leadAgentBySessionId.delete(id)
+    }
+  })
+
+  ctx.on('session/disposed', (payload: SessionLike | { session?: SessionLike }) => {
+    const session = payload && 'session' in payload && payload.session
+      ? payload.session
+      : (payload as SessionLike | undefined)
+    if (session?.id) {
+      disposeSessionWritableRoots(session.id)
+      leadAgentBySessionId.delete(session.id)
+    }
+  })
+
+  // -------------------------------------------------------------------------
+  // Write-Scope Enforcement Helper (Shared by Pre-Execute & BunnyGuard Hook)
+  // -------------------------------------------------------------------------
+
+  const evaluateWriteScopePolicy = (
+    exec: Readonly<ToolExecution>,
+    binding: SeatBinding,
+    cfg: ResolvedConfig,
+  ): { readonly reason: string; readonly code: 'BUNNY_SEAT_WRITE_SCOPE_DENIED' } | undefined => {
+    if (!cfg.enforceSeatWriteScope) return undefined
+    if (!isFileModifyingTool(exec.name)) return undefined
+
+    if (binding.mode === 'think-independently') {
+      return {
+        reason: `Hive think-independently seat "${binding.seat.seatId}" in room "${binding.roomId}" is strictly read-only and cannot invoke file-modifying tool "${exec.name}".`,
+        code: 'BUNNY_SEAT_WRITE_SCOPE_DENIED',
+      }
+    }
+
+    if (binding.seat.writeScopes.length === 0) {
+      return undefined
+    }
+
+    const baseCwd = safeResolveCwd(exec.agent, ctx)
+    const rawTargets = extractTargetPaths(exec.name, exec.arguments)
+    for (const rawTarget of rawTargets) {
+      if (rawTarget.includes('\0')) {
+        return {
+          reason: `Hive seat "${binding.seat.seatId}" in room "${binding.roomId}" attempted to modify an invalid path containing NUL bytes.`,
+          code: 'BUNNY_SEAT_WRITE_SCOPE_DENIED',
+        }
+      }
+      const resolvedTarget = normalizeAbsolutePath(rawTarget, baseCwd)
+      const allowed = binding.seat.writeScopes.some(scope => isPathWithinScope(resolvedTarget, scope))
+      if (!allowed) {
+        return {
+          reason: `Hive seat "${binding.seat.seatId}" in room "${binding.roomId}" cannot modify "${resolvedTarget}" via "${exec.name}": path is outside authorized write_scopes [${binding.seat.writeScopes.join(', ')}].`,
+          code: 'BUNNY_SEAT_WRITE_SCOPE_DENIED',
+        }
+      }
+    }
+    return undefined
+  }
+
+  // Register defense-in-depth seat policy hook on `@dsh-bunny/guard`.
+  const disposeGuardSeatHook = ctx.bunnyGuard.registerSeatPolicyHook((exec) => {
+    const sessionId = exec.agent?.session?.id
+    if (!sessionId) return undefined
+    const binding = findSeatBinding(sessionId)
+    if (!binding) return undefined
+    const violation = evaluateWriteScopePolicy(exec, binding, getCfg())
+    if (violation) {
+      return {
+        kind: 'deny',
+        reason: violation.reason,
+        code: violation.code,
+      }
+    }
+    return undefined
+  })
+  ctx.effect(() => disposeGuardSeatHook, 'bunny-hive:guard-seat-hook')
+
+  // -------------------------------------------------------------------------
+  // Unified Child Approval Relay (Overcoming DSH `approvalPolicy: 'never'`)
+  // -------------------------------------------------------------------------
+
+  const persistApprovalTicket = async (roomId: string, ticket: ApprovalTicket): Promise<void> => {
+    if (closed) return
+    ticketRoomIndex.set(ticket.ticketId, roomId)
+    await roomsTable.update(roomId, (current) => {
+      const idx = current.pendingApprovals.findIndex(t => t.ticketId === ticket.ticketId)
+      const nextApprovals = idx >= 0
+        ? current.pendingApprovals.map((t, i) => (i === idx ? ticket : t))
+        : [...current.pendingApprovals, ticket]
+      return {
+        ...current,
+        pendingApprovals: nextApprovals,
+        updatedAt: Date.now(),
+      }
+    })
+  }
+
+  const updateTicketStatus = async (
+    roomId: string,
+    ticketId: string,
+    status: Exclude<ApprovalTicketStatus, 'pending'>,
+    reason?: string,
+  ): Promise<ApprovalTicket | undefined> => {
+    if (closed) return undefined
+    const resolvedAt = Date.now()
+    let updatedTicket: ApprovalTicket | undefined
+    await roomsTable.update(roomId, (current) => {
+      const nextApprovals = current.pendingApprovals.map((ticket) => {
+        if (ticket.ticketId !== ticketId) return ticket
+        updatedTicket = {
+          ...ticket,
+          status,
+          resolvedAt,
+          ...(reason === undefined ? {} : { resolutionReason: reason }),
+        }
+        return updatedTicket
+      })
+      return {
+        ...current,
+        pendingApprovals: nextApprovals,
+        updatedAt: resolvedAt,
+      }
+    })
+    return updatedTicket
+  }
+
+  const notifyLeadAndIm = async (
+    ticket: ApprovalTicket,
+    binding: SeatBinding,
+    cfg: ResolvedConfig,
+  ): Promise<void> => {
+    const noticeText = buildLeadApprovalSteerText(ticket, binding.roomName)
+    logger.info(
+      'bunny-hive: child approval ticket %s pending (room=%s seat=%s tool=%s)',
+      ticket.ticketId,
+      binding.roomId,
+      binding.seat.seatId,
+      ticket.toolName,
+    )
+
+    const leadAgent = ctx.get<AgentRegistryLike>('agents')?.get(binding.leadSessionId)
+      ?? leadAgentBySessionId.get(binding.leadSessionId)
+    if (leadAgent && typeof leadAgent.steer === 'function') {
+      try {
+        leadAgent.steer({
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: noticeText }],
+          source: {
+            kind: 'hive-approval-request',
+            ticketId: ticket.ticketId,
+            roomId: ticket.roomId,
+            seatId: ticket.seatId,
+            childSessionId: ticket.childSessionId,
+          },
+        })
+      } catch (err) {
+        logger.warn('bunny-hive: failed to steer Lead agent %s for ticket %s: %s', binding.leadSessionId, ticket.ticketId, String(err))
+      }
+    }
+
+    if (cfg.escalateChildApprovalsToIm) {
+      const im = ctx.get<ImServiceLike>('im')
+      if (im && typeof im.sendMarkdown === 'function') {
+        try {
+          await im.sendMarkdown(
+            binding.leadSessionId,
+            noticeText,
+            {
+              session: binding.leadSessionId,
+              operationId: `hive-approval:${ticket.ticketId}`,
+            },
+          )
+        } catch (err) {
+          logger.warn('bunny-hive: IM approval escalation failed for ticket %s: %s', ticket.ticketId, String(err))
+        }
+      }
+    }
+  }
+
+  const runUnifiedApprovalRelay = async (
+    exec: Readonly<ToolExecution>,
+    binding: SeatBinding,
+    cfg: ResolvedConfig,
+    requestReason?: string,
+  ): Promise<ApprovalOutcome> => {
+    const ticketId = `hive-apr-${randomUUID().slice(0, 12)}`
+    const ticket: ApprovalTicket = {
+      ticketId,
+      roomId: binding.roomId,
+      seatId: binding.seat.seatId,
+      childSessionId: binding.seat.childSessionId,
+      toolName: exec.name,
+      argumentsPreview: truncateArgumentsPreview(exec.arguments),
+      status: 'pending',
+      createdAt: Date.now(),
+      ...(requestReason === undefined ? {} : { requestReason }),
+    }
+
+    if (exec.signal.aborted) {
+      const abortedTicket: ApprovalTicket = {
+        ...ticket,
+        status: 'cancelled',
+        resolvedAt: Date.now(),
+        resolutionReason: 'Execution signal was already aborted before approval relay started',
+      }
+      await persistApprovalTicket(binding.roomId, abortedTicket).catch(() => undefined)
+      return {
+        approved: false,
+        status: 'cancelled',
+        reason: abortedTicket.resolutionReason,
+      }
+    }
+
+    // Persist pending ticket BEFORE notifying Lead/IM so hive_seat_approve/hive_room_status see it immediately.
+    await persistApprovalTicket(binding.roomId, ticket)
+
+    const timeoutMs = cfg.approvalRelayTimeoutMs
+
+    const outcome = await new Promise<ApprovalOutcome>((resolve) => {
+      let settled = false
+
+      const finish = (result: ApprovalOutcome): void => {
+        if (settled) return
+        settled = true
+        pendingApprovals.delete(ticketId)
+        cleanup()
+        resolve(result)
+      }
+
+      const onAbort = (): void => {
+        const reason = `Child approval ticket "${ticketId}" cancelled: execution signal aborted.`
+        void updateTicketStatus(binding.roomId, ticketId, 'cancelled', reason)
+          .catch(() => undefined)
+          .finally(() => finish({ approved: false, status: 'cancelled', reason }))
+      }
+
+      const onTimeout = (): void => {
+        const reason = `Child approval ticket "${ticketId}" timed out after ${timeoutMs}ms waiting for hive_seat_approve.`
+        void updateTicketStatus(binding.roomId, ticketId, 'timed_out', reason)
+          .catch(() => undefined)
+          .finally(() => finish({ approved: false, status: 'timed_out', reason }))
+      }
+
+      const timer = setTimeout(onTimeout, timeoutMs)
+      exec.signal.addEventListener('abort', onAbort, { once: true })
+
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        exec.signal.removeEventListener('abort', onAbort)
+      }
+
+      pendingApprovals.set(ticketId, {
+        ticket,
+        resolve: finish,
+        cleanup,
+      })
+
+      // Fire notifications after registering the deferred so synchronous steer handlers can approve immediately!
+      void notifyLeadAndIm(ticket, binding, cfg)
+    })
+
+    return outcome
+  }
+
+  // Prepend pre-execute listener so Hive write-scope & unified child approval relay run before DSH ask short-circuit.
+  ctx.on('tools/pre-execute', async (
+    exec: ToolExecution,
+    next: () => Promise<PreToolDecision>,
+  ): Promise<PreToolDecision> => {
+    const sessionId = exec.agent?.session?.id
+    if (!sessionId) return next()
+
+    const binding = findSeatBinding(sessionId)
+    if (!binding) return next()
+
+    const cfg = getCfg()
+
+    // 1. Hard write-scope enforcement (blocks out-of-scope & traversal paths before approval relay).
+    const writeViolation = evaluateWriteScopePolicy(exec, binding, cfg)
+    if (writeViolation !== undefined) {
+      return {
+        kind: 'deny',
+        reason: writeViolation.reason,
+        info: {
+          name: 'BunnyHiveError',
+          code: writeViolation.code,
+        },
+      }
+    }
+
+    // 2. Explicit approval-required tools for this seat -> suspend via unified approval relay (NEVER return 'ask').
+    const requiresSeatApproval = binding.seat.approvalRequiredTools.length > 0
+      && matchesAnyToolPattern(exec.name, binding.seat.approvalRequiredTools)
+
+    if (requiresSeatApproval) {
+      const outcome = await runUnifiedApprovalRelay(exec, binding, cfg)
+      if (!outcome.approved) {
+        return {
+          kind: 'deny',
+          reason: outcome.reason ?? `Hive approval denied for seat "${binding.seat.seatId}" calling "${exec.name}".`,
+          info: {
+            name: 'BunnyHiveError',
+            code: 'BUNNY_SEAT_APPROVAL_DENIED',
+          },
+        }
+      }
+
+      // Delegate to downstream listeners (e.g. bunny-guard MCP rug-pull block / idempotency);
+      // if downstream asks for approval, we already obtained explicit allow-once approval.
+      const downstream = await next()
+      if (downstream.kind === 'ask') {
+        return { kind: 'allow' }
+      }
+      return downstream
+    }
+
+    // 3. Downstream ask-interception: if any downstream policy (e.g. guard/steward) returns `{ kind: 'ask' }`
+    // for a Hive child seat, convert it to our unified approval relay so DSH's `approvalPolicy: 'never'` never
+    // silently rejects it!
+    const downstream = await next()
+    if (downstream.kind === 'ask') {
+      const outcome = await runUnifiedApprovalRelay(exec, binding, cfg, downstream.reason)
+      if (!outcome.approved) {
+        return {
+          kind: 'deny',
+          reason: outcome.reason ?? `Hive approval denied for seat "${binding.seat.seatId}" calling "${exec.name}".`,
+          info: {
+            name: 'BunnyHiveError',
+            code: 'BUNNY_SEAT_APPROVAL_DENIED',
+          },
+        }
+      }
+      return { kind: 'allow' }
+    }
+
+    return downstream
+  }, { prepend: true })
+
+  // -------------------------------------------------------------------------
+  // Optional Agent Teams Task Sync Helper
+  // -------------------------------------------------------------------------
+
+  const completeTeamTaskBestEffort = async (
+    leadAgent: AgentLike,
+    seat: SeatSpec,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    if (!seat.teamTaskId) return
+    const agentTeams = ctx.get<TeamServiceLike>('agentTeams')
+    if (!agentTeams || typeof agentTeams.updateTask !== 'function') return
+    try {
+      await agentTeams.updateTask(
+        leadAgent,
+        {
+          id: seat.teamTaskId,
+          taskId: seat.teamTaskId,
+          expectedRevision: seat.teamTaskRevision ?? 1,
+          status: 'completed',
+          action: 'complete',
+        },
+        signal,
+      )
+    } catch (err) {
+      logger.debug('bunny-hive: optional team task completion skipped for task %s: %s', seat.teamTaskId, String(err))
+    }
+  }
+
+  const updateSeatInRoom = async (
+    roomId: string,
+    seatId: string,
+    patch: Partial<SeatSpec>,
+  ): Promise<SeatSpec | undefined> => {
+    if (closed) return undefined
+    let updatedSeat: SeatSpec | undefined
+    await roomsTable.update(roomId, (current) => {
+      const nextSeats = current.seats.map((s) => {
+        if (s.seatId !== seatId) return s
+        updatedSeat = { ...s, ...patch }
+        return updatedSeat
+      })
+      return {
+        ...current,
+        seats: nextSeats,
+        updatedAt: Date.now(),
+      }
+    })
+    if (updatedSeat) {
+      const prev = seatBySessionId.get(updatedSeat.childSessionId)
+      if (prev) {
+        seatBySessionId.set(updatedSeat.childSessionId, { ...prev, seat: updatedSeat })
+      }
+    }
+    return updatedSeat
+  }
+
+  // -------------------------------------------------------------------------
+  // Public `BunnyHiveService` Implementation
+  // -------------------------------------------------------------------------
+
+  const service: BunnyHiveService = {
+    getRoom(roomId: string): HiveRoomRecord | undefined {
+      return roomsTable.get(roomId)
+    },
+
+    listRooms(filter?: { readonly leadSessionId?: string; readonly mode?: HiveRoomMode }): HiveRoomRecord[] {
+      const out: HiveRoomRecord[] = []
+      for (const [, room] of roomsTable.entries()) {
+        if (filter?.leadSessionId !== undefined && room.leadSessionId !== filter.leadSessionId) continue
+        if (filter?.mode !== undefined && room.mode !== filter.mode) continue
+        out.push(room)
+      }
+      return out.sort((a, b) => a.createdAt - b.createdAt || a.roomId.localeCompare(b.roomId))
+    },
+
+    getSeatBySession(sessionId: string): SeatBinding | undefined {
+      return findSeatBinding(sessionId)
+    },
+
+    listPendingApprovals(roomId?: string): ApprovalTicket[] {
+      const tickets: ApprovalTicket[] = []
+      if (roomId !== undefined) {
+        const room = roomsTable.get(roomId)
+        if (!room) return []
+        for (const ticket of room.pendingApprovals) {
+          if (ticket.status === 'pending') tickets.push(ticket)
+        }
+        return tickets.sort((a, b) => a.createdAt - b.createdAt)
+      }
+      for (const [, room] of roomsTable.entries()) {
+        for (const ticket of room.pendingApprovals) {
+          if (ticket.status === 'pending') tickets.push(ticket)
+        }
+      }
+      return tickets.sort((a, b) => a.createdAt - b.createdAt)
+    },
+
+    getApprovalTicket(ticketId: string): ApprovalTicket | undefined {
+      const roomId = ticketRoomIndex.get(ticketId)
+      if (roomId !== undefined) {
+        return roomsTable.get(roomId)?.pendingApprovals.find(t => t.ticketId === ticketId)
+      }
+      for (const [, room] of roomsTable.entries()) {
+        const found = room.pendingApprovals.find(t => t.ticketId === ticketId)
+        if (found) {
+          ticketRoomIndex.set(ticketId, room.roomId)
+          return found
+        }
+      }
+      return undefined
+    },
+
+    async resolveApproval(request: SeatApproveRequest): Promise<SeatApproveResponse> {
+      const ticketId = request.ticket_id.trim()
+      const decision: ApprovalDecision = request.decision
+      const nextStatus: 'approved' | 'denied' = decision === 'allow-once' ? 'approved' : 'denied'
+      const defaultReason = decision === 'deny'
+        ? `Denied via hive_seat_approve for ticket "${ticketId}"`
+        : undefined
+      const reason = request.reason?.trim() || defaultReason
+
+      const pending = pendingApprovals.get(ticketId)
+      if (pending !== undefined) {
+        pendingApprovals.delete(ticketId)
+        pending.cleanup()
+        const updated = await updateTicketStatus(pending.ticket.roomId, ticketId, nextStatus, reason)
+        const resolvedAt = updated?.resolvedAt ?? Date.now()
+        pending.resolve({
+          approved: decision === 'allow-once',
+          status: nextStatus,
+          ...(reason === undefined ? {} : { reason }),
+        })
+        return {
+          ticketId,
+          roomId: pending.ticket.roomId,
+          seatId: pending.ticket.seatId,
+          childSessionId: pending.ticket.childSessionId,
+          toolName: pending.ticket.toolName,
+          decision,
+          status: nextStatus,
+          resolvedAt,
+          ...(reason === undefined ? {} : { reason }),
+        }
+      }
+
+      const existing = service.getApprovalTicket(ticketId)
+      if (!existing) {
+        throw new Error(`Unknown Hive approval ticket "${ticketId}"`)
+      }
+      if (existing.status !== 'pending') {
+        throw new Error(
+          `Hive approval ticket "${ticketId}" is already resolved with status "${existing.status}"`,
+        )
+      }
+
+      // Persisted pending ticket without live deferred (e.g. after restart): settle persisted state cleanly.
+      const updated = await updateTicketStatus(existing.roomId, ticketId, nextStatus, reason)
+      return {
+        ticketId,
+        roomId: existing.roomId,
+        seatId: existing.seatId,
+        childSessionId: existing.childSessionId,
+        toolName: existing.toolName,
+        decision,
+        status: nextStatus,
+        resolvedAt: updated?.resolvedAt ?? Date.now(),
+        ...(reason === undefined ? {} : { reason }),
+      }
+    },
+
+    async splitWork(
+      leadAgent: AgentLike,
+      request: SplitWorkRequest,
+      signal: AbortSignal,
+    ): Promise<SplitWorkResponse> {
+      signal.throwIfAborted()
+      if (ctx.bunnyGuard.getDelegationDepth(leadAgent) >= 1) {
+        throw new Error('hive_split_work can only be invoked by a top-level Lead agent (delegationDepth === 0)')
+      }
+
+      const cfg = getCfg()
+      const roomName = request.room_name.trim()
+      if (roomName.length === 0) {
+        throw new Error('hive_split_work requires a non-empty room_name')
+      }
+      if (request.seats.length === 0) {
+        throw new Error('hive_split_work requires at least one seat')
+      }
+      if (request.seats.length > cfg.maxSeatsPerRoom) {
+        throw new Error(
+          `hive_split_work requested ${request.seats.length} seats, exceeding maxSeatsPerRoom (${cfg.maxSeatsPerRoom})`,
+        )
+      }
+
+      const baseCwd = safeResolveCwd(leadAgent, ctx)
+      const seenSeatIds = new Set<string>()
+      const normalizedInputs = request.seats.map((seat) => {
+        const seatId = seat.seat_id.trim()
+        if (seatId.length === 0) throw new Error('Each seat requires a non-empty seat_id')
+        if (seenSeatIds.has(seatId)) {
+          throw new Error(`Duplicate seat_id "${seatId}" in hive_split_work room "${roomName}"`)
+        }
+        seenSeatIds.add(seatId)
+
+        const writeScopes = [...new Set((seat.write_scopes ?? []).map(p => normalizeAbsolutePath(p, baseCwd)))]
+        const allowedTools = seat.allowed_tools !== undefined
+          ? sanitizeSplitWorkAllowlist(seat.allowed_tools, ctx.bunnyGuard)
+          : undefined
+        const approvalRequiredTools = [...new Set((seat.approval_required_tools ?? []).map(t => t.trim()).filter(Boolean))]
+
+        return {
+          seatId,
+          prompt: seat.prompt,
+          writeScopes,
+          allowedTools,
+          approvalRequiredTools,
+        }
+      })
+
+      // Reject overlapping write scopes up front before creating tasks or spawning children.
+      const conflicts = findOverlappingWriteScopes(normalizedInputs)
+      if (conflicts.length > 0) {
+        const summary = conflicts
+          .map(c => `${c.seatA} (${c.scopeA}) overlaps ${c.seatB} (${c.scopeB})`)
+          .join('; ')
+        const err = new Error(
+          `hive_split_work rejected overlapping write_scopes in room "${roomName}": ${summary}`,
+        ) as Error & { code?: string }
+        err.code = 'BUNNY_HIVE_WRITE_SCOPE_CONFLICT'
+        throw err
+      }
+
+      const roomId = `hive-${randomUUID().slice(0, 12)}`
+      const roomTag = roomId.slice(-6)
+      const now = Date.now()
+      leadAgentBySessionId.set(leadAgent.session.id, leadAgent)
+
+      // Optional Agent Teams integration: enable team board and create a tracked task per seat.
+      const agentTeams = ctx.get<TeamServiceLike>('agentTeams')
+      const teamTasksBySeat = new Map<string, { id: string; revision: number }>()
+      if (agentTeams) {
+        if (!agentTeams.isEnabled(leadAgent)) {
+          await agentTeams.setEnabled(leadAgent, true, signal)
+        }
+        for (const item of normalizedInputs) {
+          const subject = `[${roomName}] ${item.seatId}`.slice(0, 200)
+          const description = (item.prompt.trim() || `Execute seat ${item.seatId}`).slice(0, 16_000)
+          const relScopes = toWorkspaceRelativeScopes(item.writeScopes, baseCwd)
+          const task = await agentTeams.createTask(
+            leadAgent,
+            {
+              subject,
+              description,
+              ...(relScopes.length > 0 ? { writeScopes: relScopes } : {}),
+            },
+            signal,
+          )
+          teamTasksBySeat.set(item.seatId, { id: task.id, revision: task.revision })
+        }
+      }
+
+      const seats: SeatSpec[] = normalizedInputs.map((item, idx) => {
+        const childSessionId = randomUUID()
+        const subagentName = sanitizeSubagentName(roomTag, item.seatId, idx)
+        const teamTask = teamTasksBySeat.get(item.seatId)
+        return {
+          seatId: item.seatId,
+          childSessionId,
+          subagentName,
+          prompt: item.prompt,
+          ...(item.allowedTools === undefined ? {} : { allowedTools: item.allowedTools }),
+          writeScopes: item.writeScopes,
+          approvalRequiredTools: item.approvalRequiredTools,
+          ...(teamTask === undefined ? {} : { teamTaskId: teamTask.id, teamTaskRevision: teamTask.revision }),
+          status: 'running',
+        }
+      })
+
+      const roomRecord: HiveRoomRecord = {
+        roomId,
+        roomName,
+        leadSessionId: leadAgent.session.id,
+        mode: 'split-work',
+        seats,
+        pendingApprovals: [],
+        createdAt: now,
+        updatedAt: now,
+      }
+
+      // Register in-memory seat bindings and persist room BEFORE spawning subagents so
+      // `agent/created` & `tools/pre-execute` immediately enforce seat permissions.
+      for (const seat of seats) {
+        seatBySessionId.set(seat.childSessionId, {
+          roomId,
+          roomName,
+          leadSessionId: leadAgent.session.id,
+          mode: 'split-work',
+          seat,
+        })
+      }
+      await roomsTable.put(roomId, roomRecord)
+
+      const activations: Array<{ seat: SeatSpec; activation?: SubagentActivationLike; spawnError?: string }> =
+        await Promise.all(
+          seats.map(async (seat) => {
+            try {
+              const activation = await ctx.subagents.startActivation({
+                provider: 'spawn',
+                label: `[${roomName}] ${seat.seatId}`,
+                name: seat.subagentName,
+                childId: seat.childSessionId,
+                prompt: [{
+                  type: 'text',
+                  text: buildSplitWorkPrompt(
+                    roomName,
+                    seat.seatId,
+                    seat.prompt,
+                    seat.writeScopes,
+                    seat.allowedTools,
+                    seat.approvalRequiredTools,
+                  ),
+                }],
+                parent: leadAgent,
+                signal,
+                delivery: 'caller',
+              })
+
+              // Re-index if provider allocated a different childId than requested.
+              if (activation.childId !== seat.childSessionId) {
+                seatBySessionId.delete(seat.childSessionId)
+                const reboundSeat: SeatSpec = { ...seat, childSessionId: activation.childId }
+                const binding: SeatBinding = {
+                  roomId,
+                  roomName,
+                  leadSessionId: leadAgent.session.id,
+                  mode: 'split-work',
+                  seat: reboundSeat,
+                }
+                seatBySessionId.set(activation.childId, binding)
+                await updateSeatInRoom(roomId, seat.seatId, { childSessionId: activation.childId })
+                const childAgent = ctx.get<AgentRegistryLike>('agents')?.get(activation.childId)
+                if (childAgent) bindSeatToAgent(childAgent, binding)
+                return { seat: reboundSeat, activation }
+              }
+
+              return { seat, activation }
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err)
+              await updateSeatInRoom(roomId, seat.seatId, {
+                status: 'error',
+                stopReason: 'error',
+                diagnostic: message,
+              }).catch(() => undefined)
+              return { seat: { ...seat, status: 'error' as const, stopReason: 'error', diagnostic: message }, spawnError: message }
+            }
+          }),
+        )
+
+      const settlePromises = activations.map(async ({ seat, activation, spawnError }): Promise<SplitWorkSeatResult> => {
+        if (!activation) {
+          return {
+            seatId: seat.seatId,
+            childSessionId: seat.childSessionId,
+            subagentName: seat.subagentName,
+            status: 'error',
+            writeScopes: seat.writeScopes,
+            ...(seat.allowedTools === undefined ? {} : { allowedTools: seat.allowedTools }),
+            ...(seat.teamTaskId === undefined ? {} : { teamTaskId: seat.teamTaskId }),
+            stopReason: 'error',
+            ...(spawnError === undefined ? {} : { diagnostic: spawnError }),
+          }
+        }
+
+        let subResult: SubagentResultLike
+        try {
+          subResult = await activation.result
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          subResult = { output: [], stopReason: 'error', diagnostic: message }
+        }
+
+        const status = mapStopReasonToSeatStatus(subResult.stopReason)
+        const outputText = extractOutputText(subResult.output)
+        await updateSeatInRoom(roomId, seat.seatId, {
+          status,
+          stopReason: subResult.stopReason,
+          outputText,
+          ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
+        }).catch(() => undefined)
+
+        if (status === 'completed') {
+          await completeTeamTaskBestEffort(leadAgent, seat)
+        }
+
+        return {
+          seatId: seat.seatId,
+          childSessionId: seat.childSessionId,
+          subagentName: seat.subagentName,
+          status,
+          writeScopes: seat.writeScopes,
+          ...(seat.allowedTools === undefined ? {} : { allowedTools: seat.allowedTools }),
+          ...(seat.teamTaskId === undefined ? {} : { teamTaskId: seat.teamTaskId }),
+          stopReason: subResult.stopReason,
+          outputText,
+          ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
+        }
+      })
+
+      const wait = request.wait !== false
+      if (!wait) {
+        // Let background settlement update roomsTable without unhandled rejection.
+        void Promise.all(settlePromises).catch(() => undefined)
+        return {
+          roomId,
+          roomName,
+          mode: 'split-work',
+          waited: false,
+          seats: activations.map(({ seat, spawnError }) => ({
+            seatId: seat.seatId,
+            childSessionId: seat.childSessionId,
+            subagentName: seat.subagentName,
+            status: spawnError ? 'error' : 'running',
+            writeScopes: seat.writeScopes,
+            ...(seat.allowedTools === undefined ? {} : { allowedTools: seat.allowedTools }),
+            ...(seat.teamTaskId === undefined ? {} : { teamTaskId: seat.teamTaskId }),
+            ...(spawnError === undefined ? {} : { stopReason: 'error', diagnostic: spawnError }),
+          })),
+        }
+      }
+
+      const settledSeats = await Promise.all(settlePromises)
+      return {
+        roomId,
+        roomName,
+        mode: 'split-work',
+        waited: true,
+        seats: settledSeats,
+      }
+    },
+
+    async thinkIndependently(
+      leadAgent: AgentLike,
+      request: ThinkIndependentlyRequest,
+      signal: AbortSignal,
+    ): Promise<ThinkIndependentlyResponse> {
+      signal.throwIfAborted()
+      if (ctx.bunnyGuard.getDelegationDepth(leadAgent) >= 1) {
+        throw new Error('hive_think_independently can only be invoked by a top-level Lead agent (delegationDepth === 0)')
+      }
+
+      const cfg = getCfg()
+      const roomName = request.room_name.trim()
+      const topic = request.topic.trim()
+      if (roomName.length === 0) {
+        throw new Error('hive_think_independently requires a non-empty room_name')
+      }
+      if (topic.length === 0) {
+        throw new Error('hive_think_independently requires a non-empty topic')
+      }
+      if (request.perspectives.length === 0) {
+        throw new Error('hive_think_independently requires at least one perspective')
+      }
+      if (request.perspectives.length > cfg.maxSeatsPerRoom) {
+        throw new Error(
+          `hive_think_independently requested ${request.perspectives.length} perspectives, exceeding maxSeatsPerRoom (${cfg.maxSeatsPerRoom})`,
+        )
+      }
+
+      const seenSeatIds = new Set<string>()
+      for (const p of request.perspectives) {
+        const seatId = p.seat_id.trim()
+        if (seatId.length === 0) throw new Error('Each perspective requires a non-empty seat_id')
+        if (seenSeatIds.has(seatId)) {
+          throw new Error(`Duplicate seat_id "${seatId}" in hive_think_independently room "${roomName}"`)
+        }
+        seenSeatIds.add(seatId)
+      }
+
+      // Strictly cap tools to read-only independentThinkToolAllowlist (stripping writes/messaging/delegation).
+      const safeToolAllowlist = sanitizeIndependentThinkAllowlist(
+        cfg.independentThinkToolAllowlist,
+        ctx.bunnyGuard,
+      )
+
+      const roomId = `hive-${randomUUID().slice(0, 12)}`
+      const roomTag = roomId.slice(-6)
+      const now = Date.now()
+      leadAgentBySessionId.set(leadAgent.session.id, leadAgent)
+
+      const seats: SeatSpec[] = request.perspectives.map((p, idx) => {
+        const seatId = p.seat_id.trim()
+        const angle = p.angle.trim()
+        const childSessionId = randomUUID()
+        const subagentName = sanitizeSubagentName(roomTag, seatId, idx)
+        const promptText = buildThinkIndependentlyPrompt(roomName, topic, seatId, angle, p.prompt)
+        return {
+          seatId,
+          childSessionId,
+          subagentName,
+          prompt: promptText,
+          angle,
+          allowedTools: safeToolAllowlist,
+          writeScopes: [],
+          approvalRequiredTools: [],
+          status: 'running',
+        }
+      })
+
+      const roomRecord: HiveRoomRecord = {
+        roomId,
+        roomName,
+        leadSessionId: leadAgent.session.id,
+        mode: 'think-independently',
+        topic,
+        seats,
+        pendingApprovals: [],
+        createdAt: now,
+        updatedAt: now,
+      }
+
+      for (const seat of seats) {
+        seatBySessionId.set(seat.childSessionId, {
+          roomId,
+          roomName,
+          leadSessionId: leadAgent.session.id,
+          mode: 'think-independently',
+          seat,
+        })
+      }
+      await roomsTable.put(roomId, roomRecord)
+
+      const activations = await Promise.all(
+        seats.map(async (seat) => {
+          try {
+            const activation = await ctx.subagents.startActivation({
+              provider: 'spawn',
+              label: `[${roomName}] ${seat.seatId}`,
+              name: seat.subagentName,
+              childId: seat.childSessionId,
+              prompt: [{ type: 'text', text: seat.prompt }],
+              parent: leadAgent,
+              signal,
+              delivery: 'caller',
+            })
+
+            if (activation.childId !== seat.childSessionId) {
+              seatBySessionId.delete(seat.childSessionId)
+              const reboundSeat: SeatSpec = { ...seat, childSessionId: activation.childId }
+              const binding: SeatBinding = {
+                roomId,
+                roomName,
+                leadSessionId: leadAgent.session.id,
+                mode: 'think-independently',
+                seat: reboundSeat,
+              }
+              seatBySessionId.set(activation.childId, binding)
+              await updateSeatInRoom(roomId, seat.seatId, { childSessionId: activation.childId })
+              const childAgent = ctx.get<AgentRegistryLike>('agents')?.get(activation.childId)
+              if (childAgent) bindSeatToAgent(childAgent, binding)
+              return { seat: reboundSeat, activation }
+            }
+
+            return { seat, activation }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err)
+            await updateSeatInRoom(roomId, seat.seatId, {
+              status: 'error',
+              stopReason: 'error',
+              diagnostic: message,
+            }).catch(() => undefined)
+            return { seat: { ...seat, status: 'error' as const, stopReason: 'error', diagnostic: message }, spawnError: message }
+          }
+        }),
+      )
+
+      const settlePromises = activations.map(async ({ seat, activation, spawnError }): Promise<ThinkPerspectiveResult> => {
+        if (!activation) {
+          return {
+            seatId: seat.seatId,
+            angle: seat.angle ?? '',
+            childSessionId: seat.childSessionId,
+            subagentName: seat.subagentName,
+            status: 'error',
+            stopReason: 'error',
+            ...(spawnError === undefined ? {} : { diagnostic: spawnError }),
+          }
+        }
+
+        let subResult: SubagentResultLike
+        try {
+          subResult = await activation.result
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          subResult = { output: [], stopReason: 'error', diagnostic: message }
+        }
+
+        const status = mapStopReasonToSeatStatus(subResult.stopReason)
+        const conclusion = extractOutputText(subResult.output)
+        await updateSeatInRoom(roomId, seat.seatId, {
+          status,
+          stopReason: subResult.stopReason,
+          outputText: conclusion,
+          ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
+        }).catch(() => undefined)
+
+        return {
+          seatId: seat.seatId,
+          angle: seat.angle ?? '',
+          childSessionId: seat.childSessionId,
+          subagentName: seat.subagentName,
+          status,
+          stopReason: subResult.stopReason,
+          conclusion,
+          ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
+        }
+      })
+
+      const wait = request.wait !== false
+      if (!wait) {
+        void Promise.all(settlePromises).catch(() => undefined)
+        return {
+          roomId,
+          roomName,
+          topic,
+          mode: 'think-independently',
+          waited: false,
+          toolAllowlist: safeToolAllowlist,
+          perspectives: activations.map(({ seat, spawnError }) => ({
+            seatId: seat.seatId,
+            angle: seat.angle ?? '',
+            childSessionId: seat.childSessionId,
+            subagentName: seat.subagentName,
+            status: spawnError ? 'error' : 'running',
+            ...(spawnError === undefined ? {} : { stopReason: 'error', diagnostic: spawnError }),
+          })),
+        }
+      }
+
+      const settled = await Promise.all(settlePromises)
+      return {
+        roomId,
+        roomName,
+        topic,
+        mode: 'think-independently',
+        waited: true,
+        toolAllowlist: safeToolAllowlist,
+        perspectives: settled,
+      }
+    },
+  }
+
+  // Register tools on `ctx.tools` (auto-disposed via `ctx.effect`).
+  const toolDisposers = [
+    ctx.tools.register(createHiveSplitWorkTool(service)),
+    ctx.tools.register(createHiveThinkIndependentlyTool(service)),
+    ctx.tools.register(createHiveSeatApproveTool(service)),
+    ctx.tools.register(createHiveRoomStatusTool(service)),
+  ]
+  ctx.effect(() => () => {
+    for (const dispose of toolDisposers) dispose()
+  }, 'bunny-hive:tools')
+
+  // Provide `bunnyHive` Cordis service using Cordis 4.2 2-arg signature.
+  ctx.provide('bunnyHive', service)
+}
+
+export { ConfigSchema, readConfig } from './config.js'
+export {
+  approvalTicketSchema,
+  bunnyHiveDomainSpec,
+  hiveRoomRecordSchema,
+  seatSpecSchema,
+  type BunnyHiveDomain,
+} from './domain.js'
+export {
+  BUILTIN_DELEGATION_TOOLS,
+  doPathsOverlap,
+  extractOutputText,
+  extractTargetPaths,
+  findOverlappingWriteScopes,
+  isFileModifyingTool,
+  isPathWithinScope,
+  matchesAnyToolPattern,
+  matchesToolPattern,
+  normalizeAbsolutePath,
+  sanitizeIndependentThinkAllowlist,
+  sanitizeSplitWorkAllowlist,
+  sanitizeSubagentName,
+  toWorkspaceRelativeScopes,
+  truncateArgumentsPreview,
+  type WriteScopeConflict,
+} from './scope-utils.js'
+export {
+  createHiveRoomStatusTool,
+  createHiveSeatApproveTool,
+  createHiveSplitWorkTool,
+  createHiveThinkIndependentlyTool,
+} from './tools.js'
+export type * from './types.js'

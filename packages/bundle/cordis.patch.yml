@@ -1,0 +1,25 @@
+- insert:
+    - id: bunny-state
+      name: '@dsh-bunny/state'
+      config:
+        softCompactRatio: 0.6
+    - id: bunny-guard
+      name: '@dsh-bunny/guard'
+      config:
+        enforceOneLevelDelegation: true
+        mcpRugPullMode: 'block'
+    - id: bunny-steward
+      name: '@dsh-bunny/steward'
+      config:
+        alwaysOn: true
+        inboxPolicy: 'guarded'
+    - id: bunny-verifier
+      name: '@dsh-bunny/verifier'
+      config:
+        mode: 'on-workspace-changes'
+        maxSilentReworks: 2
+    - id: bunny-hive
+      name: '@dsh-bunny/hive'
+      config:
+        maxSeatsPerRoom: 6
+        enforceSeatWriteScope: true

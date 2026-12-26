@@ -1,0 +1,58 @@
+# Full Layer 2 zero-key E2E overlay mounting all 5 @dsh-bunny/* plugins
+# plus upgraded dsh-smart-retry v0.5.0 and keyless mock fixtures over headless profile.
+
+- id: llm-deepseek
+  disabled: true
+
+- id: agent-default-model
+  config:
+    provider: mock
+    model: mock
+
+# Isolate web search/fetch from any DEEPSEEK_API_KEY in the host environment.
+- id: web-deepseek-api
+  config:
+    searchApiKeyEnv: DSH_BUNNY_E2E_UNUSED_SEARCH_KEY
+    fetchApiKeyEnv: DSH_BUNNY_E2E_UNUSED_FETCH_KEY
+
+- id: web-search-deepseek
+  config:
+    apiKeyEnv: DSH_BUNNY_E2E_UNUSED_SEARCH_KEY
+
+- insert:
+    - id: scripted-mock-llm
+      name: ./fixtures/scripted-llm.mjs
+    - id: mock-mcp-tool
+      name: ./fixtures/mock-mcp-tool.mjs
+    - id: smart-retry
+      name: ../../../dsh-smart-retry/lib/index.js
+      config:
+        enabled: true
+        mode: supplement
+        initialDelayMs: 25
+        maxDelayMs: 200
+        jitterRatio: 0
+    - id: bunny-state
+      name: ../../packages/state/dist/index.js
+      config:
+        softCompactRatio: 0.6
+        softCooldownSteps: 3
+    - id: bunny-guard
+      name: ../../packages/guard/dist/index.js
+      config:
+        enforceOneLevelDelegation: true
+        mcpRugPullMode: block
+    - id: bunny-steward
+      name: ../../packages/steward/dist/index.js
+      config:
+        alwaysOn: true
+        inboxPolicy: guarded
+        outboxToolOverrides:
+          mcp__demo__ping: L0
+    - id: bunny-verifier
+      name: ../../packages/verifier/dist/index.js
+      config:
+        mode: on-workspace-changes
+        maxSilentReworks: 2
+    - id: bunny-hive
+      name: ../../packages/hive/dist/index.js
