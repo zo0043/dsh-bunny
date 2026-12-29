@@ -916,7 +916,9 @@ describe('@dsh-bunny/hive — hive_think_independently', () => {
     assert.equal(routedSeat.model, 'claude-sonnet-4')
 
     // 2. Validate against real deepseek-harness validators when present in workspace
-    const dshRoot = process.env.DSH_HARNESS_ROOT || '/home/antigravity/deepseek-harness'
+    const dshRoot = process.env.DSH_REPO_PATH
+      || process.env.DSH_HARNESS_ROOT
+      || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../deepseek-harness')
     const tsxEsm = path.join(dshRoot, 'node_modules/tsx/dist/esm/index.mjs')
     const dshTsconfig = path.join(dshRoot, 'tsconfig.json')
     if (fs.existsSync(tsxEsm) && fs.existsSync(dshTsconfig)) {

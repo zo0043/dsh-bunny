@@ -177,13 +177,25 @@ function execProcess(command, args, opts) {
 }
 
 /**
- * Run `dsh --profile headless --patch ... --dump-config`.
- * @param {{ patches: string[], dirs: Awaited<ReturnType<typeof createTempRunDirs>>, harnessRoot?: string, timeoutMs?: number, extraEnv?: Record<string, string | undefined> }} opts
+ * Run `dsh --profile <profile> [--from-default-profile <template>] [--patch ...] --dump-config`.
+ * @param {{
+ *   patches?: string[],
+ *   dirs: Awaited<ReturnType<typeof createTempRunDirs>>,
+ *   profile?: string,
+ *   fromDefaultProfile?: string,
+ *   harnessRoot?: string,
+ *   timeoutMs?: number,
+ *   extraEnv?: Record<string, string | undefined>,
+ * }} opts
  */
 export async function runDshDumpConfig(opts) {
   const cli = resolveDshCommand(opts.harnessRoot)
-  const patchArgs = opts.patches.flatMap((p) => ['--patch', resolve(p)])
-  const args = [...cli.prefixArgs, '--profile', 'headless', ...patchArgs, '--dump-config']
+  const profile = opts.profile ?? 'headless'
+  const fromDefaultArgs = opts.fromDefaultProfile
+    ? ['--from-default-profile', opts.fromDefaultProfile]
+    : []
+  const patchArgs = (opts.patches ?? []).flatMap((p) => ['--patch', resolve(p)])
+  const args = [...cli.prefixArgs, '--profile', profile, ...fromDefaultArgs, ...patchArgs, '--dump-config']
   const env = buildKeylessEnv({
     home: opts.dirs.home,
     agents: opts.dirs.agents,
@@ -198,11 +210,41 @@ export async function runDshDumpConfig(opts) {
 }
 
 /**
- * Run `dsh --profile headless --patch ... --json <prompt>` and parse NDJSON output.
+ * Run `dsh plugin --profile <profile> <args...>`.
  * @param {{
- *   patches: string[],
+ *   profile: string,
+ *   args: string[],
+ *   dirs: Awaited<ReturnType<typeof createTempRunDirs>>,
+ *   cwd?: string,
+ *   harnessRoot?: string,
+ *   timeoutMs?: number,
+ *   extraEnv?: Record<string, string | undefined>,
+ * }} opts
+ */
+export async function runDshPlugin(opts) {
+  const cli = resolveDshCommand(opts.harnessRoot)
+  const args = [...cli.prefixArgs, 'plugin', '--profile', opts.profile, ...opts.args]
+  const env = buildKeylessEnv({
+    home: opts.dirs.home,
+    agents: opts.dirs.agents,
+    tsconfigPath: cli.tsconfigPath,
+    extraEnv: opts.extraEnv,
+  })
+  return execProcess(cli.command, args, {
+    cwd: opts.cwd ?? opts.dirs.workspace,
+    env,
+    timeoutMs: opts.timeoutMs ?? 120_000,
+  })
+}
+
+/**
+ * Run `dsh --profile <profile> [--patch ...] --json <prompt>` and parse NDJSON output.
+ * @param {{
+ *   patches?: string[],
  *   prompt: string,
  *   dirs: Awaited<ReturnType<typeof createTempRunDirs>>,
+ *   profile?: string,
+ *   fromDefaultProfile?: string,
  *   script?: Record<string, unknown>,
  *   scriptPath?: string,
  *   requestLogPath?: string,
@@ -218,11 +260,16 @@ export async function runDshDumpConfig(opts) {
  */
 export async function runDshHeadless(opts) {
   const cli = resolveDshCommand(opts.harnessRoot)
+  const profile = opts.profile ?? 'headless'
+  const fromDefaultArgs = opts.fromDefaultProfile
+    ? ['--from-default-profile', opts.fromDefaultProfile]
+    : []
   const scriptPath = opts.scriptPath ?? (opts.script ? await opts.dirs.writeScript(opts.script) : undefined)
-  const patchArgs = opts.patches.flatMap((p) => ['--patch', resolve(p)])
+  const patchArgs = (opts.patches ?? []).flatMap((p) => ['--patch', resolve(p)])
   const args = [
     ...cli.prefixArgs,
-    '--profile', 'headless',
+    '--profile', profile,
+    ...fromDefaultArgs,
     ...patchArgs,
     ...(opts.permissionMode ? ['--permission-mode', opts.permissionMode] : ['--permission-mode', 'workspace-write']),
     ...(opts.approvalPolicy ? ['--approval-policy', opts.approvalPolicy] : []),

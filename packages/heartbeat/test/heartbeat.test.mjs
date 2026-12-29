@@ -721,7 +721,9 @@ test('passes real DSH volatileForm, defineDomain, assertToolDefinition, assertOb
 
   const testDir = path.dirname(fileURLToPath(import.meta.url))
   const heartbeatDistIndex = path.resolve(testDir, '../dist/index.js')
-  const dshRoot = process.env.DSH_HARNESS_ROOT || '/home/antigravity/deepseek-harness'
+  const dshRoot = process.env.DSH_REPO_PATH
+    || process.env.DSH_HARNESS_ROOT
+    || path.resolve(testDir, '../../../../deepseek-harness')
   const tsxEsm = path.join(dshRoot, 'node_modules/tsx/dist/esm/index.mjs')
   const dshTsconfig = path.join(dshRoot, 'tsconfig.json')
 

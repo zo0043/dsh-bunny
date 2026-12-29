@@ -13,6 +13,8 @@
     "check": "pnpm -r check",
     "test": "pnpm -r test",
     "eval": "node --test tests/evals/*.eval.mjs",
+    "verify:pack": "node scripts/verify-pack.mjs",
+    "verify:dsh-compat": "node scripts/verify-dsh-compat.mjs",
     "clean": "pnpm -r --if-present clean"
   },
   "devDependencies": {

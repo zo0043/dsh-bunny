@@ -103,3 +103,44 @@ Drives real DeepSeek Harness `apps/cli` against local scripted mock LLM & MCP fi
 ```bash
 node --test tests/e2e/*.test.mjs
 ```
+
+## Packaging, Upstream Compatibility & CI
+
+### Pack Integrity Verification (`pnpm run verify:pack`)
+
+Packs all 7 publishable `@dsh-bunny/*` packages (`state`, `guard`, `steward`, `verifier`, `hive`, `heartbeat`, `bundle`) into a temporary directory and audits every `.tgz` tarball before release:
+- Ensures zero `workspace:` specifiers remain in packed `dependencies`, `peerDependencies`, or `optionalDependencies`.
+- Validates `engines.dsh` (`>=0.3.0-rc.3 <0.5.0`) against the DSH 0.3 / 0.4 SemVer matrix and verifies standard npm publish metadata (`repository`, `homepage`, `bugs`, `publishConfig.access: "public"`, `keywords`).
+- Asserts `dist/index.js`, `dist/index.d.ts`, `README.md`, and `LICENSE` are present in every tarball, `cordis.patch.yml` and all 6 concrete bundle dependencies are present in `@dsh-bunny/bundle`, and no tests, `node_modules`, or `*.tsbuildinfo` files leak into tarballs.
+
+```bash
+pnpm run verify:pack
+```
+
+### Upstream DSH Compatibility Check (`pnpm run verify:dsh-compat`)
+
+Validates all 7 built `@dsh-bunny/*` packages directly against an upstream `deepseek-ai/deepseek-harness` checkout (defaulting to sibling `../deepseek-harness`, or override with `DSH_REPO_PATH`) with zero Rust native builds and without running `pnpm install` inside `deepseek-harness`:
+- Evaluates all 7 manifests via upstream `evaluatePluginCompatibility` against the checkout's own runtime version and the full DSH 0.3 / 0.4 version matrix.
+- Runs upstream `volatileForm` / `plainConfig` / `isVolatilePath` across all 6 plugin Schemastery `Config` schemas.
+- Validates all 6 `DomainSpec` declarations against upstream `UNIT_NAME_RE` and `defineDomain`.
+- Mounts the full suite and validates every registered tool (`host: 'independent'`) against upstream `assertToolDefinition` and the DSH JSON Schema subset validators.
+
+```bash
+DSH_REPO_PATH=../deepseek-harness pnpm run verify:dsh-compat
+```
+
+### GitHub Actions CI (`.github/workflows/ci.yml`)
+
+Runs automatically on pushes to `main`, pull requests, and manual `workflow_dispatch`:
+- **`test-eval-pack`**: Installs with `--frozen-lockfile`, runs `pnpm -r build`, `pnpm -r check`, `pnpm -r test`, `pnpm eval`, and `pnpm run verify:pack`.
+- **`dsh-compat-matrix`**: Matrix-tests built `@dsh-bunny/*` packages against shallow upstream checkouts of both `dsh-v0.3.0-rc.5` and `dsh-v0.4.0-rc.1` via `pnpm run verify:dsh-compat`.
+
+### Publishing to npm
+
+All 7 publishable packages set `"publishConfig": { "access": "public" }` and ship compiled `dist/`, TypeScript `src/`, `README.md`, and MIT `LICENSE` (`@dsh-bunny/test-utils` is `"private": true`). Run the full pre-release gate and publish with `pnpm` (so `workspace:*` references in `@dsh-bunny/bundle` are rewritten to concrete versions):
+
+```bash
+pnpm -r build && pnpm -r check && pnpm -r test && pnpm eval && pnpm run verify:pack && pnpm run verify:dsh-compat
+pnpm -r publish --access public
+```
+

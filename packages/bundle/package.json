@@ -18,7 +18,27 @@
     "dist",
     "src",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zo0043/dsh-bunny.git",
+    "directory": "packages/bundle"
+  },
+  "homepage": "https://github.com/zo0043/dsh-bunny#readme",
+  "bugs": {
+    "url": "https://github.com/zo0043/dsh-bunny/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "dsh-bundle",
+    "cordis",
+    "dsh-bunny"
   ],
   "engines": {
     "dsh": ">=0.3.0-rc.3 <0.5.0"

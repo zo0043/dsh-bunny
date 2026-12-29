@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   BUNDLE_NAME,
   BUNDLE_PLUGINS,
@@ -11,9 +11,11 @@ import {
   parseBundlePatchYaml,
   PATCH_PATH,
 } from '../dist/index.js'
+import { satisfies as semverSatisfies } from '../../../scripts/lib/semver-range.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const bundleRoot = resolve(__dirname, '..')
+const repoRoot = resolve(bundleRoot, '../..')
 const pkgJsonPath = resolve(bundleRoot, 'package.json')
 
 const EXPECTED_PLUGIN_ORDER = [
@@ -24,6 +26,40 @@ const EXPECTED_PLUGIN_ORDER = [
   { id: 'bunny-hive', pkg: '@dsh-bunny/hive' },
   { id: 'bunny-heartbeat', pkg: '@dsh-bunny/heartbeat' },
 ]
+
+async function loadEvaluatePluginCompatibility() {
+  const dshRoot = process.env.DSH_REPO_PATH
+    ? resolve(process.env.DSH_REPO_PATH)
+    : process.env.DSH_HARNESS_ROOT
+      ? resolve(process.env.DSH_HARNESS_ROOT)
+      : resolve(repoRoot, '../deepseek-harness')
+  const compatPath = resolve(dshRoot, 'packages/boot/app-boot/src/plugin-compatibility.ts')
+  if (existsSync(compatPath)) {
+    try {
+      const mod = await import(pathToFileURL(compatPath).href)
+      if (typeof mod.evaluatePluginCompatibility === 'function') {
+        return mod.evaluatePluginCompatibility
+      }
+    } catch {
+      // Fall through to pure-JS evaluator when DSH node_modules is not installed
+    }
+  }
+  return (manifest, exemptions = {}, runtimeVersion) => {
+    const range = manifest.engines?.dsh
+    if (typeof range !== 'string' || !semverSatisfies(runtimeVersion, range, { includePrerelease: true })) {
+      const key = `${manifest.name}@${manifest.version}`
+      const exempted = Object.hasOwn(exemptions, key) && exemptions[key]?.includes(runtimeVersion) === true
+      return {
+        name: manifest.name,
+        version: manifest.version,
+        runtimeVersion,
+        requirements: { 'engines.dsh': range },
+        exempted,
+      }
+    }
+    return undefined
+  }
+}
 
 test('@dsh-bunny/bundle package.json complies with DSH 0.3 + 0.4 dual-compatibility DshPackageManifest', () => {
   assert.equal(name, 'bunny-bundle')
@@ -44,6 +80,7 @@ test('@dsh-bunny/bundle package.json complies with DSH 0.3 + 0.4 dual-compatibil
   assert.ok(Array.isArray(manifest.files))
   assert.ok(manifest.files.includes('dist'))
   assert.ok(manifest.files.includes('cordis.patch.yml'))
+  assert.ok(manifest.files.includes('LICENSE'))
 
   // Dependencies list all 6 @dsh-bunny plugin packages
   for (const { pkg } of EXPECTED_PLUGIN_ORDER) {
@@ -51,10 +88,8 @@ test('@dsh-bunny/bundle package.json complies with DSH 0.3 + 0.4 dual-compatibil
   }
 })
 
-test('all 7 publishable @dsh-bunny/* manifests pass real DSH evaluatePluginCompatibility for 0.3 (>=0.3.0-rc.3) & 0.4 (<0.5.0) and reject out-of-range versions', async () => {
-  const { evaluatePluginCompatibility } = await import(
-    '/home/antigravity/deepseek-harness/packages/boot/app-boot/src/plugin-compatibility.ts'
-  )
+test('all 7 publishable @dsh-bunny/* manifests pass DSH evaluatePluginCompatibility for 0.3 (>=0.3.0-rc.3) & 0.4 (<0.5.0) and reject out-of-range versions', async () => {
+  const evaluatePluginCompatibility = await loadEvaluatePluginCompatibility()
   assert.equal(typeof evaluatePluginCompatibility, 'function')
 
   const packagesRoot = resolve(bundleRoot, '..')
