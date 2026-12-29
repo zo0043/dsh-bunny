@@ -709,6 +709,9 @@ const MEMORY_ITEM_OUTPUT_SCHEMA = {
     successCount: { type: 'integer' },
     failureCount: { type: 'integer' },
     verified: { type: 'boolean' },
+    revision: { type: 'integer' },
+    pinned: { type: 'boolean' },
+    expiresAt: { type: 'number' },
   },
 }
 
@@ -730,16 +733,24 @@ function recalledItemToJson(item: RecalledMemoryItem): Record<string, JsonValue>
     base.value = item.fact.value
     base.confidence = item.fact.confidence
     base.provenance = item.fact.provenance
+    if (item.fact.revision !== undefined) base.revision = item.fact.revision
+    if (item.fact.pinned !== undefined) base.pinned = item.fact.pinned
+    if (item.fact.expiresAt !== undefined) base.expiresAt = item.fact.expiresAt
   } else if (item.episode !== undefined) {
     base.outcome = item.episode.outcome
     base.reworkCount = item.episode.reworkCount
     base.lessons = [...item.episode.lessons]
+    if (item.episode.pinned !== undefined) base.pinned = item.episode.pinned
+    if (item.episode.expiresAt !== undefined) base.expiresAt = item.episode.expiresAt
   } else if (item.procedure !== undefined) {
     base.triggerPattern = item.procedure.triggerPattern
     base.ruleText = item.procedure.ruleText
     base.successCount = item.procedure.successCount
     base.failureCount = item.procedure.failureCount
     base.verified = item.procedure.verified
+    if (item.procedure.revision !== undefined) base.revision = item.procedure.revision
+    if (item.procedure.pinned !== undefined) base.pinned = item.procedure.pinned
+    if (item.procedure.expiresAt !== undefined) base.expiresAt = item.procedure.expiresAt
   }
   return base
 }
@@ -766,7 +777,7 @@ export function createMemoryRememberTool(service: BunnyStateService): DshToolDef
   return {
     name: 'bunny_memory_remember',
     description:
-      'Persist a durable semantic profile fact or procedural workflow rule into scoped Personal Memory. Memories written during a session that ingested untrusted external input are automatically quarantined until human approval.',
+      'Persist a durable semantic profile fact or procedural workflow rule into scoped Personal Memory. Automatically deduplicates, supersedes, or merges clean conflicts on normalized keys, and auto-quarantines memories written during tainted sessions without overwriting clean active records.',
     host: 'independent',
     isConcurrencySafe: () => false,
     parameters: {
@@ -790,7 +801,7 @@ export function createMemoryRememberTool(service: BunnyStateService): DshToolDef
         },
         key: {
           type: 'string',
-          description: "Required when kind='profile': concise normalized key for the fact.",
+          description: "Required when kind='profile': concise key for the fact (normalized across separator variants).",
         },
         value: {
           type: 'string',
@@ -817,6 +828,14 @@ export function createMemoryRememberTool(service: BunnyStateService): DshToolDef
           type: 'boolean',
           description: "Optional when kind='procedure': whether this procedural rule has been verified.",
         },
+        pinned: {
+          type: 'boolean',
+          description: 'Optional: when true, pins this memory so automatic TTL expiry and capacity-capped eviction never remove it.',
+        },
+        ttl_days: {
+          type: 'number',
+          description: 'Optional: explicit time-to-live in days (converted to expiresAt; must be >= 0, 0 omits explicit expiry).',
+        },
       },
     },
     output: {
@@ -830,6 +849,15 @@ export function createMemoryRememberTool(service: BunnyStateService): DshToolDef
           scope: { type: 'string' },
           quarantined: { type: 'boolean' },
           taintSources: { type: 'array', items: { type: 'string' } },
+          conflictResolution: {
+            type: 'string',
+            enum: ['created', 'deduplicated', 'superseded', 'merged', 'quarantined_conflict'],
+          },
+          previousValue: { type: 'string' },
+          conflictingRecordId: { type: 'string' },
+          revision: { type: 'integer' },
+          pinned: { type: 'boolean' },
+          expiresAt: { type: 'number' },
         },
       },
       render(_args: unknown, value: JsonValue): DshContentBlock[] {
@@ -839,19 +867,29 @@ export function createMemoryRememberTool(service: BunnyStateService): DshToolDef
           scope?: string
           quarantined?: boolean
           taintSources?: string[]
+          conflictResolution?: string
+          previousValue?: string
+          conflictingRecordId?: string
+          revision?: number
         }
         if (obj?.quarantined) {
           const sources = Array.isArray(obj.taintSources) && obj.taintSources.length > 0
             ? obj.taintSources.join(', ')
             : 'untrusted_input'
+          const conflictNote = obj.conflictingRecordId
+            ? ` (active record ${obj.conflictingRecordId} left untouched)`
+            : ''
           return [{
             type: 'text',
-            text: `Saved ${obj.kind ?? 'memory'} ${obj.id ?? ''} (scope=${obj.scope ?? 'global'}) in QUARANTINED state due to untrusted session input [${sources}]. It will not be injected or recalled by default until reviewed by a human operator.`,
+            text: `Saved ${obj.kind ?? 'memory'} ${obj.id ?? ''} (scope=${obj.scope ?? 'global'}) in QUARANTINED state due to untrusted session input [${sources}]${conflictNote}. It will not be injected or recalled by default until reviewed by a human operator.`,
           }]
         }
+        const revTag = obj?.revision !== undefined ? `, rev=${obj.revision}` : ''
+        const resTag = obj?.conflictResolution ? `, resolution=${obj.conflictResolution}` : ''
+        const prevTag = obj?.previousValue ? ` (previous: "${obj.previousValue}")` : ''
         return [{
           type: 'text',
-          text: `Saved active ${obj?.kind ?? 'memory'} ${obj?.id ?? ''} (scope=${obj?.scope ?? 'global'}).`,
+          text: `Saved active ${obj?.kind ?? 'memory'} ${obj?.id ?? ''} (scope=${obj?.scope ?? 'global'}${revTag}${resTag})${prevTag}.`,
         }]
       },
     },
@@ -871,6 +909,20 @@ export function createMemoryRememberTool(service: BunnyStateService): DshToolDef
             throw createCodedError('scope must be a string', 'INVALID_TOOL_ARGS')
           })())
         : undefined
+      let pinned: boolean | undefined
+      if (obj.pinned !== undefined) {
+        if (typeof obj.pinned !== 'boolean') {
+          throw createCodedError('pinned must be a boolean', 'INVALID_TOOL_ARGS')
+        }
+        pinned = obj.pinned
+      }
+      let ttlDays: number | undefined
+      if (obj.ttl_days !== undefined) {
+        if (typeof obj.ttl_days !== 'number' || !Number.isFinite(obj.ttl_days) || obj.ttl_days < 0) {
+          throw createCodedError('ttl_days must be a non-negative finite number', 'INVALID_TOOL_ARGS')
+        }
+        ttlDays = obj.ttl_days
+      }
       const sessionId = exec.agent?.session?.id
       const cwd = exec.agent?.session?.header?.cwd
 
@@ -912,6 +964,8 @@ export function createMemoryRememberTool(service: BunnyStateService): DshToolDef
             value: obj.value,
             ...(confidence === undefined ? {} : { confidence }),
             ...(provenance === undefined ? {} : { provenance }),
+            ...(pinned === undefined ? {} : { pinned }),
+            ...(ttlDays === undefined ? {} : { ttl_days: ttlDays }),
           })
           return {
             id: saved.id,
@@ -919,6 +973,12 @@ export function createMemoryRememberTool(service: BunnyStateService): DshToolDef
             scope: saved.scope,
             quarantined: saved.quarantined,
             ...(saved.taintSources === undefined ? {} : { taintSources: [...saved.taintSources] }),
+            conflictResolution: saved.conflictResolution,
+            ...(saved.previousValue === undefined ? {} : { previousValue: saved.previousValue }),
+            ...(saved.conflictingRecordId === undefined ? {} : { conflictingRecordId: saved.conflictingRecordId }),
+            ...(saved.revision === undefined ? {} : { revision: saved.revision }),
+            ...(saved.pinned === undefined ? {} : { pinned: saved.pinned }),
+            ...(saved.expiresAt === undefined ? {} : { expiresAt: saved.expiresAt }),
           }
         } catch (error) {
           throw createCodedError(
@@ -946,6 +1006,8 @@ export function createMemoryRememberTool(service: BunnyStateService): DshToolDef
           triggerPattern: obj.trigger_pattern,
           ruleText: obj.rule_text,
           ...(obj.verified === undefined ? {} : { verified: obj.verified }),
+          ...(pinned === undefined ? {} : { pinned }),
+          ...(ttlDays === undefined ? {} : { ttl_days: ttlDays }),
         })
         return {
           id: saved.id,
@@ -953,6 +1015,12 @@ export function createMemoryRememberTool(service: BunnyStateService): DshToolDef
           scope: saved.scope,
           quarantined: saved.quarantined,
           ...(saved.taintSources === undefined ? {} : { taintSources: [...saved.taintSources] }),
+          conflictResolution: saved.conflictResolution,
+          ...(saved.previousValue === undefined ? {} : { previousValue: saved.previousValue }),
+          ...(saved.conflictingRecordId === undefined ? {} : { conflictingRecordId: saved.conflictingRecordId }),
+          ...(saved.revision === undefined ? {} : { revision: saved.revision }),
+          ...(saved.pinned === undefined ? {} : { pinned: saved.pinned }),
+          ...(saved.expiresAt === undefined ? {} : { expiresAt: saved.expiresAt }),
         }
       } catch (error) {
         throw createCodedError(
@@ -969,7 +1037,7 @@ export function createMemoryRecallTool(service: BunnyStateService): DshToolDefin
   return {
     name: 'bunny_memory_recall',
     description:
-      'Query scoped Personal Memory (profile facts, procedural rules, and past episodes) ranked by relevance, recency, and MemRL utility score. Quarantined memories are excluded by default unless include_quarantined is true.',
+      'Query scoped Personal Memory (profile facts, procedural rules, and past episodes) ranked by hybrid BM25 + optional dense embedding relevance, recency, and MemRL utility score. Quarantined memories are excluded by default unless include_quarantined is true.',
     host: 'independent',
     isConcurrencySafe: () => true,
     parameters: {
@@ -1100,7 +1168,7 @@ export function createMemoryRecallTool(service: BunnyStateService): DshToolDefin
       const activeScope = service.deriveRepoScope(cwd)
 
       try {
-        const recalled = service.recallMemory({
+        const recalled = await service.recallMemoryAsync({
           ...(query === undefined ? {} : { query }),
           ...(cwd === undefined ? {} : { cwd }),
           ...(scope === undefined ? {} : { scope }),
@@ -1297,7 +1365,7 @@ export function createMemoryApproveQuarantinedTool(service: BunnyStateService): 
   return {
     name: 'bunny_memory_approve_quarantined',
     description:
-      'Approve (promote into active long-term memory) or reject (permanently delete) a quarantined memory record. Requires explicit human operator confirmation and is prohibited for delegated subagents.',
+      'Approve (promote into active long-term memory, applying conflict resolution if a matching clean key exists) or reject (permanently delete) a quarantined memory record. Requires explicit human operator confirmation and is prohibited for delegated subagents.',
     host: 'independent',
     isConcurrencySafe: () => false,
     parameters: {
@@ -1332,6 +1400,12 @@ export function createMemoryApproveQuarantinedTool(service: BunnyStateService): 
           kind: { type: 'string', enum: ['profile', 'episode', 'procedure'] },
           scope: { type: 'string' },
           quarantined: { type: 'boolean' },
+          conflictResolution: {
+            type: 'string',
+            enum: ['created', 'deduplicated', 'superseded', 'merged', 'quarantined_conflict'],
+          },
+          mergedIntoId: { type: 'string' },
+          previousValue: { type: 'string' },
         },
       },
       render(_args: unknown, value: JsonValue): DshContentBlock[] {
@@ -1342,14 +1416,19 @@ export function createMemoryApproveQuarantinedTool(service: BunnyStateService): 
           status?: string
           kind?: string
           scope?: string
+          conflictResolution?: string
+          mergedIntoId?: string
         }
         if (!obj?.found) {
           return [{ type: 'text', text: `Quarantined memory "${obj?.id ?? ''}" was not found.` }]
         }
         if (obj.status === 'approved') {
+          const mergeNote = obj.mergedIntoId && obj.conflictResolution
+            ? ` (${obj.conflictResolution} into ${obj.mergedIntoId})`
+            : ''
           return [{
             type: 'text',
-            text: `Approved and promoted ${obj.kind ?? 'memory'} "${obj.id ?? ''}" (scope=${obj.scope ?? 'global'}) into active personal memory.`,
+            text: `Approved and promoted ${obj.kind ?? 'memory'} "${obj.id ?? ''}" (scope=${obj.scope ?? 'global'})${mergeNote} into active personal memory.`,
           }]
         }
         if (obj.status === 'rejected') {
@@ -1386,6 +1465,153 @@ export function createMemoryApproveQuarantinedTool(service: BunnyStateService): 
         ...(res.kind === undefined ? {} : { kind: res.kind }),
         ...(res.scope === undefined ? {} : { scope: res.scope }),
         ...(res.quarantined === undefined ? {} : { quarantined: res.quarantined }),
+        ...(res.conflictResolution === undefined ? {} : { conflictResolution: res.conflictResolution }),
+        ...(res.mergedIntoId === undefined ? {} : { mergedIntoId: res.mergedIntoId }),
+        ...(res.previousValue === undefined ? {} : { previousValue: res.previousValue }),
+      }
+    },
+  }
+}
+
+/** Create the `bunny_memory_prune` DSH tool definition. */
+export function createMemoryPruneTool(service: BunnyStateService): DshToolDefinition {
+  return {
+    name: 'bunny_memory_prune',
+    description:
+      'Prune expired personal memories (past explicit expiresAt or memoryTtlDays) and evict lowest utility*recency unpinned records exceeding memoryMaxEntriesPerScope. Pass dry_run: true to preview candidates safely; mutating prunes require human operator confirmation and are prohibited for delegated subagents.',
+    host: 'independent',
+    isConcurrencySafe: (args: unknown): boolean => {
+      if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
+        return (args as Record<string, unknown>).dry_run === true
+      }
+      return false
+    },
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        dry_run: {
+          type: 'boolean',
+          description: 'When true, return exact counts and IDs that would be pruned without modifying storage (defaults to false).',
+        },
+        scope: {
+          type: 'string',
+          description: "Optional scope to prune ('global', 'repo', 'repo:<sha12>', or 'project:<id>'). Omit to prune across all scopes.",
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'dryRun',
+          'prunedTotal',
+          'expiredCount',
+          'evictedCount',
+          'byKind',
+          'prunedIds',
+          'expiredIds',
+          'evictedIds',
+        ],
+        properties: {
+          dryRun: { type: 'boolean' },
+          scope: { type: 'string' },
+          prunedTotal: { type: 'integer' },
+          expiredCount: { type: 'integer' },
+          evictedCount: { type: 'integer' },
+          byKind: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['profile', 'episode', 'procedure'],
+            properties: {
+              profile: { type: 'integer' },
+              episode: { type: 'integer' },
+              procedure: { type: 'integer' },
+            },
+          },
+          prunedIds: { type: 'array', items: { type: 'string' } },
+          expiredIds: { type: 'array', items: { type: 'string' } },
+          evictedIds: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      render(_args: unknown, value: JsonValue): DshContentBlock[] {
+        const obj = value as {
+          dryRun?: boolean
+          scope?: string
+          prunedTotal?: number
+          expiredCount?: number
+          evictedCount?: number
+          prunedIds?: string[]
+        }
+        const scopeSuffix = obj?.scope ? ` in scope ${obj.scope}` : ' across all scopes'
+        const verb = obj?.dryRun ? 'Dry-run preview: would prune' : 'Pruned'
+        const total = obj?.prunedTotal ?? 0
+        const expired = obj?.expiredCount ?? 0
+        const evicted = obj?.evictedCount ?? 0
+        const idList = Array.isArray(obj?.prunedIds) && obj.prunedIds.length > 0
+          ? ` [${obj.prunedIds.join(', ')}]`
+          : ''
+        return [{
+          type: 'text',
+          text: `${verb} ${total} memory record(s)${scopeSuffix} (expired=${expired}, evicted=${evicted})${idList}.`,
+        }]
+      },
+    },
+    async execute(args: unknown, exec: DshToolRunContext): Promise<JsonValue> {
+      exec.signal?.throwIfAborted()
+      const obj = args === undefined || args === null
+        ? {}
+        : (typeof args === 'object' && !Array.isArray(args)
+            ? (args as Record<string, unknown>)
+            : (() => {
+                throw createCodedError('bunny_memory_prune arguments must be an object', 'INVALID_TOOL_ARGS')
+              })())
+
+      let dryRun = false
+      if (obj.dry_run !== undefined) {
+        if (typeof obj.dry_run !== 'boolean') {
+          throw createCodedError('dry_run must be a boolean', 'INVALID_TOOL_ARGS')
+        }
+        dryRun = obj.dry_run
+      }
+
+      let scope: string | undefined
+      if (obj.scope !== undefined) {
+        if (typeof obj.scope !== 'string') {
+          throw createCodedError('scope must be a string', 'INVALID_TOOL_ARGS')
+        }
+        scope = obj.scope
+      }
+
+      const cwd = exec.agent?.session?.header?.cwd
+
+      try {
+        const res = await service.pruneExpiredMemories({
+          dryRun,
+          ...(scope === undefined ? {} : { scope }),
+          ...(cwd === undefined ? {} : { cwd }),
+        })
+        return {
+          dryRun: res.dryRun,
+          ...(res.scope === undefined ? {} : { scope: res.scope }),
+          prunedTotal: res.prunedTotal,
+          expiredCount: res.expiredCount,
+          evictedCount: res.evictedCount,
+          byKind: {
+            profile: res.byKind.profile,
+            episode: res.byKind.episode,
+            procedure: res.byKind.procedure,
+          },
+          prunedIds: [...res.prunedIds],
+          expiredIds: [...res.expiredIds],
+          evictedIds: [...res.evictedIds],
+        }
+      } catch (error) {
+        throw createCodedError(
+          error instanceof Error ? error.message : String(error),
+          'INVALID_TOOL_ARGS',
+        )
       }
     },
   }

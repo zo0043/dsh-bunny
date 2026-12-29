@@ -18,6 +18,7 @@ import {
   BUNNY_STEWARD_ERROR_NAME,
   CODE_OUTBOX_L2_DENIED,
   CODE_OUTBOX_UNVERIFIED,
+  isMemoryPruneDryRun,
   isPrivilegedAdminToolCall,
   LOCAL_L0_TOOL_PATTERNS,
   matchesToolGlob,
@@ -1060,4 +1061,184 @@ test('Phase 3: memory/heartbeat L0 tools allow cleanly while privileged memory a
     assert.equal(resOverrideSub.isError, true)
     assert.equal(resOverrideSub.error.info.code, CODE_OUTBOX_L2_DENIED)
   }
+})
+
+test('Memory v0.2: bunny_memory_prune is argument-aware (dry_run: true -> L0; mutating -> L1 top-level non-bypassable ask, L2 subagent hard-deny)', async () => {
+  // Static membership & predicate checks (fail-closed unless strict boolean dry_run === true)
+  assert.equal(LOCAL_L0_TOOL_PATTERNS.includes('bunny_memory_prune'), false)
+  assert.equal(PRIVILEGED_ADMIN_TOOLS.has('bunny_memory_prune'), false)
+  assert.equal(isMemoryPruneDryRun({ dry_run: true }), true)
+  assert.equal(isMemoryPruneDryRun({ dry_run: true, scope: 'global' }), true)
+  assert.equal(isMemoryPruneDryRun({ dry_run: false }), false)
+  assert.equal(isMemoryPruneDryRun({}), false)
+  assert.equal(isMemoryPruneDryRun(undefined), false)
+  assert.equal(isMemoryPruneDryRun({ dry_run: 'true' }), false)
+
+  assert.equal(isPrivilegedAdminToolCall('bunny_memory_prune', { dry_run: true }), false)
+  assert.equal(isPrivilegedAdminToolCall('bunny_memory_prune', { dry_run: false }), true)
+  assert.equal(isPrivilegedAdminToolCall('bunny_memory_prune', {}), true)
+  assert.equal(isPrivilegedAdminToolCall('bunny_memory_prune'), true)
+  assert.equal(isPrivilegedAdminToolCall('bunny_memory_prune', { dry_run: 'true' }), true)
+
+  // Use lightweight bunnyState stub to isolate Steward's defense-in-depth Outbox gate
+  const harness = createFullMockHarness()
+  harness.ctx.provide('bunnyState', {
+    getLedger() {
+      return undefined
+    },
+    isVerificationCurrent() {
+      return true
+    },
+  })
+
+  const outboxDefaultLevel = volatile('L0')
+  const outboxToolOverrides = volatile({})
+  apply(harness.ctx, {
+    outboxDefaultLevel,
+    outboxToolOverrides,
+    enableSessionAllowlist: true,
+  })
+
+  const steward = harness.ctx.get('bunnySteward')
+  const controller = new AbortController()
+  const pruneCount = registerEchoTool(harness.tools, 'bunny_memory_prune')
+
+  const rootAgent = harness.agents.createMockAgent({ id: 'sess-prune-root' })
+  const subagentByOrigin = harness.agents.createMockAgent({
+    id: 'sess-prune-sub-origin',
+    header: { origin: 'subagent', delegationDepth: 1, parentSession: 'sess-prune-root' },
+  })
+  const subagentByDepth = harness.agents.createMockAgent({
+    id: 'sess-prune-sub-depth',
+    header: { origin: 'user', delegationDepth: 1, parentSession: 'sess-prune-root' },
+  })
+  const subagentByRuntimeDepth = harness.agents.createMockAgent({
+    id: 'sess-prune-sub-runtime',
+    header: { origin: 'user', delegationDepth: 0, parentSession: 'sess-prune-root' },
+    agentOptions: { subagentDepth: 1 },
+  })
+
+  const capturedAsks = []
+  harness.tools.setApprovalHandler((exec, decision) => {
+    capturedAsks.push({ tool: exec.name, args: exec.arguments, decision })
+    return 'allowed-once'
+  })
+
+  // 1. dry_run: true classifies as L0 and executes freely for both root and subagents
+  const clsDryRoot = steward.classifyOutboxTool('bunny_memory_prune', { args: { dry_run: true } })
+  assert.equal(clsDryRoot.level, 'L0')
+  assert.equal(clsDryRoot.matchedRule, 'local-l0:bunny_memory_prune:dry_run')
+  assert.equal(clsDryRoot.isDeliverable, false)
+
+  const clsDrySub = steward.classifyOutboxTool('bunny_memory_prune', { args: { dry_run: true }, isSubagent: true })
+  assert.equal(clsDrySub.level, 'L0')
+  assert.equal(clsDrySub.matchedRule, 'local-l0:bunny_memory_prune:dry_run')
+
+  const resDryRoot = await harness.tools.executeTool({
+    callId: 'c-prune-dry-root',
+    name: 'bunny_memory_prune',
+    arguments: { dry_run: true },
+    agent: rootAgent,
+    signal: controller.signal,
+  })
+  assert.equal(resDryRoot.isError, false)
+
+  const resDrySub = await harness.tools.executeTool({
+    callId: 'c-prune-dry-sub',
+    name: 'bunny_memory_prune',
+    arguments: { dry_run: true, scope: 'global' },
+    agent: subagentByOrigin,
+    signal: controller.signal,
+  })
+  assert.equal(resDrySub.isError, false)
+  assert.equal(pruneCount(), 2)
+  assert.equal(capturedAsks.length, 0, 'dry_run: true must not trigger approval asks')
+
+  // 2. Mutating calls (dry_run: false, omitted {}, and non-boolean 'true') classify as L1 at root (even when outboxDefaultLevel === 'L0')
+  for (const [label, args] of [
+    ['false', { dry_run: false }],
+    ['omitted', {}],
+    ['string-true', { dry_run: 'true' }],
+  ]) {
+    const clsMutRoot = steward.classifyOutboxTool('bunny_memory_prune', { args })
+    assert.equal(clsMutRoot.level, 'L1', `expected L1 for root mutating prune (${label})`)
+    assert.equal(clsMutRoot.matchedRule, 'privileged-admin:bunny_memory_prune')
+
+    const clsMutSub = steward.classifyOutboxTool('bunny_memory_prune', { args, isSubagent: true })
+    assert.equal(clsMutSub.level, 'L2', `expected L2 for subagent mutating prune (${label})`)
+    assert.equal(clsMutSub.matchedRule, 'privileged-admin-subagent:bunny_memory_prune')
+
+    const asksBefore = capturedAsks.length
+    const resMutRoot = await harness.tools.executeTool({
+      callId: `c-prune-mut-root-${label}`,
+      name: 'bunny_memory_prune',
+      arguments: args,
+      agent: rootAgent,
+      signal: controller.signal,
+    })
+    assert.equal(resMutRoot.isError, false)
+    assert.equal(capturedAsks.length, asksBefore + 1, `expected L1 ask for root mutating prune (${label})`)
+    assert.equal(capturedAsks.at(-1).decision.kind, 'ask')
+    assert.match(capturedAsks.at(-1).decision.reason, /privileged admin tool/i)
+    assert.equal(typeof capturedAsks.at(-1).decision.displayReason.en, 'string')
+    assert.equal(typeof capturedAsks.at(-1).decision.displayReason.zh, 'string')
+  }
+
+  // 3. Session allowlist (exact & wildcard) MUST NEVER bypass mutating bunny_memory_prune L1 ask
+  steward.approveToolForSession(rootAgent.session.id, 'bunny_memory_prune')
+  steward.approveToolForSession(rootAgent.session.id, 'bunny_memory_*')
+  assert.equal(steward.isApprovedForSession(rootAgent.session.id, 'bunny_memory_prune'), true)
+
+  const asksBeforeAllowlist = capturedAsks.length
+  const resAllowlisted = await harness.tools.executeTool({
+    callId: 'c-prune-allowlist-bypass-check',
+    name: 'bunny_memory_prune',
+    arguments: { dry_run: false },
+    agent: rootAgent,
+    signal: controller.signal,
+  })
+  assert.equal(resAllowlisted.isError, false)
+  assert.equal(capturedAsks.length, asksBeforeAllowlist + 1, 'session allowlist must NEVER bypass mutating bunny_memory_prune')
+
+  // 4. Delegated subagents get L2 hard-deny for mutating prune (zero asks, zero execution)
+  const asksBeforeSub = capturedAsks.length
+  const countBeforeSub = pruneCount()
+  for (const sub of [subagentByOrigin, subagentByDepth, subagentByRuntimeDepth]) {
+    for (const [label, args] of [['false', { dry_run: false }], ['omitted', {}]]) {
+      const resSub = await harness.tools.executeTool({
+        callId: `c-prune-sub-${sub.id}-${label}`,
+        name: 'bunny_memory_prune',
+        arguments: args,
+        agent: sub,
+        signal: controller.signal,
+      })
+      assert.equal(resSub.isError, true, `expected L2 hard-deny for ${sub.id} (${label})`)
+      assert.equal(resSub.error.info.name, BUNNY_STEWARD_ERROR_NAME)
+      assert.equal(resSub.error.info.code, CODE_OUTBOX_L2_DENIED)
+    }
+  }
+  assert.equal(capturedAsks.length, asksBeforeSub)
+  assert.equal(pruneCount(), countBeforeSub)
+
+  // 5. outboxToolOverrides L0 works at top-level for testing while subagents stay hard-denied
+  outboxToolOverrides.set({ bunny_memory_prune: 'L0' })
+  const resOverrideRoot = await harness.tools.executeTool({
+    callId: 'c-prune-override-root',
+    name: 'bunny_memory_prune',
+    arguments: {},
+    agent: rootAgent,
+    signal: controller.signal,
+  })
+  assert.equal(resOverrideRoot.isError, false)
+  assert.equal(capturedAsks.length, asksBeforeSub)
+
+  const resOverrideSub = await harness.tools.executeTool({
+    callId: 'c-prune-override-sub',
+    name: 'bunny_memory_prune',
+    arguments: {},
+    agent: subagentByOrigin,
+    signal: controller.signal,
+  })
+  assert.equal(resOverrideSub.isError, true)
+  assert.equal(resOverrideSub.error.info.code, CODE_OUTBOX_L2_DENIED)
 })

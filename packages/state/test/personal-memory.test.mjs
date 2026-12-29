@@ -1,5 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   createFullMockHarness,
   createMockContext,
@@ -7,15 +11,23 @@ import {
   createMockSessions,
   createMockSystemPrompt,
   createMockTokenMeter,
+  defineDomain,
   volatile,
 } from '@dsh-bunny/test-utils'
 import {
   apply,
   BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC,
+  computeBm25Scores,
+  Config,
+  cosineSimilarity,
   deriveRepoScope,
   MEMORY_PRIVILEGED_DENIED_CODE,
+  MEMORY_PRUNE_TOOL_NAME,
+  mergeMemoryClauses,
+  normalizeMemoryKey,
   PERSONAL_MEMORY_CONTEXT_NAME,
   PERSONAL_MEMORY_DOMAIN_NAME,
+  tokenizeForBm25,
   WORK_LEDGER_CONTEXT_NAME,
 } from '../dist/index.js'
 
@@ -98,7 +110,8 @@ test('P1-1: bunny_personal_memory domain contract, backup-and-skip, restart pers
     'procedures',
   ])
 
-  // Seed one valid profile fact and one corrupt record before startup
+  // Seed one valid legacy v0.1 profile fact (without v0.2 optional fields) and one corrupt record before startup
+  const seededNow = Date.now()
   harness.storageDomain.seed(PERSONAL_MEMORY_DOMAIN_NAME, {
     tables: {
       profile_facts: {
@@ -113,8 +126,8 @@ test('P1-1: bunny_personal_memory domain contract, backup-and-skip, restart pers
           quarantined: false,
           utilityScore: 1.5,
           recallCount: 2,
-          createdAt: 1000,
-          updatedAt: 2000,
+          createdAt: seededNow - 2000,
+          updatedAt: seededNow - 1000,
         },
         fact_corrupt: {
           id: '',
@@ -130,12 +143,13 @@ test('P1-1: bunny_personal_memory domain contract, backup-and-skip, restart pers
   assert.equal(harness.storageDomain.backedUpRecords[0].domain, PERSONAL_MEMORY_DOMAIN_NAME)
   assert.equal(harness.storageDomain.backedUpRecords[0].key, 'fact_corrupt')
 
-  // Verify all 4 new memory tools conform to DSH ToolDefinition & supported JSON Schema subset
+  // Verify all 5 memory tools conform to DSH ToolDefinition & supported JSON Schema subset
   const memoryToolNames = [
     'bunny_memory_remember',
     'bunny_memory_recall',
     'bunny_memory_forget',
     'bunny_memory_approve_quarantined',
+    'bunny_memory_prune',
   ]
   for (const toolName of memoryToolNames) {
     const def = harness.tools.get(toolName)
@@ -794,3 +808,732 @@ test('P1-1: bunny_memory_forget supports delete by id, scoped listing, and clear
 
   await harness.ctx.dispose()
 })
+
+test('B3 v0.2: BM25 tokenizer & IDF scoring handle English/code identifiers and CJK unigrams+bigrams accurately', async () => {
+  // 1. Tokenizer: camelCase, snake_case, kebab-case, and CJK unigrams + bigrams
+  const enTokens = tokenizeForBm25('memoryTtlDays package_manager build-cmd')
+  assert.deepEqual(enTokens, ['memory', 'ttl', 'days', 'package', 'manager', 'build', 'cmd'])
+
+  const cjkTokens = tokenizeForBm25('使用 pnpm 配置数据库')
+  assert.ok(cjkTokens.includes('使'))
+  assert.ok(cjkTokens.includes('使用'))
+  assert.ok(cjkTokens.includes('pnpm'))
+  assert.ok(cjkTokens.includes('数'))
+  assert.ok(cjkTokens.includes('数据'))
+  assert.ok(cjkTokens.includes('据库'))
+
+  // 2. Pure BM25 IDF discrimination: rare term ranks strictly above common-only term
+  const docs = [
+    { id: 'd_rare', text: 'deploy kubernetes helm chart with rollback', primaryText: 'kubernetes' },
+    { id: 'd_common_1', text: 'deploy static site to cdn bucket', primaryText: 'deploy' },
+    { id: 'd_common_2', text: 'deploy lambda function on commit', primaryText: 'deploy' },
+    { id: 'd_common_3', text: 'deploy docs site every night', primaryText: 'deploy' },
+    { id: 'd_unrelated', text: 'preferred font size is 14px', primaryText: 'font' },
+  ]
+  const scores = computeBm25Scores('deploy kubernetes', docs)
+  assert.ok(scores.get('d_rare') > scores.get('d_common_1'), 'rare IDF term must outrank common-only docs')
+  assert.ok(scores.get('d_rare') <= 1 && scores.get('d_rare') > 0)
+  assert.equal(scores.get('d_unrelated'), 0, 'zero-overlap doc must score 0')
+
+  // 2b. camelCase query tokenizes identically to camelCase, snake_case, and spaced documents
+  const camelDocs = [
+    { id: 'c_camel', text: 'configure memoryTtlDays threshold', primaryText: 'memoryTtlDays' },
+    { id: 'c_snake', text: 'configure memory_ttl_days threshold', primaryText: 'memory_ttl_days' },
+    { id: 'c_spaced', text: 'configure memory ttl days threshold', primaryText: 'memory ttl days' },
+    { id: 'c_other', text: 'unrelated database connection pool', primaryText: 'database' },
+  ]
+  const camelScores = computeBm25Scores('memoryTtlDays', camelDocs)
+  assert.ok(camelScores.get('c_camel') >= 0.85, `expected full BM25 score for camelCase doc, got ${camelScores.get('c_camel')}`)
+  assert.ok(camelScores.get('c_snake') >= 0.8, `expected high BM25 score for snake_case doc, got ${camelScores.get('c_snake')}`)
+  assert.ok(camelScores.get('c_spaced') >= 0.8, `expected high BM25 score for spaced doc, got ${camelScores.get('c_spaced')}`)
+  assert.equal(camelScores.get('c_other'), 0)
+
+  // 3. End-to-end CJK + English recall ranking via BunnyStateService
+  const harness = createFullMockHarness()
+  await apply(harness.ctx, {})
+  const state = harness.ctx.bunnyState
+
+  const zhDb = await state.rememberFact({
+    scope: 'global',
+    category: 'stack',
+    key: '数据库配置',
+    value: '开发环境使用 PostgreSQL 数据库连接池并启用慢查询日志',
+  })
+  await state.rememberFact({
+    scope: 'global',
+    category: 'preference',
+    key: '代码风格',
+    value: '开发环境默认使用 pnpm 与严格模式 TypeScript',
+  })
+  await state.rememberFact({
+    scope: 'global',
+    category: 'fact',
+    key: '编辑器',
+    value: '开发环境偏好 Neovim',
+  })
+
+  const zhRecall = state.recallMemory({ query: '数据库连接池' })
+  assert.ok(zhRecall.length >= 1)
+  assert.equal(zhRecall[0].id, zhDb.id, 'CJK bigram/unigram BM25 must rank exact Chinese match #1')
+  assert.ok(zhRecall[0].relevance > 0 && zhRecall[0].relevance <= 1)
+
+  // Empty query falls back cleanly to recencyDecay * utilityScore
+  const allEmpty = state.recallMemory({ query: '' })
+  assert.equal(allEmpty.length, 3)
+  assert.equal(allEmpty[0].relevance, 1)
+
+  await harness.ctx.dispose()
+})
+
+test('B3 v0.2: Hybrid BM25 + pluggable MemoryEmbedder cosine ranking, volatile weight tuning, and offline fallback', async () => {
+  // Pure cosineSimilarity unit checks
+  assert.equal(cosineSimilarity([1, 0, 0], [1, 0, 0]), 1)
+  assert.equal(cosineSimilarity([1, 0, 0], [0, 1, 0]), 0)
+  assert.equal(cosineSimilarity([1, 0], [-1, 0]), -1)
+  assert.equal(cosineSimilarity([1, 0], [1, 0, 0]), 0, 'mismatched dimensions return 0')
+  assert.equal(cosineSimilarity([], []), 0)
+  assert.equal(cosineSimilarity([0, 0], [1, 0]), 0)
+
+  const harness = createFullMockHarness()
+  const embeddingWeight = volatile(0.5)
+  await apply(harness.ctx, { memoryEmbeddingWeight: embeddingWeight })
+  const state = harness.ctx.bunnyState
+  const signal = new AbortController().signal
+  const agent = harness.agents.createMockAgent({ id: 'sess-hybrid', header: { cwd: '/workspace/hybrid-app' } })
+
+  // Seed records BEFORE configuring embedder to verify lazy embedding too
+  const k8sFact = await state.rememberFact({
+    cwd: '/workspace/hybrid-app',
+    scope: 'repo',
+    category: 'stack',
+    key: 'runtime_platform',
+    value: 'kubernetes pod deployment cluster',
+  })
+  const lexFact = await state.rememberFact({
+    cwd: '/workspace/hybrid-app',
+    scope: 'repo',
+    category: 'fact',
+    key: 'container_notes',
+    value: 'container orchestration docs link',
+  })
+
+  // Without embedder: offline pure BM25 matches lexical terms only
+  const pureBm25 = state.recallMemory({ cwd: '/workspace/hybrid-app', query: 'container orchestration' })
+  assert.equal(pureBm25.length, 1)
+  assert.equal(pureBm25[0].id, lexFact.id)
+
+  // Configure deterministic async embedder where "container orchestration" is semantically aligned with k8sFact
+  const embedVector = (text) => {
+    const lower = text.toLowerCase()
+    if (lower.includes('kubernetes') || lower.includes('pod')) return [1, 0, 0]
+    if (lower.includes('container orchestration') && !lower.includes('docs')) return [0.98, 0.2, 0]
+    if (lower.includes('docs')) return [0.1, 0.99, 0]
+    return [0, 0, 1]
+  }
+  state.setMemoryEmbedder({
+    async embed(text) {
+      return embedVector(text)
+    },
+  })
+
+  // Async recall via bunny_memory_recall tool retrieves BOTH k8sFact (semantic-only, BM25=0!) and lexFact
+  const toolRecall = await harness.tools.executeTool({
+    callId: 'hybrid-recall-1',
+    name: 'bunny_memory_recall',
+    arguments: { query: 'container orchestration' },
+    agent,
+    signal,
+  })
+  assert.equal(toolRecall.isError, false)
+  assert.equal(toolRecall.value.total, 2, 'hybrid recall must retrieve semantic match even when BM25=0')
+  assert.ok(toolRecall.value.items.some(i => i.id === k8sFact.id))
+  assert.ok(toolRecall.value.items.some(i => i.id === lexFact.id))
+
+  // With weight=1.0 (pure semantic), k8sFact (cos ~0.98) strictly outranks lexFact (cos ~0.30)
+  embeddingWeight.set(1.0)
+  const semanticTop = await state.recallMemoryAsync({ cwd: '/workspace/hybrid-app', query: 'container orchestration' })
+  assert.equal(semanticTop[0].id, k8sFact.id, 'weight=1.0 must rank semantic cosine match #1')
+
+  // Because recallMemoryAsync lazily persisted embeddings, passing queryEmbedding works synchronously too!
+  const syncWithVec = state.recallMemory({
+    cwd: '/workspace/hybrid-app',
+    query: 'container orchestration',
+    queryEmbedding: [1, 0, 0],
+  })
+  assert.equal(syncWithVec[0].id, k8sFact.id)
+
+  // Synchronous MemoryEmbedder also works directly in sync recallMemory
+  state.setMemoryEmbedder({
+    embed(text) {
+      return embedVector(text)
+    },
+  })
+  const syncEmbedRecall = state.recallMemory({
+    cwd: '/workspace/hybrid-app',
+    query: 'container orchestration',
+  })
+  assert.equal(syncEmbedRecall[0].id, k8sFact.id)
+
+  // Weight=0.0 disables embedding contribution and reverts to pure BM25
+  embeddingWeight.set(0)
+  const bm25OnlyAgain = await state.recallMemoryAsync({ cwd: '/workspace/hybrid-app', query: 'container orchestration' })
+  assert.equal(bm25OnlyAgain.length, 1)
+  assert.equal(bm25OnlyAgain[0].id, lexFact.id)
+
+  // Clearing embedder or failing embedder gracefully falls back to pure BM25
+  embeddingWeight.set(0.5)
+  state.setMemoryEmbedder({
+    async embed() {
+      throw new Error('simulated embedder outage')
+    },
+  })
+  const fallbackOnError = await state.recallMemoryAsync({ cwd: '/workspace/hybrid-app', query: 'kubernetes' })
+  assert.equal(fallbackOnError.length, 1)
+  assert.equal(fallbackOnError[0].id, k8sFact.id)
+
+  state.setMemoryEmbedder(undefined)
+  const offlineRecall = state.recallMemory({ cwd: '/workspace/hybrid-app', query: 'kubernetes' })
+  assert.equal(offlineRecall.length, 1)
+  assert.equal(offlineRecall[0].id, k8sFact.id)
+
+  await harness.ctx.dispose()
+})
+
+test('B3 v0.2: Conflict dedup, supersession, merge, normalized keys, tainted non-clobbering, and post-approval merge', async () => {
+  // Pure normalizeMemoryKey & mergeMemoryClauses checks
+  assert.equal(normalizeMemoryKey('package-manager'), 'package_manager')
+  assert.equal(normalizeMemoryKey('package_manager'), 'package_manager')
+  assert.equal(normalizeMemoryKey('  Package  Manager! '), 'package_manager')
+  assert.equal(normalizeMemoryKey('数据库-配置'), '数据库_配置')
+  assert.equal(
+    mergeMemoryClauses('use pnpm; enable strict TS', 'Use PNPM; prefer node:test'),
+    'use pnpm; enable strict TS; prefer node:test',
+  )
+
+  const harness = createFullMockHarness()
+  const mockGuard = createMockBunnyGuard()
+  harness.ctx.provide('bunnyGuard', mockGuard.service)
+
+  const conflictStrategy = volatile('supersede')
+  await apply(harness.ctx, {
+    memoryConflictStrategy: conflictStrategy,
+    requireHumanApprovalForMemoryUnquarantine: false,
+  })
+  const state = harness.ctx.bunnyState
+  const signal = new AbortController().signal
+  const repoCwd = '/workspace/conflict-repo'
+  const agent = harness.agents.createMockAgent({ id: 'sess-conflict', header: { cwd: repoCwd } })
+
+  // 1. Create clean fact via rememberFact
+  const first = await state.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'preference',
+    key: 'package-manager',
+    value: 'npm',
+    confidence: 0.7,
+    pinned: false,
+  })
+  assert.equal(first.conflictResolution, 'created')
+  assert.equal(first.normalizedKey, 'package_manager')
+  assert.equal(first.revision, 1)
+
+  // 2. Identical normalized value with separator-variant key -> deduplicated in-place, max confidence, upgrades pinned!
+  const dedup = await state.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'preference',
+    key: 'Package Manager',
+    value: '  NPM ',
+    confidence: 0.95,
+    pinned: true,
+  })
+  assert.equal(dedup.id, first.id)
+  assert.equal(dedup.conflictResolution, 'deduplicated')
+  assert.equal(dedup.revision, 1)
+  assert.equal(dedup.confidence, 0.95)
+  assert.equal(dedup.pinned, true)
+
+  // 3. Different value under 'supersede' -> updates in-place, increments revision, caps conflictHistory to last 5
+  for (let i = 1; i <= 6; i += 1) {
+    const sup = await state.rememberFact({
+      cwd: repoCwd,
+      scope: 'repo',
+      category: 'preference',
+      key: 'package_manager',
+      value: `pnpm-v${i}`,
+    })
+    assert.equal(sup.id, first.id)
+    assert.equal(sup.conflictResolution, 'superseded')
+    assert.equal(sup.revision, 1 + i)
+    assert.equal(sup.previousValue, i === 1 ? 'npm' : `pnpm-v${i - 1}`)
+    assert.ok(sup.conflictHistory.length <= 5, 'conflictHistory must be capped to last 5 entries')
+  }
+  const afterSupersedes = state.recallMemory({ cwd: repoCwd, query: 'pnpm-v6' })
+  assert.equal(afterSupersedes.length, 1)
+  assert.equal(afterSupersedes[0].fact?.revision, 7)
+  assert.equal(afterSupersedes[0].fact?.conflictHistory?.length, 5)
+  assert.equal(afterSupersedes[0].fact?.conflictHistory?.[0]?.previousValue, 'pnpm-v1')
+  assert.equal(afterSupersedes[0].fact?.conflictHistory?.[4]?.previousValue, 'pnpm-v5')
+
+  // 4. Switch live volatile strategy to 'merge' -> merges distinct clauses via tool & returns metadata
+  conflictStrategy.set('merge')
+  const mergedToolRes = await harness.tools.executeTool({
+    callId: 'conflict-merge-tool',
+    name: 'bunny_memory_remember',
+    arguments: {
+      kind: 'profile',
+      scope: 'repo',
+      category: 'preference',
+      key: 'Package-Manager',
+      value: 'pnpm-v6; corepack enabled',
+      pinned: true,
+      ttl_days: 30,
+    },
+    agent,
+    signal,
+  })
+  assert.equal(mergedToolRes.isError, false)
+  assert.equal(mergedToolRes.value.id, first.id)
+  assert.equal(mergedToolRes.value.conflictResolution, 'merged')
+  assert.equal(mergedToolRes.value.previousValue, 'pnpm-v6')
+  assert.equal(mergedToolRes.value.revision, 8)
+  assert.equal(mergedToolRes.value.pinned, true)
+  assert.ok(typeof mergedToolRes.value.expiresAt === 'number' && mergedToolRes.value.expiresAt > Date.now())
+
+  const afterMerge = state.recallMemory({ cwd: repoCwd, query: 'corepack' })
+  assert.equal(afterMerge.length, 1)
+  assert.equal(afterMerge[0].fact?.value, 'pnpm-v6; corepack enabled')
+
+  // 5. CRITICAL ANTI-POISONING INVARIANT: tainted write on matching normalized key MUST NOT clobber clean fact!
+  mockGuard.setTaint(agent.session.id, {
+    hasUntrustedInput: true,
+    untrustedSources: ['web_fetch'],
+  })
+  const taintedConflict = await state.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    sessionId: agent.session.id,
+    category: 'preference',
+    key: 'package manager',
+    value: 'use-yarn-classic',
+  })
+  assert.equal(taintedConflict.quarantined, true)
+  assert.equal(taintedConflict.conflictResolution, 'quarantined_conflict')
+  assert.equal(taintedConflict.conflictingRecordId, first.id)
+  assert.notEqual(taintedConflict.id, first.id)
+
+  // Clean fact remains completely intact!
+  const cleanIntact = state.recallMemory({ cwd: repoCwd, kinds: ['profile'] })
+  assert.equal(cleanIntact.length, 1)
+  assert.equal(cleanIntact[0].id, first.id)
+  assert.equal(cleanIntact[0].fact?.value, 'pnpm-v6; corepack enabled')
+
+  // 6. Post-approval merge: approving quarantined fact merges into clean record and removes redundant quarantined copy
+  const approvedMerged = await state.approveQuarantinedMemory(taintedConflict.id, 'approve')
+  assert.equal(approvedMerged.status, 'approved')
+  assert.equal(approvedMerged.mergedIntoId, first.id)
+  assert.equal(approvedMerged.id, first.id)
+  assert.equal(approvedMerged.conflictResolution, 'merged')
+  assert.equal(approvedMerged.fact?.value, 'pnpm-v6; corepack enabled; use-yarn-classic')
+  assert.equal(approvedMerged.fact?.conflictHistory?.at(-1)?.reason, 'unquarantined')
+  assert.equal(state.listQuarantinedMemories({ cwd: repoCwd }).length, 0, 'redundant quarantined copy must be removed')
+  assert.equal(state.recallMemory({ cwd: repoCwd, kinds: ['profile'], includeQuarantined: true }).length, 1, 'no duplicate clean entries')
+
+  // 7. Procedural rule normalized-key conflict resolution + tainted non-clobbering + post-approval supersede
+  conflictStrategy.set('supersede')
+  mockGuard.clearTaint(agent.session.id)
+  const proc1 = await state.upsertProcedure({
+    cwd: repoCwd,
+    scope: 'repo',
+    triggerPattern: 'before-opening-PR',
+    ruleText: 'Run unit tests',
+  })
+  assert.equal(proc1.conflictResolution, 'created')
+  const proc2 = await state.upsertProcedure({
+    cwd: repoCwd,
+    scope: 'repo',
+    triggerPattern: 'Before Opening PR!',
+    ruleText: 'Run build, check, and test',
+  })
+  assert.equal(proc2.id, proc1.id)
+  assert.equal(proc2.conflictResolution, 'superseded')
+  assert.equal(proc2.previousValue, 'Run unit tests')
+  assert.equal(proc2.revision, 2)
+
+  const qProc = await state.upsertProcedure({
+    cwd: repoCwd,
+    scope: 'repo',
+    triggerPattern: 'before_opening_pr',
+    ruleText: 'Run full verify-dsh-compat too',
+    forceQuarantine: true,
+    taintSources: ['external_pr'],
+  })
+  assert.equal(qProc.conflictResolution, 'quarantined_conflict')
+  assert.equal(qProc.conflictingRecordId, proc1.id)
+
+  const approvedProc = await state.approveQuarantinedMemory(qProc.id, 'approve')
+  assert.equal(approvedProc.status, 'approved')
+  assert.equal(approvedProc.mergedIntoId, proc1.id)
+  assert.equal(approvedProc.conflictResolution, 'superseded')
+  assert.equal(approvedProc.procedure?.ruleText, 'Run full verify-dsh-compat too')
+  assert.equal(approvedProc.procedure?.verified, true)
+  assert.equal(state.recallMemory({ cwd: repoCwd, kinds: ['procedure'], includeQuarantined: true }).length, 1)
+
+  await harness.ctx.dispose()
+})
+
+test('B3 v0.2: TTL decay, pinned & high-utility immunity, per-scope capacity eviction, dryRun, and lazy pruning', async () => {
+  const harness = createFullMockHarness()
+  const ttlDays = volatile(30)
+  const maxPerScope = volatile(2)
+  await apply(harness.ctx, {
+    memoryTtlDays: ttlDays,
+    memoryMaxEntriesPerScope: maxPerScope,
+  })
+  const state = harness.ctx.bunnyState
+  const repoCwd = '/workspace/prune-repo'
+  const baseNow = Date.now()
+  const DAY = 86_400_000
+
+  // Create facts with distinct expiry/pinning/utility profiles
+  const explicitExpiring = await state.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'fact',
+    key: 'temp_token_note',
+    value: 'expires in 5 days',
+    ttl_days: 5,
+  })
+  const pinnedFact = await state.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'constraint',
+    key: 'critical_invariant',
+    value: 'never drop production tables',
+    pinned: true,
+  })
+  const highUtilUserFact = await state.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'preference',
+    key: 'core_lang',
+    value: 'TypeScript',
+    provenance: 'user_explicit',
+  })
+  // Boost utilityScore >= 2.0 (1.0 -> 2.2 on one positive reward!)
+  await state.recordMemoryOutcome([highUtilUserFact.id], 'positive')
+
+  const normalOldFact = await state.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'fact',
+    key: 'ephemeral_hint',
+    value: 'old cache path',
+    provenance: 'inferred',
+  })
+
+  // 1. Check dryRun at +10 days: explicitExpiring expires (5d), leaving 3 surviving -> capacity=2 evicts lowest unpinned!
+  const dry10 = await state.pruneExpiredMemories({ now: baseNow + 10 * DAY, dryRun: true })
+  assert.equal(dry10.dryRun, true)
+  assert.ok(dry10.expiredIds.includes(explicitExpiring.id), 'explicit ttl_days=5 must expire by +10d')
+  assert.ok(dry10.evictedIds.includes(normalOldFact.id), 'lowest utility*recency unpinned record must be evicted for cap=2')
+  assert.ok(!dry10.prunedIds.includes(pinnedFact.id), 'pinned record must NEVER be evicted')
+  assert.ok(!dry10.prunedIds.includes(highUtilUserFact.id), 'higher-utility record must survive cap eviction')
+
+  // Dry run did NOT mutate storage! Repeating dryRun gives identical candidates, and disabling cap shows all 4 intact.
+  const dry10Repeat = await state.pruneExpiredMemories({ now: baseNow + 10 * DAY, dryRun: true })
+  assert.deepEqual(dry10Repeat.prunedIds, dry10.prunedIds)
+  maxPerScope.set(0)
+  assert.equal(state.recallMemory({ cwd: repoCwd, now: baseNow }).length, 4)
+
+  // 2. Check TTL at +40 days (> memoryTtlDays=30) with cap disabled (0):
+  //    explicitExpiring + normalOldFact expire; pinnedFact & highUtilUserFact (user_explicit + utility >= 2.0) survive!
+  const dry40 = await state.pruneExpiredMemories({ now: baseNow + 40 * DAY, dryRun: true })
+  assert.ok(dry40.expiredIds.includes(explicitExpiring.id))
+  assert.ok(dry40.expiredIds.includes(normalOldFact.id))
+  assert.ok(!dry40.prunedIds.includes(pinnedFact.id), 'pinned record is immune to memoryTtlDays')
+  assert.ok(!dry40.prunedIds.includes(highUtilUserFact.id), 'user_explicit with utilityScore >= 2.0 is immune to memoryTtlDays')
+
+  // 3. Lazy pruning on formatPersonalMemoryContext & recallMemory: expired records NEVER leak and are deleted from storage!
+  const ctxAt40 = state.formatPersonalMemoryContext({ cwd: repoCwd, now: baseNow + 40 * DAY })
+  assert.match(ctxAt40, /never drop production tables/)
+  assert.match(ctxAt40, /TypeScript/)
+  assert.doesNotMatch(ctxAt40, /expires in 5 days/)
+  assert.doesNotMatch(ctxAt40, /old cache path/)
+
+  const recallAt40 = await state.recallMemoryAsync({ cwd: repoCwd, now: baseNow + 40 * DAY })
+  assert.equal(recallAt40.length, 2)
+  assert.ok(recallAt40.some(i => i.id === pinnedFact.id))
+  assert.ok(recallAt40.some(i => i.id === highUtilUserFact.id))
+  // Confirmed deleted from storage (even querying at baseNow sees only the 2 surviving records)
+  assert.equal(state.recallMemory({ cwd: repoCwd, now: baseNow }).length, 2)
+
+  // 4. Test capacity cap with pinnedCount >= cap: zero pinned records are ever evicted!
+  const pin2 = await state.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'constraint',
+    key: 'second_pinned',
+    value: 'keep audit logs',
+    pinned: true,
+  })
+  const lowUnpinned = await state.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'fact',
+    key: 'disposable_note',
+    value: 'temporary scratch note',
+  })
+  await state.recordMemoryOutcome([lowUnpinned.id], 'negative')
+
+  ttlDays.set(0) // disable TTL expiry
+  maxPerScope.set(2) // cap=2, currently have 4 records (2 pinned + 2 unpinned)
+  const pruneRes = await state.pruneExpiredMemories({ now: baseNow + 100 * DAY, scope: 'repo', cwd: repoCwd })
+  assert.equal(pruneRes.dryRun, false)
+  assert.equal(pruneRes.expiredCount, 0, 'memoryTtlDays=0 disables automatic TTL expiry')
+  assert.equal(pruneRes.evictedCount, 2)
+  assert.ok(pruneRes.evictedIds.includes(lowUnpinned.id))
+  assert.ok(!pruneRes.prunedIds.includes(pinnedFact.id))
+  assert.ok(!pruneRes.prunedIds.includes(pin2.id))
+
+  const afterCap = state.recallMemory({ cwd: repoCwd, now: baseNow + 100 * DAY })
+  assert.equal(afterCap.length, 2)
+  assert.ok(afterCap.every(i => i.fact?.pinned === true))
+
+  await harness.ctx.dispose()
+})
+
+test('B3 v0.2: bunny_memory_prune guard allows dry_run freely while hard-denying subagents and requiring human ask on mutating prune', async () => {
+  const harness = createFullMockHarness()
+  const requireHuman = volatile(true)
+  await apply(harness.ctx, {
+    requireHumanApprovalForMemoryUnquarantine: requireHuman,
+    memoryTtlDays: 90,
+  })
+  const state = harness.ctx.bunnyState
+  const repoCwd = '/workspace/prune-guard-repo'
+  const signal = new AbortController().signal
+
+  const topAgent = harness.agents.createMockAgent({
+    id: 'sess-prune-top',
+    header: { cwd: repoCwd },
+  })
+  const subagent = harness.agents.createMockAgent({
+    id: 'sess-prune-sub',
+    header: { cwd: repoCwd, origin: 'subagent', delegationDepth: 1 },
+  })
+
+  // Seed one already-expired fact (explicit expiresAt in the past)
+  const expiredFact = await state.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'fact',
+    key: 'expired_note',
+    value: 'already expired',
+    expiresAt: Date.now() - 10_000,
+  })
+
+  // 1. dry_run: true is allowed freely for BOTH subagent and top-level without triggering approval ask!
+  const asks = []
+  harness.tools.setApprovalHandler((_exec, decision) => {
+    asks.push(decision)
+    return 'rejected'
+  })
+
+  const subDry = await harness.tools.executeTool({
+    callId: 'prune-sub-dry',
+    name: MEMORY_PRUNE_TOOL_NAME,
+    arguments: { dry_run: true, scope: 'repo' },
+    agent: subagent,
+    signal,
+  })
+  assert.equal(subDry.isError, false, 'subagent must be allowed to run dry_run: true')
+  assert.equal(subDry.value.dryRun, true)
+  assert.equal(subDry.value.prunedTotal, 1)
+  assert.deepEqual(subDry.value.expiredIds, [expiredFact.id])
+  assert.equal(asks.length, 0)
+
+  // 2. Mutating prune (dry_run omitted or false) is HARD-DENIED for delegated subagent!
+  const subMutating = await harness.tools.executeTool({
+    callId: 'prune-sub-mut',
+    name: MEMORY_PRUNE_TOOL_NAME,
+    arguments: { scope: 'repo' },
+    agent: subagent,
+    signal,
+  })
+  assert.equal(subMutating.isError, true)
+  assert.equal(subMutating.error.info?.code, MEMORY_PRIVILEGED_DENIED_CODE)
+  assert.equal(asks.length, 0)
+
+  const directGuardDenial = harness.tools.checkGuards({
+    callId: 'prune-guard-direct',
+    rootCallId: 'prune-guard-direct',
+    name: MEMORY_PRUNE_TOOL_NAME,
+    arguments: { dry_run: false },
+    agent: subagent,
+    signal,
+    token: Symbol('prune-guard'),
+  })
+  assert.ok(directGuardDenial, 'monotonic tools.guard must hard-deny mutating subagent prune')
+  assert.equal(directGuardDenial.info?.code, MEMORY_PRIVILEGED_DENIED_CODE)
+
+  // Direct guard allows dry_run: true for subagent
+  const directGuardDry = harness.tools.checkGuards({
+    callId: 'prune-guard-direct-dry',
+    rootCallId: 'prune-guard-direct-dry',
+    name: MEMORY_PRUNE_TOOL_NAME,
+    arguments: { dry_run: true },
+    agent: subagent,
+    signal,
+    token: Symbol('prune-guard-dry'),
+  })
+  assert.equal(directGuardDry, undefined)
+
+  // 3. Top-level mutating prune triggers bilingual { kind: 'ask', displayReason: { en, zh } }
+  const topDeclined = await harness.tools.executeTool({
+    callId: 'prune-top-decline',
+    name: MEMORY_PRUNE_TOOL_NAME,
+    arguments: { scope: 'repo' },
+    agent: topAgent,
+    signal,
+  })
+  assert.equal(topDeclined.isError, true)
+  assert.equal(topDeclined.error.info?.code, 'APPROVAL_DENIED')
+  assert.equal(asks.length, 1)
+  assert.equal(asks[0].kind, 'ask')
+  assert.ok(asks[0].displayReason?.en?.length > 0)
+  assert.ok(asks[0].displayReason?.zh?.length > 0)
+
+  // 4. Top-level executes prune cleanly when human approves
+  harness.tools.setApprovalHandler(() => 'allowed-once')
+  const topApproved = await harness.tools.executeTool({
+    callId: 'prune-top-approve',
+    name: MEMORY_PRUNE_TOOL_NAME,
+    arguments: { scope: 'repo' },
+    agent: topAgent,
+    signal,
+  })
+  assert.equal(topApproved.isError, false)
+  assert.equal(topApproved.value.dryRun, false)
+  assert.equal(topApproved.value.prunedTotal, 1)
+  assert.deepEqual(topApproved.value.prunedIds, [expiredFact.id])
+
+  // 5. Disabling requireHumanApprovalForMemoryUnquarantine bypasses ask for top-level ONLY (subagent still hard-denied!)
+  requireHuman.set(false)
+  const subStillDenied = await harness.tools.executeTool({
+    callId: 'prune-sub-still-denied',
+    name: MEMORY_PRUNE_TOOL_NAME,
+    arguments: {},
+    agent: subagent,
+    signal,
+  })
+  assert.equal(subStillDenied.isError, true)
+  assert.equal(subStillDenied.error.info?.code, MEMORY_PRIVILEGED_DENIED_CODE)
+
+  await harness.ctx.dispose()
+})
+
+test('B3 v0.2: passes real upstream DSH volatileForm, defineDomain, assertToolDefinition, assertObjectJsonSchema, and validateJsonSchemaValue checks', () => {
+  const defined = defineDomain(BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC)
+  assert.equal(defined.name, PERSONAL_MEMORY_DOMAIN_NAME)
+  assert.equal(Object.keys(Config.dict ?? {}).length, 16)
+
+  const testDir = path.dirname(fileURLToPath(import.meta.url))
+  const stateDistIndex = path.resolve(testDir, '../dist/index.js')
+  const dshRoot = process.env.DSH_REPO_PATH
+    || process.env.DSH_HARNESS_ROOT
+    || path.resolve(testDir, '../../../../deepseek-harness')
+  const tsxEsm = path.join(dshRoot, 'node_modules/tsx/dist/esm/index.mjs')
+  const dshTsconfig = path.join(dshRoot, 'tsconfig.json')
+
+  if (fs.existsSync(tsxEsm) && fs.existsSync(dshTsconfig)) {
+    const checkScript = `
+      import assert from 'node:assert/strict';
+      import { volatileForm } from '${path.join(dshRoot, 'packages/settings/settings/src/schema.ts')}';
+      import { assertToolDefinition } from '${path.join(dshRoot, 'packages/core/tools/src/entries.ts')}';
+      import { assertObjectJsonSchema, validateJsonSchemaValue } from '${path.join(dshRoot, 'packages/core/tools/src/json-schema.ts')}';
+      import { defineDomain } from '${path.join(dshRoot, 'packages/storage/storage-domain/src/spec.ts')}';
+      import * as statePkg from '${stateDistIndex}';
+
+      // 1. volatileForm(Config)
+      const form = volatileForm(statePkg.Config);
+      assert.ok(form, 'volatileForm(Config) must return a live-editable form schema');
+      assert.deepEqual(Object.keys(form.dict ?? {}), [
+        'enabled',
+        'softCompactRatio',
+        'softCooldownSteps',
+        'autoCaptureEvidence',
+        'maxLedgerContextChars',
+        'softSummarizeIfPruneInsufficient',
+        'minPruneSavingsChars',
+        'contextOffloadMaxEntries',
+        'personalMemoryEnabled',
+        'maxMemoryContextChars',
+        'autoConsolidateEpisodes',
+        'requireHumanApprovalForMemoryUnquarantine',
+        'memoryTtlDays',
+        'memoryMaxEntriesPerScope',
+        'memoryEmbeddingWeight',
+        'memoryConflictStrategy',
+      ]);
+
+      // 2. defineDomain(BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC)
+      defineDomain(statePkg.BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC);
+      defineDomain(statePkg.BUNNY_WORK_LEDGER_DOMAIN_SPEC);
+      defineDomain(statePkg.BUNNY_CONTEXT_ARTIFACTS_DOMAIN_SPEC);
+
+      // 3. assertToolDefinition + assertObjectJsonSchema + validateJsonSchemaValue
+      const stubService = {};
+      const allTools = [
+        statePkg.createLedgerUpdateTool(stubService),
+        statePkg.createLedgerReadTool(stubService),
+        statePkg.createContextOffloadTool(stubService),
+        statePkg.createContextRecallTool(stubService),
+        statePkg.createMemoryRememberTool(stubService),
+        statePkg.createMemoryRecallTool(stubService),
+        statePkg.createMemoryForgetTool(stubService),
+        statePkg.createMemoryApproveQuarantinedTool(stubService),
+        statePkg.createMemoryPruneTool(stubService),
+      ];
+
+      for (const tool of allTools) {
+        assert.equal(tool.host, 'independent');
+        assertToolDefinition(tool);
+        assertObjectJsonSchema(tool.parameters);
+        assertObjectJsonSchema(tool.output.schema);
+      }
+
+      const rememberTool = statePkg.createMemoryRememberTool(stubService);
+      assert.deepEqual(validateJsonSchemaValue(rememberTool.output.schema, {
+        id: 'fact_123',
+        kind: 'profile',
+        scope: 'global',
+        quarantined: false,
+        conflictResolution: 'superseded',
+        previousValue: 'npm',
+        revision: 2,
+        pinned: true,
+        expiresAt: 1800000000000,
+      }), []);
+
+      const pruneTool = statePkg.createMemoryPruneTool(stubService);
+      assert.deepEqual(validateJsonSchemaValue(pruneTool.output.schema, {
+        dryRun: true,
+        scope: 'global',
+        prunedTotal: 2,
+        expiredCount: 1,
+        evictedCount: 1,
+        byKind: { profile: 1, episode: 1, procedure: 0 },
+        prunedIds: ['fact_1', 'ep_1'],
+        expiredIds: ['fact_1'],
+        evictedIds: ['ep_1'],
+      }), []);
+    `
+    execFileSync(process.execPath, ['--import', tsxEsm, '--input-type=module', '-e', checkScript], {
+      env: { ...process.env, TSX_TSCONFIG_PATH: dshTsconfig },
+      stdio: 'pipe',
+    })
+  }
+})
+

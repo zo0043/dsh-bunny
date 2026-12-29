@@ -129,12 +129,52 @@ export type MemoryReward = 'positive' | 'negative'
 /** Operator decision when reviewing a quarantined memory record. */
 export type QuarantinedMemoryDecision = 'approve' | 'reject'
 
+/** Conflict resolution strategy for matching clean memories with the same normalized key. */
+export type MemoryConflictStrategy = 'supersede' | 'merge'
+
+/** Reason recorded in a memory record's bounded conflict history. */
+export type MemoryConflictReason = 'superseded' | 'merged' | 'unquarantined'
+
+/** Outcome classification returned when persisting a fact or procedural rule. */
+export type MemoryConflictResolution =
+  | 'created'
+  | 'deduplicated'
+  | 'superseded'
+  | 'merged'
+  | 'quarantined_conflict'
+
+/** Single historical replacement entry persisted on a fact or procedure (capped to last 5). */
+export interface MemoryConflictHistoryEntry {
+  readonly previousValue: string
+  readonly replacedAt: number
+  readonly reason: MemoryConflictReason
+}
+
+/** Optional pluggable embedding provider for hybrid BM25 + dense cosine retrieval. */
+export interface MemoryEmbedder {
+  embed(text: string): Promise<readonly number[]> | readonly number[]
+}
+
+/** Document representation accepted by pure `computeBm25Scores`. */
+export interface Bm25Document {
+  readonly id: string
+  readonly text: string
+  readonly primaryText?: string
+}
+
+/** Tuning parameters for pure `computeBm25Scores`. */
+export interface Bm25Options {
+  readonly k1?: number
+  readonly b?: number
+}
+
 /** Semantic profile fact persisted in `bunny_personal_memory.tables.profile_facts`. */
 export interface ProfileFact {
   readonly id: string
   readonly scope: string
   readonly category: ProfileFactCategory
   readonly key: string
+  readonly normalizedKey?: string
   readonly value: string
   readonly confidence: number
   readonly provenance: MemoryProvenance
@@ -142,6 +182,11 @@ export interface ProfileFact {
   readonly taintSources?: readonly string[]
   readonly utilityScore: number
   readonly recallCount: number
+  readonly revision?: number
+  readonly conflictHistory?: readonly MemoryConflictHistoryEntry[]
+  readonly pinned?: boolean
+  readonly expiresAt?: number
+  readonly embedding?: readonly number[]
   readonly createdAt: number
   readonly updatedAt: number
 }
@@ -159,6 +204,9 @@ export interface MemoryEpisode {
   readonly taintSources?: readonly string[]
   readonly utilityScore: number
   readonly recallCount: number
+  readonly pinned?: boolean
+  readonly expiresAt?: number
+  readonly embedding?: readonly number[]
   readonly timestamp: number
 }
 
@@ -167,6 +215,7 @@ export interface ProceduralRule {
   readonly id: string
   readonly scope: string
   readonly triggerPattern: string
+  readonly normalizedKey?: string
   readonly ruleText: string
   readonly successCount: number
   readonly failureCount: number
@@ -174,8 +223,27 @@ export interface ProceduralRule {
   readonly quarantined: boolean
   readonly taintSources?: readonly string[]
   readonly utilityScore: number
+  readonly revision?: number
+  readonly conflictHistory?: readonly MemoryConflictHistoryEntry[]
+  readonly pinned?: boolean
+  readonly expiresAt?: number
+  readonly embedding?: readonly number[]
   readonly createdAt: number
   readonly updatedAt: number
+}
+
+/** Result returned by `BunnyStateService.rememberFact` (backward-compatible extension of `ProfileFact`). */
+export interface RememberFactResult extends ProfileFact {
+  readonly conflictResolution: MemoryConflictResolution
+  readonly previousValue?: string
+  readonly conflictingRecordId?: string
+}
+
+/** Result returned by `BunnyStateService.upsertProcedure` (backward-compatible extension of `ProceduralRule`). */
+export interface UpsertProcedureResult extends ProceduralRule {
+  readonly conflictResolution: MemoryConflictResolution
+  readonly previousValue?: string
+  readonly conflictingRecordId?: string
 }
 
 /** Input accepted by `BunnyStateService.rememberFact`. */
@@ -193,6 +261,11 @@ export interface RememberFactInput {
   readonly provenance?: MemoryProvenance
   readonly forceQuarantine?: boolean
   readonly taintSources?: readonly string[]
+  readonly pinned?: boolean
+  readonly ttlDays?: number
+  readonly ttl_days?: number
+  readonly expiresAt?: number
+  readonly embedding?: readonly number[]
 }
 
 /** Input accepted by `BunnyStateService.upsertProcedure`. */
@@ -208,6 +281,11 @@ export interface UpsertProcedureInput {
   readonly verified?: boolean
   readonly forceQuarantine?: boolean
   readonly taintSources?: readonly string[]
+  readonly pinned?: boolean
+  readonly ttlDays?: number
+  readonly ttl_days?: number
+  readonly expiresAt?: number
+  readonly embedding?: readonly number[]
 }
 
 /** Input accepted by `BunnyStateService.recordEpisode`. */
@@ -223,12 +301,18 @@ export interface RecordEpisodeInput {
   readonly lessons?: readonly string[]
   readonly forceQuarantine?: boolean
   readonly taintSources?: readonly string[]
+  readonly pinned?: boolean
+  readonly ttlDays?: number
+  readonly ttl_days?: number
+  readonly expiresAt?: number
+  readonly embedding?: readonly number[]
   readonly timestamp?: number
 }
 
-/** Two-phase MemRL retrieval query accepted by `BunnyStateService.recallMemory`. */
+/** Two-phase MemRL retrieval query accepted by `BunnyStateService.recallMemory` / `recallMemoryAsync`. */
 export interface RecallMemoryQuery {
   readonly query?: string
+  readonly queryEmbedding?: readonly number[]
   readonly cwd?: string
   readonly scope?: string
   readonly projectScopes?: readonly string[]
@@ -291,6 +375,9 @@ export interface ApproveQuarantinedResult {
   readonly kind?: MemoryKind
   readonly scope?: string
   readonly quarantined?: boolean
+  readonly conflictResolution?: MemoryConflictResolution
+  readonly mergedIntoId?: string
+  readonly previousValue?: string
   readonly fact?: ProfileFact
   readonly episode?: MemoryEpisode
   readonly procedure?: ProceduralRule
@@ -313,6 +400,32 @@ export interface FormatPersonalMemoryOptions {
   readonly maxFacts?: number
   readonly maxProcedures?: number
   readonly maxEpisodes?: number
+  readonly now?: number
+}
+
+/** Options accepted by `BunnyStateService.pruneExpiredMemories`. */
+export interface MemoryPruneOptions {
+  readonly now?: number
+  readonly dryRun?: boolean
+  readonly scope?: string
+  readonly cwd?: string
+}
+
+/** Structured summary returned by `BunnyStateService.pruneExpiredMemories`. */
+export interface MemoryPruneResult {
+  readonly dryRun: boolean
+  readonly scope?: string
+  readonly prunedTotal: number
+  readonly expiredCount: number
+  readonly evictedCount: number
+  readonly byKind: {
+    readonly profile: number
+    readonly episode: number
+    readonly procedure: number
+  }
+  readonly prunedIds: readonly string[]
+  readonly expiredIds: readonly string[]
+  readonly evictedIds: readonly string[]
 }
 
 // ---------------------------------------------------------------------------
@@ -333,6 +446,10 @@ export interface Config {
   maxMemoryContextChars: Volatile<number>
   autoConsolidateEpisodes: Volatile<boolean>
   requireHumanApprovalForMemoryUnquarantine: Volatile<boolean>
+  memoryTtlDays: Volatile<number>
+  memoryMaxEntriesPerScope: Volatile<number>
+  memoryEmbeddingWeight: Volatile<number>
+  memoryConflictStrategy: Volatile<MemoryConflictStrategy>
 }
 
 /** Resolved plain-value snapshot of `@dsh-bunny/state` config. */
@@ -349,6 +466,10 @@ export interface ResolvedConfig {
   readonly maxMemoryContextChars: number
   readonly autoConsolidateEpisodes: boolean
   readonly requireHumanApprovalForMemoryUnquarantine: boolean
+  readonly memoryTtlDays: number
+  readonly memoryMaxEntriesPerScope: number
+  readonly memoryEmbeddingWeight: number
+  readonly memoryConflictStrategy: MemoryConflictStrategy
 }
 
 /**
@@ -373,6 +494,10 @@ export type ConfigInput =
     readonly maxMemoryContextChars?: MaybeVolatile<number>
     readonly autoConsolidateEpisodes?: MaybeVolatile<boolean>
     readonly requireHumanApprovalForMemoryUnquarantine?: MaybeVolatile<boolean>
+    readonly memoryTtlDays?: MaybeVolatile<number>
+    readonly memoryMaxEntriesPerScope?: MaybeVolatile<number>
+    readonly memoryEmbeddingWeight?: MaybeVolatile<number>
+    readonly memoryConflictStrategy?: MaybeVolatile<MemoryConflictStrategy>
   }
   | undefined
 
@@ -426,23 +551,29 @@ export interface BunnyStateService {
   /** Synchronously list metadata handles for all stored context artifacts in `sessionId` (oldest first). */
   listArtifacts(sessionId: string): readonly ContextArtifactHandle[]
 
-  // --- Three-Tier Personal Memory (P1-1) ---
+  // --- Three-Tier Personal Memory (P1-1 + v0.2) ---
 
   /** Derive a deterministic repository memory scope (`'repo:<sha12>'` or `'global'`). */
   deriveRepoScope(cwd?: string): string
-  /** Persist or update a semantic user profile fact (auto-quarantined if session is tainted). */
-  rememberFact(input: RememberFactInput): Promise<ProfileFact>
-  /** Persist or update a procedural workflow rule (auto-quarantined if session is tainted). */
-  upsertProcedure(input: UpsertProcedureInput): Promise<ProceduralRule>
+  /** Configure or clear the optional pluggable dense embedding provider for hybrid BM25 + cosine retrieval. */
+  setMemoryEmbedder(embedder: MemoryEmbedder | undefined): void
+  /** Persist or update a semantic user profile fact (auto-quarantined if session is tainted; deduplicates/supersedes/merges clean conflicts). */
+  rememberFact(input: RememberFactInput): Promise<RememberFactResult>
+  /** Persist or update a procedural workflow rule (auto-quarantined if session is tainted; deduplicates/supersedes/merges clean conflicts). */
+  upsertProcedure(input: UpsertProcedureInput): Promise<UpsertProcedureResult>
   /** Record or update an episodic ground-truth summary (auto-quarantined if session is tainted). */
   recordEpisode(input: RecordEpisodeInput): Promise<MemoryEpisode>
-  /** Two-phase MemRL scoped retrieval ranked by `relevance * recencyDecay * utilityScore`. */
+  /** Synchronous two-phase MemRL scoped retrieval ranked by `hybridRelevance * recencyDecay * utilityScore` (supports BM25 + sync embedder / `queryEmbedding`). */
   recallMemory(query?: RecallMemoryQuery): readonly RecalledMemoryItem[]
+  /** Asynchronous two-phase MemRL scoped retrieval supporting async pluggable `MemoryEmbedder` with lazy record embedding & hybrid BM25 + cosine blending. */
+  recallMemoryAsync(query?: RecallMemoryQuery): Promise<readonly RecalledMemoryItem[]>
   /** Delete a memory record by ID or clear all records matching a scope/kind filter. */
   forgetMemory(input: string | ForgetMemoryOptions): Promise<ForgetMemoryResult>
+  /** Prune expired records (explicit `expiresAt` or `memoryTtlDays`) and enforce `memoryMaxEntriesPerScope` capacity caps (supports `dryRun`). */
+  pruneExpiredMemories(options?: MemoryPruneOptions): Promise<MemoryPruneResult>
   /** List quarantined memory records awaiting human operator review. */
   listQuarantinedMemories(filter?: ListQuarantinedFilter): readonly RecalledMemoryItem[]
-  /** Approve (promote to active memory) or reject (delete) a quarantined memory record. */
+  /** Approve (promote to active memory, applying conflict resolution if a clean match exists) or reject (delete) a quarantined memory record. */
   approveQuarantinedMemory(id: string, decision: QuarantinedMemoryDecision): Promise<ApproveQuarantinedResult>
   /** Update MemRL utility scores and usage counters for recalled memory IDs via bounded EMA. */
   recordMemoryOutcome(ids: readonly string[], reward: MemoryReward): Promise<readonly MemoryOutcomeUpdate[]>

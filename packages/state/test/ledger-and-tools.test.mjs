@@ -40,13 +40,17 @@ test('plugin exports metadata, volatile Schemastery Config, and readConfig unwra
     'maxMemoryContextChars',
     'autoConsolidateEpisodes',
     'requireHumanApprovalForMemoryUnquarantine',
+    'memoryTtlDays',
+    'memoryMaxEntriesPerScope',
+    'memoryEmbeddingWeight',
+    'memoryConflictStrategy',
   ]
   assert.deepEqual(Object.keys(Config.dict ?? {}), expectedFields)
   for (const field of expectedFields) {
     assert.equal(Config.dict[field].meta.volatile, true, `expected Config.dict.${field}.meta.volatile === true`)
   }
 
-  // Schemastery Config parses {} into per-field Volatile handles with RFC + P1 defaults
+  // Schemastery Config parses {} into per-field Volatile handles with RFC + P1 + v0.2 defaults
   const parsed = Config({})
   assert.equal(typeof parsed.enabled.get, 'function')
   assert.equal(parsed.enabled.get(), true)
@@ -61,6 +65,10 @@ test('plugin exports metadata, volatile Schemastery Config, and readConfig unwra
   assert.equal(parsed.maxMemoryContextChars.get(), 1500)
   assert.equal(parsed.autoConsolidateEpisodes.get(), true)
   assert.equal(parsed.requireHumanApprovalForMemoryUnquarantine.get(), true)
+  assert.equal(parsed.memoryTtlDays.get(), 90)
+  assert.equal(parsed.memoryMaxEntriesPerScope.get(), 200)
+  assert.equal(parsed.memoryEmbeddingWeight.get(), 0.5)
+  assert.equal(parsed.memoryConflictStrategy.get(), 'supersede')
 
   // readConfig unwraps Schemastery volatile handles, test-utils volatile handles, plain objects, and undefined
   assert.deepEqual(readConfig(parsed), DEFAULT_CONFIG)
@@ -79,6 +87,10 @@ test('plugin exports metadata, volatile Schemastery Config, and readConfig unwra
       maxMemoryContextChars: 800,
       autoConsolidateEpisodes: false,
       requireHumanApprovalForMemoryUnquarantine: false,
+      memoryTtlDays: 30,
+      memoryMaxEntriesPerScope: 50,
+      memoryEmbeddingWeight: 0.75,
+      memoryConflictStrategy: 'merge',
     }),
     {
       enabled: false,
@@ -93,6 +105,10 @@ test('plugin exports metadata, volatile Schemastery Config, and readConfig unwra
       maxMemoryContextChars: 800,
       autoConsolidateEpisodes: false,
       requireHumanApprovalForMemoryUnquarantine: false,
+      memoryTtlDays: 30,
+      memoryMaxEntriesPerScope: 50,
+      memoryEmbeddingWeight: 0.75,
+      memoryConflictStrategy: 'merge',
     },
   )
 
@@ -298,7 +314,7 @@ test('bunny_ledger_update and bunny_ledger_read tools work through full DSH tool
   assert.equal(noAgentRes.isError, true)
   assert.equal(noAgentRes.error.info?.code, 'TOOL_CONTEXT_UNAVAILABLE')
 
-  // 5. Context disposal unregisters all 8 tools
+  // 5. Context disposal unregisters all 9 tools
   await harness.ctx.dispose()
   assert.equal(harness.tools.get('bunny_ledger_update'), undefined)
   assert.equal(harness.tools.get('bunny_ledger_read'), undefined)
@@ -308,6 +324,7 @@ test('bunny_ledger_update and bunny_ledger_read tools work through full DSH tool
   assert.equal(harness.tools.get('bunny_memory_recall'), undefined)
   assert.equal(harness.tools.get('bunny_memory_forget'), undefined)
   assert.equal(harness.tools.get('bunny_memory_approve_quarantined'), undefined)
+  assert.equal(harness.tools.get('bunny_memory_prune'), undefined)
 })
 
 test('P1-3: NOOA bunny_context_offload & bunny_context_recall support sliced recall, FIFO eviction, isolation, prompt index, and restart persistence', async () => {

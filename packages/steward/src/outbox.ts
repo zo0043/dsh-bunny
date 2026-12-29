@@ -7,7 +7,8 @@
  * - Exact / `*`-glob matching for `outboxToolOverrides`
  * - Built-in local read/internal tools default to `'L0'`
  * - Privileged admin tools (`bunny_mcp_approve_change`, `bunny_outbound_reconcile`
- *   resolve, `bunny_memory_approve_quarantined`, `bunny_memory_forget`):
+ *   resolve, `bunny_memory_approve_quarantined`, `bunny_memory_forget`, and
+ *   mutating `bunny_memory_prune` when `dry_run !== true`):
  *   hard-denied (`L2`) for delegated subagents, `L1` human confirmation
  *   for top-level sessions (unless overridden in `outboxToolOverrides` for testing)
  * - Deliverable / outbound tools default to `outboxDefaultLevel`
@@ -163,6 +164,19 @@ export function isOutboundReconcileResolve(args: unknown): boolean {
 }
 
 /**
+ * Determine whether `bunny_memory_prune` arguments invoke the safe read-only
+ * dry-run preview (`args.dry_run === true`). Missing, non-boolean, or `false`
+ * `dry_run` invokes a mutating prune and returns `false`.
+ */
+export function isMemoryPruneDryRun(args: unknown): boolean {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    return false
+  }
+  const obj = args as Record<string, unknown>
+  return obj.dry_run === true
+}
+
+/**
  * Unconditionally privileged admin tools requiring L1 human confirmation for
  * top-level sessions (never bypassing via session allowlist) and L2 hard-deny
  * for delegated subagents.
@@ -180,6 +194,7 @@ export const PRIVILEGED_ADMIN_TOOLS: ReadonlySet<string> = new Set([
 export function isPrivilegedAdminToolCall(toolName: string, args?: unknown): boolean {
   if (PRIVILEGED_ADMIN_TOOLS.has(toolName)) return true
   if (toolName === 'bunny_outbound_reconcile') return isOutboundReconcileResolve(args)
+  if (toolName === 'bunny_memory_prune') return !isMemoryPruneDryRun(args)
   return false
 }
 
@@ -264,6 +279,15 @@ export function classifyOutboxTool(
     return {
       level: 'L0',
       matchedRule: 'local-l0:bunny_outbound_reconcile:list',
+      isDeliverable,
+    }
+  }
+
+  // Read-only `bunny_memory_prune({ dry_run: true })` remains L0
+  if (toolName === 'bunny_memory_prune') {
+    return {
+      level: 'L0',
+      matchedRule: 'local-l0:bunny_memory_prune:dry_run',
       isDeliverable,
     }
   }

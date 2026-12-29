@@ -23,20 +23,23 @@ import type {
   ForgetMemoryResult,
   FormatPersonalMemoryOptions,
   ListQuarantinedFilter,
+  MemoryEmbedder,
   MemoryEpisode,
   MemoryOutcomeUpdate,
+  MemoryPruneOptions,
+  MemoryPruneResult,
   MemoryReward,
   OffloadArtifactInput,
   PressureSnapshot,
-  ProceduralRule,
-  ProfileFact,
   QuarantinedMemoryDecision,
   RecalledMemoryItem,
   RecallMemoryQuery,
   RecordEpisodeInput,
   RememberFactInput,
+  RememberFactResult,
   ResolvedConfig,
   UpsertProcedureInput,
+  UpsertProcedureResult,
   VerificationStatus,
   WorkLedger,
   WorkLedgerPatch,
@@ -415,7 +418,12 @@ export function createBunnyStateController(options: {
     return memoryStore
   }
 
-  const rememberFact = (input: RememberFactInput): Promise<ProfileFact> => {
+  const setMemoryEmbedder = (embedder: MemoryEmbedder | undefined): void => {
+    if (!memoryStore || closed) return
+    memoryStore.setMemoryEmbedder(embedder)
+  }
+
+  const rememberFact = (input: RememberFactInput): Promise<RememberFactResult> => {
     try {
       return requireMemoryStore().rememberFact(input)
     } catch (error) {
@@ -423,7 +431,7 @@ export function createBunnyStateController(options: {
     }
   }
 
-  const upsertProcedure = (input: UpsertProcedureInput): Promise<ProceduralRule> => {
+  const upsertProcedure = (input: UpsertProcedureInput): Promise<UpsertProcedureResult> => {
     try {
       return requireMemoryStore().upsertProcedure(input)
     } catch (error) {
@@ -444,9 +452,22 @@ export function createBunnyStateController(options: {
     return memoryStore.recallMemory(query)
   }
 
+  const recallMemoryAsync = (query?: RecallMemoryQuery): Promise<readonly RecalledMemoryItem[]> => {
+    if (!memoryStore || closed) return Promise.resolve([])
+    return memoryStore.recallMemoryAsync(query)
+  }
+
   const forgetMemory = (input: string | ForgetMemoryOptions): Promise<ForgetMemoryResult> => {
     try {
       return requireMemoryStore().forgetMemory(input)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
+  const pruneExpiredMemories = (opts?: MemoryPruneOptions): Promise<MemoryPruneResult> => {
+    try {
+      return requireMemoryStore().pruneExpiredMemories(opts)
     } catch (error) {
       return Promise.reject(error)
     }
@@ -497,11 +518,14 @@ export function createBunnyStateController(options: {
     recallArtifact,
     listArtifacts,
     deriveRepoScope,
+    setMemoryEmbedder,
     rememberFact,
     upsertProcedure,
     recordEpisode,
     recallMemory,
+    recallMemoryAsync,
     forgetMemory,
+    pruneExpiredMemories,
     listQuarantinedMemories,
     approveQuarantinedMemory,
     recordMemoryOutcome,

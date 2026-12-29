@@ -137,9 +137,9 @@ describe('Layer 2 Phase 3 E2E — Personal Memory, Heartbeat & Heterogeneous Hiv
       const repoARemember = s1ByCallId.get('remember-repo-a')
       const globalRemember = s1ByCallId.get('remember-global')
       assert.equal(repoARemember?.status, 'completed', diag1)
-      assert.match(repoARemember?.result ?? '', /Saved active profile fact_[a-f0-9]+ \(scope=repo:[a-f0-9]{12}\)/, diag1)
+      assert.match(repoARemember?.result ?? '', /Saved active profile fact_[a-f0-9]+ \(scope=repo:[a-f0-9]{12}(?:, [^)]*)?\)/, diag1)
       assert.equal(globalRemember?.status, 'completed', diag1)
-      assert.match(globalRemember?.result ?? '', /Saved active profile fact_[a-f0-9]+ \(scope=global\)/, diag1)
+      assert.match(globalRemember?.result ?? '', /Saved active profile fact_[a-f0-9]+ \(scope=global(?:, [^)]*)?\)/, diag1)
 
       // Durable persistence check under shared $DSH_HOME
       const memFiles = await readPersistedDomainFiles(dirs.home, 'bunny_personal_memory')
@@ -773,6 +773,198 @@ describe('Layer 2 Phase 3 E2E — Personal Memory, Heartbeat & Heterogeneous Hiv
       const finalEvt = res.events.at(-1)
       assert.equal(finalEvt?.type, 'final', diag)
       assert.deepEqual(finalEvt?.reason, { kind: 'completed' }, diag)
+    } finally {
+      await dirs.cleanup()
+    }
+  })
+
+  it('T20 (Memory v0.2 Conflict Supersession + bunny_memory_prune): supersedes normalized-key facts, previews TTL expiry via L0 dry_run without approval, and injects only fresh/pinned facts in Session 2', async () => {
+    const dirs = await createTempRunDirs('dsh-bunny-t20-')
+    try {
+      const approvalLogS1 = join(dirs.root, 'approvals-s1.jsonl')
+      const pinnedVal = 'PINNED_RELEASE_MAIN_9901'
+      const expiredVal = 'EPHEMERAL_EXPIRED_FACT_4402'
+
+      // Session 1:
+      // - Step 1: store package-manager=npm and a pinned fact
+      // - Step 2: supersede package_manager=pnpm, store an immediately-expiring short-TTL fact,
+      //           and immediately preview via bunny_memory_prune({ dry_run: true }) in the same step
+      //           (before inter-step bunny:personal-memory lazy pruning fires)
+      const s1 = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs,
+        prompt: 'Store initial facts, supersede package_manager to pnpm, and run bunny_memory_prune dry_run preview.',
+        extraEnv: {
+          DSH_BUNNY_E2E_APPROVAL_DECISION: 'rejected',
+          DSH_BUNNY_E2E_APPROVAL_LOG: approvalLogS1,
+        },
+        script: {
+          steps: [
+            {
+              toolCalls: [
+                {
+                  id: 't20-pm-initial',
+                  name: 'bunny_memory_remember',
+                  arguments: {
+                    kind: 'profile',
+                    scope: 'repo',
+                    category: 'stack',
+                    key: 'package-manager',
+                    value: 'npm',
+                    provenance: 'user_explicit',
+                  },
+                },
+                {
+                  id: 't20-pinned',
+                  name: 'bunny_memory_remember',
+                  arguments: {
+                    kind: 'profile',
+                    scope: 'repo',
+                    category: 'constraint',
+                    key: 'release_branch',
+                    value: pinnedVal,
+                    provenance: 'user_explicit',
+                    pinned: true,
+                  },
+                },
+              ],
+            },
+            {
+              toolCalls: [
+                {
+                  id: 't20-pm-supersede',
+                  name: 'bunny_memory_remember',
+                  arguments: {
+                    kind: 'profile',
+                    scope: 'repo',
+                    category: 'stack',
+                    key: 'package_manager',
+                    value: 'pnpm',
+                    provenance: 'user_explicit',
+                  },
+                },
+                {
+                  id: 't20-short-ttl',
+                  name: 'bunny_memory_remember',
+                  arguments: {
+                    kind: 'profile',
+                    scope: 'repo',
+                    category: 'fact',
+                    key: 'ephemeral_temp_flag',
+                    value: expiredVal,
+                    provenance: 'inferred',
+                    ttl_days: 1e-9,
+                  },
+                },
+                {
+                  id: 't20-prune-dry-run',
+                  name: 'bunny_memory_prune',
+                  arguments: {
+                    dry_run: true,
+                    scope: 'repo',
+                  },
+                },
+              ],
+            },
+            {
+              text: 'T20 session 1 completed supersession and dry-run prune.',
+            },
+          ],
+        },
+      })
+      const diag1 = `S1 exitCode=${s1.exitCode}\nstdout:\n${s1.stdout}\nstderr:\n${s1.stderr}`
+      assert.equal(s1.timedOut, false, diag1)
+      assert.equal(s1.exitCode, 0, diag1)
+
+      const s1ByCallId = new Map(s1.events.filter((e) => e.type === 'tool_result').map((e) => [e.callId, e]))
+
+      const pmInit = s1ByCallId.get('t20-pm-initial')
+      const pmSup = s1ByCallId.get('t20-pm-supersede')
+      const pinnedRes = s1ByCallId.get('t20-pinned')
+      const shortTtlRes = s1ByCallId.get('t20-short-ttl')
+      const pruneDry = s1ByCallId.get('t20-prune-dry-run')
+
+      assert.equal(pmInit?.status, 'completed', diag1)
+      assert.equal(pinnedRes?.status, 'completed', diag1)
+      assert.equal(shortTtlRes?.status, 'completed', diag1)
+      assert.equal(pmSup?.status, 'completed', diag1)
+      assert.equal(pruneDry?.status, 'completed', `dry_run prune must succeed as L0 without approval\n${diag1}`)
+
+      const initId = (pmInit?.result ?? '').match(/\bfact_[a-f0-9]+\b/)?.[0]
+      const supId = (pmSup?.result ?? '').match(/\bfact_[a-f0-9]+\b/)?.[0]
+      const pinnedId = (pinnedRes?.result ?? '').match(/\bfact_[a-f0-9]+\b/)?.[0]
+      const expiredId = (shortTtlRes?.result ?? '').match(/\bfact_[a-f0-9]+\b/)?.[0]
+      assert.ok(initId && supId && pinnedId && expiredId, `missing fact IDs in S1 output\n${diag1}`)
+      assert.equal(supId, initId, `normalized key supersession must update same fact ID (${initId} vs ${supId})`)
+
+      // Verify conflictResolution === 'superseded', rev=2, and previous value recorded
+      assert.match(pmSup?.result ?? '', /rev=2, resolution=superseded/, diag1)
+      assert.match(pmSup?.result ?? '', /\(previous: "npm"\)/, diag1)
+
+      // Verify dry_run preview ran as L0 (ZERO approvals requested!) and flagged the expired fact only
+      const s1Approvals = await readApprovalLog(approvalLogS1)
+      assert.equal(s1Approvals.length, 0, `expected 0 approval prompts for dry_run prune, got ${JSON.stringify(s1Approvals)}`)
+      assert.match(pruneDry?.result ?? '', /Dry-run preview: would prune 1 memory record\(s\)/, diag1)
+      assert.match(pruneDry?.result ?? '', /expired=1, evicted=0/, diag1)
+      assert.match(pruneDry?.result ?? '', new RegExp(expiredId), diag1)
+      assert.doesNotMatch(pruneDry?.result ?? '', new RegExp(pinnedId), diag1)
+      assert.doesNotMatch(pruneDry?.result ?? '', new RegExp(supId), diag1)
+
+      // Inspect persisted JSON record to confirm revision=2 & conflictHistory on disk
+      const memFilesS1 = await readPersistedDomainFiles(dirs.home, 'bunny_personal_memory')
+      const persistedPmFile = memFilesS1.find((f) => f.content.includes(supId))
+      assert.ok(persistedPmFile, `expected persisted record for ${supId}`)
+      const persistedPm = persistedPmFile.parsed?.record ?? persistedPmFile.parsed
+      assert.equal(persistedPm?.value, 'pnpm')
+      assert.equal(persistedPm?.revision, 2)
+      assert.equal(persistedPm?.conflictHistory?.[0]?.previousValue, 'npm')
+      assert.equal(persistedPm?.conflictHistory?.[0]?.reason, 'superseded')
+
+      // Session 2 (fresh session, same $DSH_HOME & workspace):
+      // Verify bunny:personal-memory prompt injects pnpm (NOT stale npm), retains pinned fact, and excludes expired fact!
+      const reqLogS2 = join(dirs.root, 'requests-s2.jsonl')
+      const s2 = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs,
+        prompt: 'Verify Memory v0.2 prompt injection and recall after supersession and TTL expiry.',
+        requestLogPath: reqLogS2,
+        script: {
+          steps: [
+            {
+              toolCalls: [
+                {
+                  id: 't20-s2-recall',
+                  name: 'bunny_memory_recall',
+                  arguments: { kinds: ['profile'] },
+                },
+              ],
+            },
+            {
+              text: 'T20 session 2 verified prompt injection and recall.',
+            },
+          ],
+        },
+      })
+      const diag2 = `S2 exitCode=${s2.exitCode}\nstdout:\n${s2.stdout}\nstderr:\n${s2.stderr}`
+      assert.equal(s2.timedOut, false, diag2)
+      assert.equal(s2.exitCode, 0, diag2)
+
+      const s2LeadReqs = s2.requestLog.filter((r) => r.purpose === null && r.route === 'default')
+      assert.ok(s2LeadReqs.length >= 1, `expected >=1 Lead request in S2\n${diag2}`)
+      const s2VisiblePrompt = `${s2LeadReqs[0].systemText}\n${s2LeadReqs[0].combinedMessagesText}`
+
+      assert.match(s2VisiblePrompt, /## Personal Memory \(Bunny State\)/, `missing personal-memory prompt context in S2\n${s2VisiblePrompt}`)
+      assert.match(s2VisiblePrompt, /package_manager: pnpm/, `expected superseded pnpm in S2 prompt\n${s2VisiblePrompt}`)
+      assert.doesNotMatch(s2VisiblePrompt, /package[-_]manager: npm\b/, `stale npm MUST NOT appear in S2 prompt\n${s2VisiblePrompt}`)
+      assert.match(s2VisiblePrompt, new RegExp(pinnedVal), `expected pinned fact retained in S2 prompt\n${s2VisiblePrompt}`)
+      assert.doesNotMatch(s2VisiblePrompt, new RegExp(expiredVal), `expired fact MUST NOT leak into S2 prompt\n${s2VisiblePrompt}`)
+
+      const s2Recall = s2.events.find((e) => e.type === 'tool_result' && e.callId === 't20-s2-recall')
+      assert.equal(s2Recall?.status, 'completed', diag2)
+      assert.match(s2Recall?.result ?? '', /pnpm/, diag2)
+      assert.doesNotMatch(s2Recall?.result ?? '', /package[-_]manager: npm\b/, diag2)
+      assert.match(s2Recall?.result ?? '', new RegExp(pinnedVal), diag2)
+      assert.doesNotMatch(s2Recall?.result ?? '', new RegExp(expiredVal), diag2)
     } finally {
       await dirs.cleanup()
     }

@@ -27,6 +27,7 @@ import {
   createLedgerUpdateTool,
   createMemoryApproveQuarantinedTool,
   createMemoryForgetTool,
+  createMemoryPruneTool,
   createMemoryRecallTool,
   createMemoryRememberTool,
 } from './tools.js'
@@ -65,15 +66,21 @@ export {
   truncateSafely,
 } from './schema.js'
 export {
+  BM25_B,
+  BM25_K1,
   BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC,
   DEFAULT_RECALL_LIMIT,
   DEFAULT_UTILITY_SCORE,
   EpisodeOutcomeSchema,
+  MAX_CONFLICT_HISTORY_ENTRIES,
   MAX_UTILITY_SCORE,
   MEMORY_APPROVE_TOOL_NAME,
   MEMORY_PRIVILEGED_DENIED_CODE,
+  MEMORY_PRUNE_TOOL_NAME,
   MEMORY_UTILITY_EMA_ALPHA,
   MIN_UTILITY_SCORE,
+  MemoryConflictHistoryEntrySchema,
+  MemoryConflictReasonSchema,
   MemoryEpisodeSchema,
   MemoryProvenanceSchema,
   PERSONAL_MEMORY_CONTEXT_NAME,
@@ -81,16 +88,21 @@ export {
   ProceduralRuleSchema,
   ProfileFactCategorySchema,
   ProfileFactSchema,
+  computeBm25Scores,
   computeMemoryRelevance,
   computeRecencyDecay,
+  cosineSimilarity,
   createPersonalMemoryStore,
   delegationDepthOf,
   deriveRepoScope,
   formatPersonalMemoryContextFromRecords,
   isDelegatedSubagent,
+  mergeMemoryClauses,
+  normalizeMemoryKey,
   registerMemoryApprovalGuards,
   resolveAllowedScopes,
   resolveMemoryScope,
+  tokenizeForBm25,
   updateUtilityScoreEma,
 } from './memory.js'
 export { estimatePrunableSavings, selectBalancedSoftRegion } from './compaction.js'
@@ -107,11 +119,14 @@ export {
   createLedgerUpdateTool,
   createMemoryApproveQuarantinedTool,
   createMemoryForgetTool,
+  createMemoryPruneTool,
   createMemoryRecallTool,
   createMemoryRememberTool,
 } from './tools.js'
 export type {
   ApproveQuarantinedResult,
+  Bm25Document,
+  Bm25Options,
   BunnyStateService,
   Config as BunnyStateConfig,
   ConfigInput,
@@ -125,10 +140,17 @@ export type {
   FormatPersonalMemoryOptions,
   ListQuarantinedFilter,
   MaybeVolatile,
+  MemoryConflictHistoryEntry,
+  MemoryConflictReason,
+  MemoryConflictResolution,
+  MemoryConflictStrategy,
+  MemoryEmbedder,
   MemoryEpisode,
   MemoryKind,
   MemoryOutcomeUpdate,
   MemoryProvenance,
+  MemoryPruneOptions,
+  MemoryPruneResult,
   MemoryReward,
   OffloadArtifactInput,
   PlanStepStatus,
@@ -141,8 +163,10 @@ export type {
   RecalledMemoryItem,
   RecordEpisodeInput,
   RememberFactInput,
+  RememberFactResult,
   ResolvedConfig,
   UpsertProcedureInput,
+  UpsertProcedureResult,
   VerificationStatus,
   WorkLedger,
   WorkLedgerPatch,
@@ -299,9 +323,11 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
     const offMemoryRecall = tools.register(createMemoryRecallTool(controller.service))
     const offMemoryForget = tools.register(createMemoryForgetTool(controller.service))
     const offMemoryApprove = tools.register(createMemoryApproveQuarantinedTool(controller.service))
+    const offMemoryPrune = tools.register(createMemoryPruneTool(controller.service))
     const offMemoryGuards = registerMemoryApprovalGuards(runtimeCtx, tools, getConfig)
     return () => {
       offMemoryGuards()
+      offMemoryPrune()
       offMemoryApprove()
       offMemoryForget()
       offMemoryRecall()

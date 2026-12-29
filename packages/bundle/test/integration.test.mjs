@@ -75,9 +75,9 @@ test('Full 6-plugin Layer 1 integration: state + guard + steward + verifier + hi
   assert.ok(hive, 'bunnyHive missing')
   assert.ok(heartbeat, 'bunnyHeartbeat missing')
 
-  // Verify all suite tools are registered cleanly
+  // Verify all 20 suite tools are registered cleanly
   const registeredToolNames = new Set(harness.tools.getAll().map(t => t.name))
-  for (const expectedTool of [
+  const expectedSuiteTools = [
     'bunny_ledger_update',
     'bunny_ledger_read',
     'bunny_context_offload',
@@ -86,6 +86,7 @@ test('Full 6-plugin Layer 1 integration: state + guard + steward + verifier + hi
     'bunny_memory_recall',
     'bunny_memory_forget',
     'bunny_memory_approve_quarantined',
+    'bunny_memory_prune',
     'bunny_mcp_trust_diff',
     'bunny_mcp_approve_change',
     'bunny_outbound_reconcile',
@@ -97,7 +98,17 @@ test('Full 6-plugin Layer 1 integration: state + guard + steward + verifier + hi
     'bunny_heartbeat_check',
     'bunny_heartbeat_status',
     'bunny_heartbeat_flush_digest',
-  ]) {
+  ]
+  assert.equal(expectedSuiteTools.length, 20, 'expected 20 @dsh-bunny suite tools')
+  const suiteToolsMounted = harness.tools.getAll().filter(
+    t => t.name.startsWith('bunny_') || t.name.startsWith('hive_'),
+  )
+  assert.equal(
+    suiteToolsMounted.length,
+    20,
+    `expected exactly 20 mounted @dsh-bunny suite tools, got ${suiteToolsMounted.length}: ${suiteToolsMounted.map(t => t.name).join(', ')}`,
+  )
+  for (const expectedTool of expectedSuiteTools) {
     assert.ok(registeredToolNames.has(expectedTool), `missing tool "${expectedTool}"`)
   }
 
@@ -1108,6 +1119,136 @@ test('Phase 3 6-plugin integration: cross-session personal memory & repo-scope i
   assert.equal(topApproved.value.status, 'rejected')
   assert.equal(approvalLog.length, 2)
   assert.equal(state.listQuarantinedMemories().length, 0)
+
+  // -------------------------------------------------------------------------
+  // 3b. Memory v0.2: normalized-key conflict supersession + bunny_memory_prune
+  //     (dry_run: true L0 preview without approval vs mutating L1 ask / subagent deny)
+  // -------------------------------------------------------------------------
+  approvalLog.length = 0
+  const pmInitial = await harness.tools.executeTool({
+    callId: 'c-v02-pm-1',
+    name: 'bunny_memory_remember',
+    arguments: {
+      kind: 'profile',
+      scope: 'repo',
+      category: 'stack',
+      key: 'package-manager',
+      value: 'npm',
+    },
+    agent: sessionA,
+    signal: controller.signal,
+  })
+  assert.equal(pmInitial.isError, false)
+  assert.equal(pmInitial.value.conflictResolution, 'created')
+  assert.equal(pmInitial.value.revision, 1)
+
+  const pmSupersede = await harness.tools.executeTool({
+    callId: 'c-v02-pm-2',
+    name: 'bunny_memory_remember',
+    arguments: {
+      kind: 'profile',
+      scope: 'repo',
+      category: 'stack',
+      key: 'package_manager',
+      value: 'pnpm',
+    },
+    agent: sessionA,
+    signal: controller.signal,
+  })
+  assert.equal(pmSupersede.isError, false)
+  assert.equal(pmSupersede.value.id, pmInitial.value.id, 'normalized key conflict should update in-place')
+  assert.equal(pmSupersede.value.conflictResolution, 'superseded')
+  assert.equal(pmSupersede.value.previousValue, 'npm')
+  assert.equal(pmSupersede.value.revision, 2)
+
+  // Store a pinned fact and an immediately expiring short-TTL fact
+  const pinnedSave = await harness.tools.executeTool({
+    callId: 'c-v02-pinned',
+    name: 'bunny_memory_remember',
+    arguments: {
+      kind: 'profile',
+      scope: 'repo',
+      category: 'constraint',
+      key: 'release_branch',
+      value: 'PINNED_MAIN_ONLY',
+      pinned: true,
+    },
+    agent: sessionA,
+    signal: controller.signal,
+  })
+  assert.equal(pinnedSave.isError, false)
+  assert.equal(pinnedSave.value.pinned, true)
+
+  const shortTtlSave = await harness.tools.executeTool({
+    callId: 'c-v02-short-ttl',
+    name: 'bunny_memory_remember',
+    arguments: {
+      kind: 'profile',
+      scope: 'repo',
+      category: 'fact',
+      key: 'ephemeral_build_note',
+      value: 'EPHEMERAL_EXPIRED_NOTE',
+      ttl_days: 1e-9,
+    },
+    agent: sessionA,
+    signal: controller.signal,
+  })
+  assert.equal(shortTtlSave.isError, false)
+  assert.equal(typeof shortTtlSave.value.expiresAt, 'number')
+
+  // L0 dry_run preview succeeds without approval for both root and subagent
+  const prunePreviewRoot = await harness.tools.executeTool({
+    callId: 'c-v02-prune-dry-root',
+    name: 'bunny_memory_prune',
+    arguments: { dry_run: true, scope: 'repo' },
+    agent: sessionA,
+    signal: controller.signal,
+  })
+  assert.equal(prunePreviewRoot.isError, false)
+  assert.equal(prunePreviewRoot.value.dryRun, true)
+  assert.ok(prunePreviewRoot.value.expiredIds.includes(shortTtlSave.value.id))
+  assert.ok(!prunePreviewRoot.value.prunedIds.includes(pinnedSave.value.id))
+  assert.ok(!prunePreviewRoot.value.prunedIds.includes(pmSupersede.value.id))
+
+  const prunePreviewSub = await harness.tools.executeTool({
+    callId: 'c-v02-prune-dry-sub',
+    name: 'bunny_memory_prune',
+    arguments: { dry_run: true, scope: 'repo' },
+    agent: subHandle.agent,
+    signal: controller.signal,
+  })
+  assert.equal(prunePreviewSub.isError, false)
+  assert.equal(approvalLog.length, 0, 'dry_run: true bunny_memory_prune must not trigger approval asks')
+
+  // Mutating prune is hard-denied for subagents and requires human approval at root
+  const subMutPrune = await harness.tools.executeTool({
+    callId: 'c-v02-prune-mut-sub',
+    name: 'bunny_memory_prune',
+    arguments: { dry_run: false, scope: 'repo' },
+    agent: subHandle.agent,
+    signal: controller.signal,
+  })
+  assert.equal(subMutPrune.isError, true)
+  assert.equal(approvalLog.length, 0)
+
+  const rootMutPrune = await harness.tools.executeTool({
+    callId: 'c-v02-prune-mut-root',
+    name: 'bunny_memory_prune',
+    arguments: { dry_run: false, scope: 'repo' },
+    agent: sessionA,
+    signal: controller.signal,
+  })
+  assert.equal(rootMutPrune.isError, false)
+  assert.equal(rootMutPrune.value.dryRun, false)
+  assert.ok(rootMutPrune.value.expiredIds.includes(shortTtlSave.value.id))
+  assert.equal(approvalLog.length, 1)
+  assert.equal(approvalLog[0].tool, 'bunny_memory_prune')
+
+  const promptAfterV02 = harness.systemPrompt.renderContexts({ session: sessionA.session, agent: sessionA })
+  assert.match(promptAfterV02, /pnpm/)
+  assert.doesNotMatch(promptAfterV02, /package-manager: npm|package_manager: npm/)
+  assert.match(promptAfterV02, /PINNED_MAIN_ONLY/)
+  assert.doesNotMatch(promptAfterV02, /EPHEMERAL_EXPIRED_NOTE/)
 
   // -------------------------------------------------------------------------
   // 4. @dsh-bunny/hive heterogeneous provider/model forwarding via agentOptions

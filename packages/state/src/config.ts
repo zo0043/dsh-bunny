@@ -6,7 +6,12 @@
  */
 
 import z from '@deepseek-ai/schemastery'
-import type { Config as BunnyStateConfig, ConfigInput, ResolvedConfig } from './types.js'
+import type {
+  Config as BunnyStateConfig,
+  ConfigInput,
+  MemoryConflictStrategy,
+  ResolvedConfig,
+} from './types.js'
 
 /** Live-editable Cordis plugin config interface (co-exported with `Config` schema). */
 export type Config = BunnyStateConfig
@@ -25,6 +30,10 @@ export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   maxMemoryContextChars: 1500,
   autoConsolidateEpisodes: true,
   requireHumanApprovalForMemoryUnquarantine: true,
+  memoryTtlDays: 90,
+  memoryMaxEntriesPerScope: 200,
+  memoryEmbeddingWeight: 0.5,
+  memoryConflictStrategy: 'supersede',
 })
 
 /**
@@ -92,7 +101,29 @@ export const Config = z.object({
     .volatile(),
   requireHumanApprovalForMemoryUnquarantine: z.boolean()
     .default(DEFAULT_CONFIG.requireHumanApprovalForMemoryUnquarantine)
-    .description('Require explicit human confirmation before approving or rejecting quarantined memories via bunny_memory_approve_quarantined.')
+    .description('Require explicit human confirmation before approving/rejecting quarantined memories or running mutating memory prunes.')
+    .volatile(),
+  memoryTtlDays: z.number()
+    .step(1)
+    .min(0)
+    .default(DEFAULT_CONFIG.memoryTtlDays)
+    .description('Default TTL in days before unpinned, non-high-utility personal memories expire (0 disables automatic TTL expiry).')
+    .volatile(),
+  memoryMaxEntriesPerScope: z.number()
+    .step(1)
+    .min(0)
+    .default(DEFAULT_CONFIG.memoryMaxEntriesPerScope)
+    .description('Maximum number of records retained per (scope, table) before evicting lowest utility*recency unpinned entries (0 disables per-scope cap).')
+    .volatile(),
+  memoryEmbeddingWeight: z.number()
+    .min(0)
+    .max(1)
+    .default(DEFAULT_CONFIG.memoryEmbeddingWeight)
+    .description('Blend weight (0.0–1.0) for dense cosine similarity when a pluggable MemoryEmbedder is configured; remainder is BM25 lexical score.')
+    .volatile(),
+  memoryConflictStrategy: z.union(['supersede', 'merge'] as const)
+    .default(DEFAULT_CONFIG.memoryConflictStrategy)
+    .description("Conflict resolution strategy when a clean write matches an existing clean record's normalized key ('supersede' replaces value; 'merge' appends distinct semicolon-separated clauses).")
     .volatile(),
 })
 
@@ -134,6 +165,14 @@ function readNumber(
   if (bounds.min !== undefined && num < bounds.min) num = bounds.min
   if (bounds.max !== undefined && num > bounds.max) num = bounds.max
   return num
+}
+
+function readConflictStrategy(
+  raw: unknown,
+  fallback: MemoryConflictStrategy,
+): MemoryConflictStrategy {
+  const val = unwrapValue<unknown>(raw)
+  return val === 'supersede' || val === 'merge' ? val : fallback
 }
 
 /**
@@ -197,6 +236,30 @@ export function readConfig(config: ConfigInput): ResolvedConfig {
     requireHumanApprovalForMemoryUnquarantine: readBoolean(
       root.requireHumanApprovalForMemoryUnquarantine,
       DEFAULT_CONFIG.requireHumanApprovalForMemoryUnquarantine,
+    ),
+    memoryTtlDays: readNumber(root.memoryTtlDays, DEFAULT_CONFIG.memoryTtlDays, {
+      min: 0,
+      integer: true,
+    }),
+    memoryMaxEntriesPerScope: readNumber(
+      root.memoryMaxEntriesPerScope,
+      DEFAULT_CONFIG.memoryMaxEntriesPerScope,
+      {
+        min: 0,
+        integer: true,
+      },
+    ),
+    memoryEmbeddingWeight: readNumber(
+      root.memoryEmbeddingWeight,
+      DEFAULT_CONFIG.memoryEmbeddingWeight,
+      {
+        min: 0,
+        max: 1,
+      },
+    ),
+    memoryConflictStrategy: readConflictStrategy(
+      root.memoryConflictStrategy,
+      DEFAULT_CONFIG.memoryConflictStrategy,
     ),
   }
 }
