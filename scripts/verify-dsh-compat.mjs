@@ -324,10 +324,55 @@ async function main() {
     }
   }
 
-  // 2. Load built @dsh-bunny/* packages & bundle patch
+  // 2. Load built @dsh-bunny/* packages & bundle patch (6 core plugins + bunny-dashboard self-mount)
   const bundleMod = await importBuiltPackage('bundle')
   const { plugins: patchEntries } = bundleMod.loadBundlePatch()
-  assert.equal(patchEntries.length, 6, 'expected 6 plugin entries in cordis.patch.yml')
+  assert.equal(
+    patchEntries.length,
+    7,
+    `expected 7 plugin entries in cordis.patch.yml (6 core + bunny-dashboard), got ${patchEntries.length}`,
+  )
+
+  const dashboardPatchEntry = patchEntries[6]
+  assert.equal(dashboardPatchEntry?.id, 'bunny-dashboard', '7th cordis.patch.yml entry id must be "bunny-dashboard"')
+  assert.equal(dashboardPatchEntry?.name, '@dsh-bunny/bundle', '7th cordis.patch.yml entry name must be "@dsh-bunny/bundle"')
+
+  // Validate @dsh-bunny/bundle Host plugin exports + dsh.client manifest + built dist/client.js
+  assert.equal(bundleMod.name, 'bunny-dashboard', '@dsh-bunny/bundle: exported name must be "bunny-dashboard"')
+  assert.ok(
+    Array.isArray(bundleMod.inject) && bundleMod.inject.length === 0,
+    `@dsh-bunny/bundle: exported inject must be an empty array, got ${JSON.stringify(bundleMod.inject)}`,
+  )
+  assert.equal(typeof bundleMod.apply, 'function', '@dsh-bunny/bundle: missing apply() export')
+
+  const bundleManifest = JSON.parse(
+    fs.readFileSync(resolve(REPO_ROOT, 'packages/bundle/package.json'), 'utf8'),
+  )
+  assert.equal(bundleManifest.dsh?.bundle?.patch, './cordis.patch.yml', '@dsh-bunny/bundle: dsh.bundle.patch mismatch')
+  assert.equal(bundleManifest.dsh?.client?.platform, 'web', '@dsh-bunny/bundle: dsh.client.platform must be "web"')
+  assert.ok(
+    Array.isArray(bundleManifest.dsh?.client?.inject)
+      && bundleManifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale')
+      && bundleManifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-slots'),
+    `@dsh-bunny/bundle: dsh.client.inject missing required client services: ${JSON.stringify(bundleManifest.dsh?.client?.inject)}`,
+  )
+  assert.equal(
+    bundleManifest.exports?.['./client']?.default,
+    './dist/client.js',
+    '@dsh-bunny/bundle: exports["./client"].default must be "./dist/client.js"',
+  )
+
+  const clientDistPath = resolve(REPO_ROOT, 'packages/bundle/dist/client.js')
+  assert.ok(fs.existsSync(clientDistPath), `Built client bundle missing at ${clientDistPath}. Run "pnpm -r build" first.`)
+  const clientDistSource = fs.readFileSync(clientDistPath, 'utf8')
+  assert.ok(
+    clientDistSource.includes('__ModuleLoader__') && clientDistSource.includes('@dsh-bunny/bundle'),
+    `${clientDistPath}: missing window.__ModuleLoader__.load registration for @dsh-bunny/bundle`,
+  )
+  assert.ok(
+    !clientDistSource.includes('/home/antigravity'),
+    `${clientDistPath}: contains forbidden hardcoded path "/home/antigravity"`,
+  )
 
   const builtPlugins = new Map()
   for (const spec of RUNTIME_PLUGIN_SPECS) {
@@ -335,10 +380,14 @@ async function main() {
     builtPlugins.set(spec.pkg, { spec, mod })
   }
 
-  // 3. Validate every plugin's Schemastery Config + upstream volatileForm / plainConfig / isVolatilePath
+  // 3. Validate every core plugin's Schemastery Config + upstream volatileForm / plainConfig / isVolatilePath
   const { volatileForm, plainConfig, isVolatilePath } = loadUpstreamSettingsValidators(dshRoot)
   const volatileSummary = []
   for (const entry of patchEntries) {
+    if (entry.name === '@dsh-bunny/bundle') {
+      assert.equal(entry.id, 'bunny-dashboard', `unexpected self-mount id: ${entry.id}`)
+      continue
+    }
     const loaded = builtPlugins.get(entry.name)
     assert.ok(loaded, `bundle patch references unknown plugin: ${entry.name}`)
     const { spec, mod } = loaded
@@ -408,7 +457,7 @@ async function main() {
     domainSummary.push(`${spec.name} [${tableNames.join(', ')}]`)
   }
 
-  // 5. Mount full 6-plugin suite & validate EVERY registered tool against upstream DSH tool/JSON-Schema validators
+  // 5. Mount full 7-plugin suite (6 core + bunny-dashboard) & validate EVERY registered tool against upstream DSH validators
   const { assertToolDefinition, assertSupportedJsonSchema, assertObjectJsonSchema } =
     loadUpstreamToolValidators(dshRoot)
   const testUtils = await importBuiltPackage('test-utils')
@@ -417,6 +466,10 @@ async function main() {
   const validatedTools = []
   try {
     for (const entry of patchEntries) {
+      if (entry.name === '@dsh-bunny/bundle') {
+        await bundleMod.apply(harness.ctx, entry.config)
+        continue
+      }
       const { mod } = builtPlugins.get(entry.name)
       const parsedConfig = mod.Config(entry.config ?? {})
       await mod.apply(harness.ctx, parsedConfig)
@@ -424,8 +477,8 @@ async function main() {
 
     const registeredTools = harness.tools.getAll()
     assert.ok(
-      registeredTools.length >= 19,
-      `expected at least 19 registered @dsh-bunny tools, got ${registeredTools.length}`,
+      registeredTools.length >= 20,
+      `expected at least 20 registered @dsh-bunny tools, got ${registeredTools.length}`,
     )
 
     const seenToolNames = new Set()
@@ -463,6 +516,7 @@ async function main() {
   console.log(`  DSH version:       app-boot=${runtimeVersion}${cliVersion ? `, cli=${cliVersion}` : ''}`)
   console.log(`  Compat loader:     ${compatMode} (0 native addons loaded)`)
   console.log(`  Manifests checked: ${PUBLISHABLE_DIRS.length}/7 (checkout + ${COMPAT_PASS_VERSIONS.length} pass / ${COMPAT_REJECT_VERSIONS.length} reject matrix)`)
+  console.log(`  Bundle patch:      ${patchEntries.length}/7 rows (6 core + bunny-dashboard) + dsh.client (platform=web, dist/client.js)`)
   console.log(`  Volatile configs:  ${volatileSummary.length}/6 — ${volatileSummary.join(', ')}`)
   console.log(`  Storage domains:   ${domainSummary.length}/6 — ${domainSummary.join('; ')}`)
   console.log(`  Tools validated:   ${validatedTools.length} (all host="independent", upstream assertToolDefinition + JSON Schema subset PASS)`)

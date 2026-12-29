@@ -1,4 +1,4 @@
-# Full Layer 2 zero-key E2E overlay mounting all 6 @dsh-bunny/* plugins
+# Full Layer 2 zero-key E2E overlay mounting all 7 @dsh-bunny/* plugins (6 core + bunny-dashboard)
 # plus upgraded dsh-smart-retry v0.5.0 and keyless mock fixtures over headless profile.
 
 - id: llm-deepseek
@@ -66,3 +66,5 @@
         maxInterruptionsPerHour: 3
         allowCriticalDuringQuietHours: true
         deliverToIm: false
+    - id: bunny-dashboard
+      name: ../../packages/bundle/dist/index.js

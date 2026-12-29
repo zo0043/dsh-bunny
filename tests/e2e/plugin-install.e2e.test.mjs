@@ -36,6 +36,7 @@ const BUNNY_PLUGIN_IDS = [
   'bunny-verifier',
   'bunny-hive',
   'bunny-heartbeat',
+  'bunny-dashboard',
 ]
 
 /**
@@ -187,6 +188,17 @@ describe('Layer 2 real `dsh plugin` CLI install/headless/uninstall E2E (100% off
       assert.ok(existsSync(pkgJsonPath), `expected installed package at ${pkgJsonPath}`)
     }
 
+    // Verify @dsh-bunny/bundle installed its Desktop/Web client bundle (dist/client.js) and dsh.client metadata.
+    const installedBundleDir = join(profileDir, 'node_modules', '@dsh-bunny/bundle')
+    const installedClientPath = join(installedBundleDir, 'dist', 'client.js')
+    assert.ok(existsSync(installedClientPath), `expected installed client bundle at ${installedClientPath}`)
+    const installedClientSource = await readFile(installedClientPath, 'utf8')
+    assert.match(installedClientSource, /__ModuleLoader__/, 'installed dist/client.js missing __ModuleLoader__')
+    assert.match(installedClientSource, /@dsh-bunny\/bundle/, 'installed dist/client.js missing @dsh-bunny/bundle id')
+    const installedBundleManifest = JSON.parse(await readFile(join(installedBundleDir, 'package.json'), 'utf8'))
+    assert.equal(installedBundleManifest.exports?.['./client']?.default, './dist/client.js')
+    assert.equal(installedBundleManifest.dsh?.client?.platform, 'web')
+
     // Verify `dsh plugin --profile <tmp> list --json` reports @dsh-bunny/bundle.
     const listRes = await runDshPlugin({
       profile: PROFILE_NAME,
@@ -210,7 +222,7 @@ describe('Layer 2 real `dsh plugin` CLI install/headless/uninstall E2E (100% off
       assert.ok(servedPkgs.has(pkgName), `expected local registry to serve ${pkgName}; served: ${[...servedPkgs].join(', ')}`)
     }
 
-    // Verify `dsh --profile <tmp> --dump-config` (NO --patch!) mounts all 6 bunny plugins from the installed bundle.
+    // Verify `dsh --profile <tmp> --dump-config` (NO --patch!) mounts all 7 bunny plugins (6 core + bunny-dashboard) from the installed bundle.
     const dumpRes = await runDshDumpConfig({
       profile: PROFILE_NAME,
       patches: [],
@@ -220,6 +232,7 @@ describe('Layer 2 real `dsh plugin` CLI install/headless/uninstall E2E (100% off
     assert.equal(dumpRes.timedOut, false, dumpDiag)
     assert.equal(dumpRes.exitCode, 0, dumpDiag)
     assertZeroCompatWarnings(dumpRes.stderr, dumpDiag)
+    assert.equal(BUNNY_PLUGIN_IDS.length, 7, 'expected 7 BUNNY_PLUGIN_IDS (6 core + bunny-dashboard)')
     for (const pluginId of BUNNY_PLUGIN_IDS) {
       assert.match(dumpRes.stdout, new RegExp(`id: ${pluginId}\\b`), `missing ${pluginId} in --dump-config\n${dumpDiag}`)
     }
@@ -371,7 +384,7 @@ describe('Layer 2 real `dsh plugin` CLI install/headless/uninstall E2E (100% off
       'expected dsh-smart-retry in dsh.profile.bundles',
     )
 
-    // Verify --dump-config shows smart-retry alongside all 6 bunny plugins.
+    // Verify --dump-config shows smart-retry alongside all 7 bunny plugins (6 core + bunny-dashboard).
     const coDumpRes = await runDshDumpConfig({
       profile: PROFILE_NAME,
       patches: [],

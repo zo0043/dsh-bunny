@@ -11,6 +11,9 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./client": {
+      "default": "./dist/client.js"
+    },
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
@@ -46,13 +49,20 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs');if(fs.existsSync('client/client.js'))fs.copyFileSync('client/client.js','dist/client.js')\"",
     "check": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test test/*.test.mjs",
-    "prepare": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs');if(fs.existsSync('client/client.js'))fs.copyFileSync('client/client.js','dist/client.js')\" && node --test test/*.test.mjs",
+    "prepare": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs');if(fs.existsSync('client/client.js'))fs.copyFileSync('client/client.js','dist/client.js')\"",
     "clean": "rm -rf dist"
   },
   "dependencies": {

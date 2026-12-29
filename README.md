@@ -5,13 +5,14 @@ A modular 6-plugin Cordis suite for [DeepSeek Harness](https://github.com/deepse
 ## Architecture
 
 ```text
-@dsh-bunny/bundle (cordis.patch.yml)
+@dsh-bunny/bundle (cordis.patch.yml + Desktop/Web UI ./client)
  ├── @dsh-bunny/state     (bunny-state)     — Work Ledger (mutationRevision), KV-cache 0.6E hysteresis prune, NOOA offload/recall, Personal Memory v0.2 (BM25+embeddings, conflict merge, TTL prune & quarantine)
  ├── @dsh-bunny/guard     (bunny-guard)     — 1-level delegation, MCP poisoning/rug-pull defense, atomic idempotency, CaMeL Lethal Trifecta taint
  ├── @dsh-bunny/steward   (bunny-steward)   — Always-On plan nudge + zero-progress breaker, Inbox/Outbox L0/L1/L2, session allowlist & stale-verify gate
  ├── @dsh-bunny/verifier  (bunny-verifier)  — Anti-anchoring blind multi-aspect Verifier, parallel Step-1 checks, severity-gated silent rework
  ├── @dsh-bunny/hive      (bunny-hive)      — Hive rooms (split-work / think-independently), heterogeneous model routing, synthesisMatrix, realpath scopes & taint propagation
- └── @dsh-bunny/heartbeat (bunny-heartbeat) — Silent-by-default zero-LLM attention monitor, 4-Check Interruption Gate, overnight quiet hours, hourly budget & Digest engine
+ ├── @dsh-bunny/heartbeat (bunny-heartbeat) — Silent-by-default zero-LLM attention monitor, 4-Check Interruption Gate, overnight quiet hours, hourly budget & Digest engine
+ └── @dsh-bunny/bundle    (bunny-dashboard) — Host operator slash-command bridge + Desktop/Web UI Dashboard (`dist/client.js`: Session Panel + Plugins overview card)
 ```
 
 | Package | Cordis ID | Service | Key Tools / Extension Points |
@@ -22,10 +23,27 @@ A modular 6-plugin Cordis suite for [DeepSeek Harness](https://github.com/deepse
 | `@dsh-bunny/verifier` | `bunny-verifier` | `ctx.bunnyVerifier` | `bunny_verify_now`, `agent/turn-stopping` deterministic Step-1 checks + blind read-only v2 Verifier + severity-gated silent `agent.steer` rework |
 | `@dsh-bunny/hive` | `bunny-hive` | `ctx.bunnyHive` | `hive_split_work`, `hive_think_independently` (heterogeneous `provider`/`model` + `synthesisMatrix`), `hive_seat_approve`, `hive_room_status`, `realpath` write scopes, shell hardening, native Lead approval & pre-disposal taint propagation |
 | `@dsh-bunny/heartbeat` | `bunny-heartbeat` | `ctx.bunnyHeartbeat` | `bunny_heartbeat_check`, `bunny_heartbeat_status`, `bunny_heartbeat_flush_digest`, zero-LLM snapshot diff collectors (`bunnyGuard`, `bunnyHive`, `bunnyState`, custom checks), 4-Check Interruption Gate & durable Digest queue |
-| `@dsh-bunny/bundle` | `bunny-bundle` | — | DSH bundle manifest (`dsh.bundle.patch: "./cordis.patch.yml"`) mounting all 6 plugins in dependency order |
+| `@dsh-bunny/bundle` | `bunny-dashboard` | — | DSH Host+Client bundle (`dsh.bundle.patch: "./cordis.patch.yml"`, `dsh.client.platform: "web"`, `./client` -> `./dist/client.js`) mounting all 6 core plugins + `bunny-dashboard` (`commands` slash bridge + Desktop/Web `conversation.session.panel.section` & `plugins.bundle.config` UI) |
 | `@dsh-bunny/test-utils` | — | — | Private Layer 1 mock Cordis context, in-memory `storageDomain`, and DSH `0.3` / `0.4` service doubles |
 
-All plugin configuration schemas declare `.volatile()` on live-editable fields so DeepSeek Harness Settings (`volatileForm(Config)`) can tune thresholds and policies at runtime without remounting plugins.
+All 6 core plugin configuration schemas declare `.volatile()` on live-editable fields so DeepSeek Harness Settings (`volatileForm(Config)`) can tune thresholds and policies at runtime without remounting plugins.
+
+## Desktop/Web Client UI Dashboard & Operator Slash Commands
+
+`@dsh-bunny/bundle` ships both a zero-hard-dependency Host command bridge (`bunny-dashboard`, `inject = []`) and a bilingual (`zh`/`en`) Desktop/Web Client bundle (`dist/client.js`, dual-compatible with DSH 0.3 `remote.commands` and DSH 0.4 `remote:commands` via idempotent single-mount deduplication):
+
+- **Session Panel Dashboard (`conversation.session.panel.section`, `id: 'bunny-dashboard'`)**: Docked per-session live cockpit with header status pills (Verification status + revision, `CLEAN` / `TAINTED` / `TRIFECTA` security badge, Heartbeat budget, manual refresh) and 4 compact tabs:
+  - **Overview**: Work Ledger goal, plan step progress, blockers, evidence count, and NOOA offloaded artifacts.
+  - **Security**: CaMeL Lethal Trifecta taint state & sources, changed/suspect MCP tools with 1-click **Approve**, and pending/unknown outbound receipts with 1-click **Committed** / **Reset** reconciliation.
+  - **Memory**: Active Personal Memory counts (facts / episodes / procedures) and Quarantined Memories list with 1-click **Approve**.
+  - **Hive & Heartbeat**: Active Hive rooms with seat model badges & pending approvals, plus Heartbeat quiet-hours / pending digest items with 1-click **Check** and **Flush** actions.
+- **Plugins Overview Card (`plugins.bundle.config`, `key: '@dsh-bunny/bundle'`)**: Displayed on `@dsh-bunny/bundle`'s page in DSH's Plugins view, summarizing the 6 core plugins + `bunny-dashboard`, DSH 0.3 & 0.4 compatibility, and operator slash-command quick reference.
+- **Operator Slash Commands** (all `recordInput: false`, registered via Fiber-safe optional `ctx.inject(['commands'], ...)`):
+  - `/bunny-status [--json]` — Return the current session's `BunnyDashboardSnapshot` (`version: 1`) as JSON (`--json`) or a concise Markdown summary.
+  - `/bunny-approve-mcp <toolName> [note]` — Approve a changed/suspect MCP tool fingerprint via `bunnyGuard.approveMcpChange`.
+  - `/bunny-approve-memory <memoryId> [approve|reject]` — Promote (default `approve`) or reject a quarantined personal memory entry via `bunnyState.approveQuarantinedMemory`.
+  - `/bunny-reconcile <opKey> <committed|failed|reset> [note]` — Reconcile an `unknown` or `pending` outbound idempotency receipt via `bunnyGuard.reconcileOutbound`.
+  - `/bunny-heartbeat [check|flush] [--json] [--force] [--peek]` — Trigger an immediate zero-LLM heartbeat check (`check`, default) or drain/peek queued digest items (`flush`).
 
 ## Security, Memory, Verification & Proactivity Highlights (Phase 1–3)
 
@@ -111,7 +129,7 @@ node --test tests/e2e/*.test.mjs
 Packs all 7 publishable `@dsh-bunny/*` packages (`state`, `guard`, `steward`, `verifier`, `hive`, `heartbeat`, `bundle`) into a temporary directory and audits every `.tgz` tarball before release:
 - Ensures zero `workspace:` specifiers remain in packed `dependencies`, `peerDependencies`, or `optionalDependencies`.
 - Validates `engines.dsh` (`>=0.3.0-rc.3 <0.5.0`) against the DSH 0.3 / 0.4 SemVer matrix and verifies standard npm publish metadata (`repository`, `homepage`, `bugs`, `publishConfig.access: "public"`, `keywords`).
-- Asserts `dist/index.js`, `dist/index.d.ts`, `README.md`, and `LICENSE` are present in every tarball, `cordis.patch.yml` and all 6 concrete bundle dependencies are present in `@dsh-bunny/bundle`, and no tests, `node_modules`, or `*.tsbuildinfo` files leak into tarballs.
+- Asserts `dist/index.js`, `dist/index.d.ts`, `README.md`, and `LICENSE` are present in every tarball, `cordis.patch.yml` (6 concrete subpackage deps + 7th `bunny-dashboard` self-mount row), `dist/client.js`, `exports["./client"]`, and `dsh.client.platform: "web"` are present in `@dsh-bunny/bundle`, and no `test/`, `client/`, `node_modules`, `*.tsbuildinfo`, or hardcoded local paths leak into tarballs.
 
 ```bash
 pnpm run verify:pack
@@ -121,9 +139,10 @@ pnpm run verify:pack
 
 Validates all 7 built `@dsh-bunny/*` packages directly against an upstream `deepseek-ai/deepseek-harness` checkout (defaulting to sibling `../deepseek-harness`, or override with `DSH_REPO_PATH`) with zero Rust native builds and without running `pnpm install` inside `deepseek-harness`:
 - Evaluates all 7 manifests via upstream `evaluatePluginCompatibility` against the checkout's own runtime version and the full DSH 0.3 / 0.4 version matrix.
-- Runs upstream `volatileForm` / `plainConfig` / `isVolatilePath` across all 6 plugin Schemastery `Config` schemas.
+- Validates `@dsh-bunny/bundle`'s 7-row `cordis.patch.yml`, `bunny-dashboard` Host plugin exports (`inject = []`), `dsh.client` manifest (`platform: "web"`), and built `dist/client.js`.
+- Runs upstream `volatileForm` / `plainConfig` / `isVolatilePath` across all 6 core plugin Schemastery `Config` schemas.
 - Validates all 6 `DomainSpec` declarations against upstream `UNIT_NAME_RE` and `defineDomain`.
-- Mounts the full suite and validates every registered tool (`host: 'independent'`) against upstream `assertToolDefinition` and the DSH JSON Schema subset validators.
+- Mounts the full 7-plugin suite and validates every registered tool (`host: 'independent'`) against upstream `assertToolDefinition` and the DSH JSON Schema subset validators.
 
 ```bash
 DSH_REPO_PATH=../deepseek-harness pnpm run verify:dsh-compat

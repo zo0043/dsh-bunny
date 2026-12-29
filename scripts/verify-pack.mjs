@@ -54,12 +54,25 @@ const REQUIRED_FILES = [
 
 const FORBIDDEN_PATTERNS = [
   { label: 'package/test/', re: /(?:^|\/)test\// },
+  { label: 'package/client/', re: /^package\/client(?:\/|$)/ },
   { label: '*.test.mjs', re: /\.test\.mjs$/ },
   { label: '*.test.js', re: /\.test\.js$/ },
   { label: '*.test.ts', re: /\.test\.ts$/ },
   { label: '*.spec.*', re: /\.spec\.[^/]+$/ },
   { label: 'package/node_modules/', re: /(?:^|\/)node_modules\// },
   { label: '*.tsbuildinfo', re: /\.tsbuildinfo$/ },
+]
+
+const TEXT_FILE_RE = /\.(?:js|mjs|cjs|ts|mts|cts|json|yml|yaml|md|txt)$/i
+const FORBIDDEN_PATH_SUBSTRING = '/home/antigravity'
+
+const EXPECTED_BUNDLE_SUBPACKAGES = [
+  '@dsh-bunny/state',
+  '@dsh-bunny/guard',
+  '@dsh-bunny/steward',
+  '@dsh-bunny/verifier',
+  '@dsh-bunny/hive',
+  '@dsh-bunny/heartbeat',
 ]
 
 function runCommand(cmd, args, cwd) {
@@ -71,20 +84,27 @@ function runCommand(cmd, args, cwd) {
 }
 
 /**
- * Extract all `name:` package references from `cordis.patch.yml`.
+ * Extract ordered `{ id, name }` plugin entries from `cordis.patch.yml`.
  * Handles quoted or unquoted YAML scalars under `- insert:` entries.
  * @param {string} yamlText
- * @returns {string[]}
+ * @returns {Array<{ id: string, name: string }>}
  */
-function extractPatchPluginNames(yamlText) {
-  const names = []
+function extractPatchPluginEntries(yamlText) {
+  const entries = []
+  let current = null
   for (const line of yamlText.split(/\r?\n/)) {
-    const match = /^\s+name:\s*(['"]?)([^'"#\s]+)\1\s*(?:#.*)?$/.exec(line)
-    if (match) {
-      names.push(match[2])
+    const idMatch = /^\s*-\s+id:\s*(['"]?)([^'"#\s]+)\1\s*(?:#.*)?$/.exec(line)
+    if (idMatch) {
+      current = { id: idMatch[2], name: '' }
+      entries.push(current)
+      continue
+    }
+    const nameMatch = /^\s+name:\s*(['"]?)([^'"#\s]+)\1\s*(?:#.*)?$/.exec(line)
+    if (nameMatch && current) {
+      current.name = nameMatch[2]
     }
   }
-  return names
+  return entries
 }
 
 function checkNoWorkspaceSpecifiers(pkgName, manifest) {
@@ -178,28 +198,83 @@ function checkTarballFiles(pkgName, entries) {
   }
 }
 
-function checkBundlePatchDependencies(tarballPath, entries, manifest) {
+function checkNoHardcodedPaths(pkgName, tarballPath, entries) {
+  for (const entry of entries) {
+    if (!TEXT_FILE_RE.test(entry)) continue
+    const content = runCommand('tar', ['-xOf', tarballPath, entry], REPO_ROOT)
+    if (content.includes(FORBIDDEN_PATH_SUBSTRING)) {
+      throw new Error(`${pkgName}: hardcoded path "${FORBIDDEN_PATH_SUBSTRING}" leaked into tarball file ${entry}`)
+    }
+  }
+}
+
+function checkBundlePackage(tarballPath, entries, manifest) {
   const entrySet = new Set(entries)
   assert.ok(
     entrySet.has('package/cordis.patch.yml'),
     '@dsh-bunny/bundle: missing required tarball file "package/cordis.patch.yml"',
+  )
+  assert.ok(
+    entrySet.has('package/dist/client.js'),
+    '@dsh-bunny/bundle: missing required tarball file "package/dist/client.js"',
   )
   assert.equal(
     manifest.dsh?.bundle?.patch,
     './cordis.patch.yml',
     '@dsh-bunny/bundle: dsh.bundle.patch must be "./cordis.patch.yml"',
   )
+  assert.equal(
+    manifest.exports?.['./client']?.default,
+    './dist/client.js',
+    '@dsh-bunny/bundle: exports["./client"].default must be "./dist/client.js"',
+  )
+  assert.equal(
+    manifest.dsh?.client?.platform,
+    'web',
+    '@dsh-bunny/bundle: dsh.client.platform must be "web"',
+  )
+  assert.ok(
+    Array.isArray(manifest.dsh?.client?.inject)
+      && manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale')
+      && manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-slots'),
+    `@dsh-bunny/bundle: dsh.client.inject must include locale and ui-slots, got ${JSON.stringify(manifest.dsh?.client?.inject)}`,
+  )
+
+  const clientJs = runCommand('tar', ['-xOf', tarballPath, 'package/dist/client.js'], REPO_ROOT)
+  assert.ok(
+    clientJs.includes('__ModuleLoader__') && clientJs.includes('@dsh-bunny/bundle'),
+    '@dsh-bunny/bundle: package/dist/client.js missing __ModuleLoader__ registration for @dsh-bunny/bundle',
+  )
 
   const patchYaml = runCommand('tar', ['-xOf', tarballPath, 'package/cordis.patch.yml'], REPO_ROOT)
-  const pluginNames = extractPatchPluginNames(patchYaml)
+  const patchEntries = extractPatchPluginEntries(patchYaml)
   assert.equal(
-    pluginNames.length,
-    6,
-    `@dsh-bunny/bundle: expected 6 plugin entries in cordis.patch.yml, found ${pluginNames.length}`,
+    patchEntries.length,
+    7,
+    `@dsh-bunny/bundle: expected 7 plugin entries in cordis.patch.yml (6 subpackages + bunny-dashboard self-mount), found ${patchEntries.length}`,
+  )
+
+  const subpackageEntries = patchEntries.slice(0, 6)
+  const selfMountEntry = patchEntries[6]
+  assert.deepEqual(
+    selfMountEntry,
+    { id: 'bunny-dashboard', name: '@dsh-bunny/bundle' },
+    `@dsh-bunny/bundle: 7th cordis.patch.yml entry must be { id: 'bunny-dashboard', name: '@dsh-bunny/bundle' }, got ${JSON.stringify(selfMountEntry)}`,
   )
 
   const deps = manifest.dependencies ?? {}
-  for (const depName of pluginNames) {
+  assert.equal(
+    deps['@dsh-bunny/bundle'],
+    undefined,
+    '@dsh-bunny/bundle: self-mount package must not appear in packed dependencies',
+  )
+  assert.deepEqual(
+    subpackageEntries.map(e => e.name),
+    EXPECTED_BUNDLE_SUBPACKAGES,
+    `@dsh-bunny/bundle: unexpected first 6 cordis.patch.yml entries: ${JSON.stringify(subpackageEntries)}`,
+  )
+
+  for (const { name: depName } of subpackageEntries) {
     const spec = deps[depName]
     assert.ok(
       typeof spec === 'string' && spec.trim() !== '',
@@ -215,7 +290,7 @@ function checkBundlePatchDependencies(tarballPath, entries, manifest) {
       `@dsh-bunny/bundle: packed dependency "${depName}" has non-SemVer version "${spec}"`,
     )
   }
-  return pluginNames
+  return { subpackageCount: subpackageEntries.length, totalPatchRows: patchEntries.length }
 }
 
 function formatSummaryTable(rows) {
@@ -264,11 +339,12 @@ function main() {
       checkPublishMetadata(pkg, manifest)
       checkEnginesDshRange(pkg.name, manifest)
       checkTarballFiles(pkg.name, entries)
+      checkNoHardcodedPaths(pkg.name, tarballPath, entries)
 
       let extraNote = 'PASS'
       if (pkg.name === '@dsh-bunny/bundle') {
-        const patchPlugins = checkBundlePatchDependencies(tarballPath, entries, manifest)
-        extraNote = `PASS (${patchPlugins.length} bundle deps concrete)`
+        const { subpackageCount, totalPatchRows } = checkBundlePackage(tarballPath, entries, manifest)
+        extraNote = `PASS (${subpackageCount} concrete deps + bunny-dashboard, ${totalPatchRows} patch rows + dist/client.js)`
       }
 
       summaryRows.push([

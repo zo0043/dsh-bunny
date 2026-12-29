@@ -86,6 +86,7 @@ describe('Layer 2 full-stack dsh-bunny + dsh-smart-retry E2E (zero-key)', () => 
         'bunny-verifier',
         'bunny-hive',
         'bunny-heartbeat',
+        'bunny-dashboard',
       ]) {
         assert.match(res.stdout, new RegExp(`id: ${pluginId}\\b`), `missing ${pluginId}\n${diag}`)
       }

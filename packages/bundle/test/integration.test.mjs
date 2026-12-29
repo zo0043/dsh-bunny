@@ -11,6 +11,7 @@ import * as stewardPlugin from '@dsh-bunny/steward'
 import * as verifierPlugin from '@dsh-bunny/verifier'
 import * as hivePlugin from '@dsh-bunny/hive'
 import * as heartbeatPlugin from '@dsh-bunny/heartbeat'
+import * as bundlePlugin from '../dist/index.js'
 import { loadBundlePatch } from '../dist/index.js'
 
 const PLUGIN_MODULES = {
@@ -20,11 +21,12 @@ const PLUGIN_MODULES = {
   '@dsh-bunny/verifier': verifierPlugin,
   '@dsh-bunny/hive': hivePlugin,
   '@dsh-bunny/heartbeat': heartbeatPlugin,
+  '@dsh-bunny/bundle': bundlePlugin,
 }
 
 async function mountFullBunnySuite(harness, configOverrides = {}) {
   const { plugins } = loadBundlePatch()
-  assert.equal(plugins.length, 6, 'expected all 6 @dsh-bunny plugins in cordis.patch.yml')
+  assert.equal(plugins.length, 7, 'expected all 7 @dsh-bunny plugins (6 core + bunny-dashboard) in cordis.patch.yml')
   for (const entry of plugins) {
     const mod = PLUGIN_MODULES[entry.name]
     assert.ok(mod, `unexpected plugin in bundle patch: ${entry.name}`)
@@ -32,7 +34,7 @@ async function mountFullBunnySuite(harness, configOverrides = {}) {
       ...(entry.config ?? {}),
       ...(configOverrides[entry.id] ?? {}),
     }
-    const parsedConfig = mod.Config(mergedConfig)
+    const parsedConfig = typeof mod.Config === 'function' ? mod.Config(mergedConfig) : mergedConfig
     await mod.apply(harness.ctx, parsedConfig)
   }
 }

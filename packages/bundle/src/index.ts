@@ -1,16 +1,24 @@
 /**
- * `@dsh-bunny/bundle` — Aggregated DeepSeek Harness bundle metadata and
- * `cordis.patch.yml` loader mounting all six `@dsh-bunny/*` plugins in
- * dependency order.
+ * `@dsh-bunny/bundle` — Aggregated DeepSeek Harness Host+Client bundle mounting
+ * the six `@dsh-bunny/*` core plugins plus the `bunny-dashboard` Host operator
+ * slash-command bridge (`cordis.patch.yml` + Desktop/Web UI `./client`).
  *
  * @module @dsh-bunny/bundle
  */
 
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import {
+  registerBunnyDashboardCommands,
+  type BunnyDashboardConfig,
+  type BunnyDashboardContextLike,
+} from './dashboard.js'
 
-/** Stable bundle identifier. */
-export const name = 'bunny-bundle'
+/** Stable Cordis Host plugin identifier (matches `bunny-dashboard` in `cordis.patch.yml`). */
+export const name = 'bunny-dashboard'
+
+/** Zero hard dependencies so headless/minimal DSH profiles never stall. */
+export const inject = [] as const
 
 /** Published npm bundle package name. */
 export const BUNDLE_NAME = '@dsh-bunny/bundle'
@@ -41,7 +49,7 @@ export interface LoadedBundlePatch {
 
 /**
  * Canonical ordered list of plugins mounted by `@dsh-bunny/bundle`, aligned
- * with `packages/bundle/cordis.patch.yml` and RFC Section 3.7.
+ * with `packages/bundle/cordis.patch.yml` (6 core plugins + `bunny-dashboard` self-mount).
  */
 export const BUNDLE_PLUGINS: readonly BundlePluginEntry[] = Object.freeze([
   Object.freeze({
@@ -100,7 +108,61 @@ export const BUNDLE_PLUGINS: readonly BundlePluginEntry[] = Object.freeze([
       deliverToIm: false,
     }),
   }),
+  Object.freeze({
+    id: 'bunny-dashboard',
+    name: '@dsh-bunny/bundle',
+  }),
 ])
+
+/**
+ * Activate the `bunny-dashboard` Host plugin on a Cordis Context.
+ *
+ * Uses optional Fiber-safe `ctx.inject(['commands'], ...)` to register the 5
+ * human-direct operator slash commands (`/bunny-status`, `/bunny-approve-mcp`,
+ * `/bunny-approve-memory`, `/bunny-reconcile`, `/bunny-heartbeat`) without
+ * blocking headless profiles that omit `commands`.
+ */
+export function apply(
+  ctx: BunnyDashboardContextLike,
+  config?: Partial<BunnyDashboardConfig>,
+): void {
+  registerBunnyDashboardCommands(ctx, config)
+}
+
+export {
+  collectBunnyDashboardSnapshot,
+  DEFAULT_MAX_VISIBLE_ITEMS,
+  formatBunnyDashboardMarkdown,
+  registerBunnyDashboardCommands,
+  type BunnyDashboardConfig,
+  type BunnyDashboardContextLike,
+  type BunnyDashboardDigestItem,
+  type BunnyDashboardGuardSnapshot,
+  type BunnyDashboardHeartbeatSnapshot,
+  type BunnyDashboardHiveRoomSummary,
+  type BunnyDashboardHiveSeatSummary,
+  type BunnyDashboardHiveSnapshot,
+  type BunnyDashboardLedgerSnapshot,
+  type BunnyDashboardMcpToolItem,
+  type BunnyDashboardMemorySnapshot,
+  type BunnyDashboardOutboundReceiptItem,
+  type BunnyDashboardPlanStep,
+  type BunnyDashboardPluginsAvailability,
+  type BunnyDashboardQuarantinedMemory,
+  type BunnyDashboardSnapshot,
+  type BunnyDashboardStewardSnapshot,
+  type CollectDashboardSnapshotOptions,
+  type DisposableHandle,
+  type DshCommandAgentLike,
+  type DshCommandAgentSessionHeaderLike,
+  type DshCommandAgentSessionLike,
+  type DshCommandDefinition,
+  type DshCommandInvocation,
+  type DshCommandResult,
+  type DshCommandsServiceLike,
+  type DshLoggerLike,
+  type DshSessionLookupLike,
+} from './dashboard.js'
 
 function stripInlineComment(rawValue: string): string {
   let quote: '"' | '\'' | undefined

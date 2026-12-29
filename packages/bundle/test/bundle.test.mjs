@@ -4,8 +4,10 @@ import { existsSync, readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
+  apply,
   BUNDLE_NAME,
   BUNDLE_PLUGINS,
+  inject,
   loadBundlePatch,
   name,
   parseBundlePatchYaml,
@@ -18,13 +20,18 @@ const bundleRoot = resolve(__dirname, '..')
 const repoRoot = resolve(bundleRoot, '../..')
 const pkgJsonPath = resolve(bundleRoot, 'package.json')
 
-const EXPECTED_PLUGIN_ORDER = [
+const CORE_PLUGIN_ORDER = [
   { id: 'bunny-state', pkg: '@dsh-bunny/state' },
   { id: 'bunny-guard', pkg: '@dsh-bunny/guard' },
   { id: 'bunny-steward', pkg: '@dsh-bunny/steward' },
   { id: 'bunny-verifier', pkg: '@dsh-bunny/verifier' },
   { id: 'bunny-hive', pkg: '@dsh-bunny/hive' },
   { id: 'bunny-heartbeat', pkg: '@dsh-bunny/heartbeat' },
+]
+
+const EXPECTED_PLUGIN_ORDER = [
+  ...CORE_PLUGIN_ORDER,
+  { id: 'bunny-dashboard', pkg: '@dsh-bunny/bundle' },
 ]
 
 async function loadEvaluatePluginCompatibility() {
@@ -61,8 +68,10 @@ async function loadEvaluatePluginCompatibility() {
   }
 }
 
-test('@dsh-bunny/bundle package.json complies with DSH 0.3 + 0.4 dual-compatibility DshPackageManifest', () => {
-  assert.equal(name, 'bunny-bundle')
+test('@dsh-bunny/bundle package.json complies with DSH 0.3 + 0.4 dual-compatibility Host+Client DshPackageManifest', () => {
+  assert.equal(name, 'bunny-dashboard')
+  assert.deepEqual(inject, [])
+  assert.equal(typeof apply, 'function')
   assert.equal(BUNDLE_NAME, '@dsh-bunny/bundle')
 
   const manifest = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
@@ -70,9 +79,15 @@ test('@dsh-bunny/bundle package.json complies with DSH 0.3 + 0.4 dual-compatibil
   assert.equal(manifest.type, 'module')
   assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.3 <0.5.0')
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
+  assert.equal(manifest.dsh?.client?.platform, 'web')
+  assert.deepEqual(manifest.dsh?.client?.inject, [
+    '@deepseek-ai/dsh-client-locale',
+    '@deepseek-ai/dsh-client-ui-slots',
+  ])
 
-  // Exports include '.', './package.json', './cordis.patch.yml'
+  // Exports include '.', './client', './package.json', './cordis.patch.yml'
   assert.ok(manifest.exports?.['.'], 'expected "." export')
+  assert.equal(manifest.exports?.['./client']?.default, './dist/client.js')
   assert.equal(manifest.exports?.['./package.json'], './package.json')
   assert.equal(manifest.exports?.['./cordis.patch.yml'], './cordis.patch.yml')
 
@@ -82,8 +97,8 @@ test('@dsh-bunny/bundle package.json complies with DSH 0.3 + 0.4 dual-compatibil
   assert.ok(manifest.files.includes('cordis.patch.yml'))
   assert.ok(manifest.files.includes('LICENSE'))
 
-  // Dependencies list all 6 @dsh-bunny plugin packages
-  for (const { pkg } of EXPECTED_PLUGIN_ORDER) {
+  // Dependencies list all 6 core @dsh-bunny plugin packages
+  for (const { pkg } of CORE_PLUGIN_ORDER) {
     assert.ok(manifest.dependencies?.[pkg], `missing dependency ${pkg} in bundle package.json`)
   }
 })
@@ -157,12 +172,12 @@ test('all 7 publishable @dsh-bunny/* manifests pass DSH evaluatePluginCompatibil
   }
 })
 
-test('cordis.patch.yml mounts all 6 plugins in dependency order and every config validates against its real Schemastery Config', async () => {
+test('cordis.patch.yml mounts all 6 core plugins + bunny-dashboard in dependency order and core configs validate against Schemastery Config', async () => {
   const loaded = loadBundlePatch()
   assert.equal(loaded.path, PATCH_PATH)
   assert.equal(loaded.operations.length, 1)
-  assert.equal(loaded.plugins.length, 6)
-  assert.equal(BUNDLE_PLUGINS.length, 6)
+  assert.equal(loaded.plugins.length, 7)
+  assert.equal(BUNDLE_PLUGINS.length, 7)
 
   assert.deepEqual(
     loaded.plugins.map(p => ({ id: p.id, pkg: p.name })),
@@ -178,7 +193,7 @@ test('cordis.patch.yml mounts all 6 plugins in dependency order and every config
     assert.deepEqual(loaded.plugins[i].config, BUNDLE_PLUGINS[i].config)
   }
 
-  // Validate every entry resolves to its real workspace package and its config passes Schemastery Config()
+  // Validate every entry resolves to its real workspace package and core configs pass Schemastery Config()
   const expectedNewFieldsByPlugin = {
     '@dsh-bunny/state': [
       'minPruneSavingsChars',
@@ -210,6 +225,12 @@ test('cordis.patch.yml mounts all 6 plugins in dependency order and every config
     const mod = await import(entry.name)
     assert.equal(mod.name, entry.id, `plugin ${entry.name} exported name "${mod.name}" != patch id "${entry.id}"`)
     assert.equal(typeof mod.apply, 'function', `plugin ${entry.name} missing apply()`)
+
+    if (entry.name === '@dsh-bunny/bundle') {
+      assert.deepEqual(mod.inject, [], 'bunny-dashboard must declare zero hard inject deps')
+      continue
+    }
+
     assert.equal(typeof mod.Config, 'function', `plugin ${entry.name} missing Schemastery Config`)
 
     // Every live-editable Config field must declare `.volatile()` for DSH volatileForm(Config)

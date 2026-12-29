@@ -31,3 +31,5 @@
         maxInterruptionsPerHour: 3
         allowCriticalDuringQuietHours: true
         deliverToIm: false
+    - id: bunny-dashboard
+      name: '@dsh-bunny/bundle'
