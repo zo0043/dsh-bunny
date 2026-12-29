@@ -112,7 +112,7 @@ function checkPublishMetadata(pkg, manifest) {
     `${pkg.name}: repository.type must be "git"`,
   )
   assert.equal(
-    manifest.repository?.url,
+    String(manifest.repository?.url ?? '').replace(/^git\+/, ''),
     'https://github.com/zo0043/dsh-bunny.git',
     `${pkg.name}: repository.url mismatch`,
   )
