@@ -1,4 +1,4 @@
-# Full Layer 2 zero-key E2E overlay mounting all 5 @dsh-bunny/* plugins
+# Full Layer 2 zero-key E2E overlay mounting all 6 @dsh-bunny/* plugins
 # plus upgraded dsh-smart-retry v0.5.0 and keyless mock fixtures over headless profile.
 
 - id: llm-deepseek
@@ -24,6 +24,8 @@
       name: ./fixtures/scripted-llm.mjs
     - id: mock-mcp-tool
       name: ./fixtures/mock-mcp-tool.mjs
+    - id: test-approval-answerer
+      name: ./fixtures/test-approval-answerer.mjs
     - id: smart-retry
       name: ../../../dsh-smart-retry/lib/index.js
       config:
@@ -56,3 +58,11 @@
         maxSilentReworks: 2
     - id: bunny-hive
       name: ../../packages/hive/dist/index.js
+    - id: bunny-heartbeat
+      name: ../../packages/heartbeat/dist/index.js
+      config:
+        enabled: true
+        intervalMs: 0
+        maxInterruptionsPerHour: 3
+        allowCriticalDuringQuietHours: true
+        deliverToIm: false

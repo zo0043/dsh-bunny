@@ -62,6 +62,10 @@ export interface SessionStoreLike {
 }
 
 export interface AgentOptionsLike {
+  readonly provider?: string
+  readonly model?: string
+  readonly reasoningEffort?: string
+  readonly maxTokens?: number
   readonly subagentDepth?: number
   readonly [key: string]: unknown
 }
@@ -252,11 +256,35 @@ export interface TeamServiceLike {
 }
 
 export interface ImServiceLike {
-  sendMarkdown(
+  sendMarkdown?(
     chatKey: string,
     text: string,
     options?: { session?: string; operationId?: string },
   ): Promise<{ readonly status: string; readonly error?: string }>
+  send?(
+    chatKey: string,
+    content: unknown,
+    options?: { session?: string; operationId?: string },
+  ): Promise<{ readonly status: string; readonly error?: string }>
+}
+
+export type HostApprovalPolicy = 'ask' | 'never'
+
+export interface HostApprovalRequest {
+  readonly agent: AgentLike
+  readonly toolName: string
+  readonly callId?: string
+  readonly reason?: string
+  readonly displayReason?: { readonly en: string; readonly [locale: string]: string }
+  readonly signal?: AbortSignal
+}
+
+/** Structural contract for DSH 0.4 `ApprovalService` (`ctx.get('approval')`). */
+export interface ApprovalServiceLike {
+  readonly config?: { readonly policy?: HostApprovalPolicy }
+  overrideOf?(session: SessionLike): HostApprovalPolicy | undefined
+  effectivePolicy?(session: SessionLike): HostApprovalPolicy
+  request(req: HostApprovalRequest): Promise<string>
 }
 
 export interface DomainTableSpec<K extends string = string, V = unknown> {
@@ -375,18 +403,26 @@ export interface SeatSpec {
   readonly subagentName: string
   readonly prompt: string
   readonly angle?: string
+  /** Optional LLM provider route override forwarded via DSH `agentOptions.provider`. */
+  readonly provider?: string
+  /** Optional LLM model identifier override forwarded via DSH `agentOptions.model`. */
+  readonly model?: string
   /** Resolved allowlist applied to the seat, or omitted when only delegation tools are denied. */
   readonly allowedTools?: readonly string[]
   /** Normalized absolute writable roots enforced for this seat (`[]` for read-only / think-independently). */
   readonly writeScopes: readonly string[]
   /** Tool names (or wildcards) that suspend in `tools/pre-execute` for unified Lead/human approval relay. */
   readonly approvalRequiredTools: readonly string[]
+  /** Whether shell execution tools are permitted on a write-scoped seat (auto-routed via approval relay). */
+  readonly allowUnsandboxedShell?: boolean
   readonly teamTaskId?: string
   readonly teamTaskRevision?: number
   readonly status: SeatStatus
   readonly stopReason?: string
   readonly outputText?: string
   readonly diagnostic?: string
+  readonly tainted?: boolean
+  readonly taintSources?: readonly string[]
 }
 
 export interface ApprovalTicket {
@@ -422,9 +458,12 @@ export interface HiveRoomRecord {
 export interface SplitWorkSeatInput {
   readonly seat_id: string
   readonly prompt: string
+  readonly provider?: string
+  readonly model?: string
   readonly allowed_tools?: readonly string[]
   readonly write_scopes?: readonly string[]
   readonly approval_required_tools?: readonly string[]
+  readonly allow_unsandboxed_shell?: boolean
 }
 
 export interface SplitWorkRequest {
@@ -437,13 +476,18 @@ export interface SplitWorkSeatResult {
   readonly seatId: string
   readonly childSessionId: string
   readonly subagentName: string
+  readonly provider?: string
+  readonly model?: string
   readonly status: SeatStatus
   readonly writeScopes: readonly string[]
   readonly allowedTools?: readonly string[]
+  readonly allowUnsandboxedShell?: boolean
   readonly teamTaskId?: string
   readonly stopReason?: string
   readonly outputText?: string
   readonly diagnostic?: string
+  readonly tainted?: boolean
+  readonly taintSources?: readonly string[]
 }
 
 export interface SplitWorkResponse {
@@ -458,6 +502,8 @@ export interface ThinkPerspectiveInput {
   readonly seat_id: string
   readonly angle: string
   readonly prompt?: string
+  readonly provider?: string
+  readonly model?: string
 }
 
 export interface ThinkIndependentlyRequest {
@@ -467,15 +513,61 @@ export interface ThinkIndependentlyRequest {
   readonly wait?: boolean
 }
 
+export interface ThinkPerspectiveStructuredOutput {
+  readonly stance?: string
+  readonly confidence?: number | string
+  readonly keyEvidence?: readonly string[]
+  readonly risks?: readonly string[]
+}
+
+export interface ThinkSynthesisMeta {
+  readonly totalSeats: number
+  readonly completedSeats: number
+  readonly taintedSeats: number
+  readonly distinctModels: readonly string[]
+}
+
+export interface ThinkSynthesisDisagreementPosition {
+  readonly seatId: string
+  readonly stance: string
+  readonly confidence?: number | string
+}
+
+export interface ThinkSynthesisDisagreementPoint {
+  readonly dimension: string
+  readonly positions: readonly ThinkSynthesisDisagreementPosition[]
+}
+
+export interface ThinkSynthesisHighConfidenceFinding {
+  readonly seatId: string
+  readonly stance: string
+  readonly keyEvidence: readonly string[]
+  readonly confidence: number | string
+}
+
+export interface ThinkSynthesisMatrix {
+  readonly consensusPoints: readonly string[]
+  readonly disagreementPoints: readonly ThinkSynthesisDisagreementPoint[]
+  readonly highConfidenceFindings: readonly ThinkSynthesisHighConfidenceFinding[]
+  readonly combinedRisks: readonly string[]
+  readonly modelDiversity: readonly string[]
+  readonly hasDivergentStances: boolean
+}
+
 export interface ThinkPerspectiveResult {
   readonly seatId: string
   readonly angle: string
   readonly childSessionId: string
   readonly subagentName: string
+  readonly provider?: string
+  readonly model?: string
   readonly status: SeatStatus
   readonly stopReason?: string
   readonly conclusion?: string
+  readonly structured?: ThinkPerspectiveStructuredOutput
   readonly diagnostic?: string
+  readonly tainted?: boolean
+  readonly taintSources?: readonly string[]
 }
 
 export interface ThinkIndependentlyResponse {
@@ -486,6 +578,8 @@ export interface ThinkIndependentlyResponse {
   readonly waited: boolean
   readonly toolAllowlist: readonly string[]
   readonly perspectives: readonly ThinkPerspectiveResult[]
+  readonly synthesisMeta: ThinkSynthesisMeta
+  readonly synthesisMatrix: ThinkSynthesisMatrix
 }
 
 export interface SeatApproveRequest {

@@ -1,6 +1,6 @@
 /**
- * DSH `ToolDefinition` implementations for `bunny_ledger_update` and
- * `bunny_ledger_read`.
+ * DSH `ToolDefinition` implementations for Work Ledger, Context Offload, and
+ * Three-Tier Personal Memory tools in `@dsh-bunny/state`.
  *
  * All parameter and output schemas strictly conform to DSH's supported JSON
  * Schema subset (`type`, `oneOf`, `properties`, `required`,
@@ -15,7 +15,12 @@ import type {
   DshToolDefinition,
   DshToolRunContext,
   JsonValue,
+  MemoryKind,
+  MemoryProvenance,
   PlanStepStatus,
+  ProfileFactCategory,
+  QuarantinedMemoryDecision,
+  RecalledMemoryItem,
   WorkLedger,
   WorkLedgerPatch,
   WorkLedgerPlanStep,
@@ -50,6 +55,8 @@ const WORK_LEDGER_OUTPUT_SCHEMA = {
     'blockers',
     'evidencePaths',
     'verificationStatus',
+    'mutationRevision',
+    'verifiedAtRevision',
     'notes',
     'updatedAt',
   ],
@@ -61,6 +68,8 @@ const WORK_LEDGER_OUTPUT_SCHEMA = {
     evidencePaths: { type: 'array', items: { type: 'string' } },
     verificationStatus: { type: 'string', enum: ['unverified', 'passed', 'failed'] },
     verificationDetails: { type: 'string' },
+    mutationRevision: { type: 'integer' },
+    verifiedAtRevision: { type: 'integer' },
     notes: { type: 'string' },
     updatedAt: { type: 'number' },
   },
@@ -211,6 +220,8 @@ function ledgerToJson(ledger: WorkLedger): Record<string, JsonValue> {
     evidencePaths: [...ledger.evidencePaths],
     verificationStatus: ledger.verificationStatus,
     ...(ledger.verificationDetails === undefined ? {} : { verificationDetails: ledger.verificationDetails }),
+    mutationRevision: ledger.mutationRevision,
+    verifiedAtRevision: ledger.verifiedAtRevision,
     notes: ledger.notes,
     updatedAt: ledger.updatedAt,
   }
@@ -368,6 +379,1013 @@ export function createLedgerReadTool(service: BunnyStateService): DshToolDefinit
             }
           : null,
         formatted,
+      }
+    },
+  }
+}
+
+function sliceUtf16Safely(
+  text: string,
+  offset: number,
+  limit: number | undefined,
+): { readonly content: string; readonly offset: number; readonly returnedChars: number; readonly totalChars: number; readonly hasMore: boolean } {
+  const totalChars = text.length
+  let start = Math.min(offset, totalChars)
+  // Avoid starting in the middle of a surrogate pair if caller stepped onto a low surrogate.
+  if (start > 0 && start < totalChars) {
+    const code = text.charCodeAt(start)
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      const prev = text.charCodeAt(start - 1)
+      if (prev >= 0xd800 && prev <= 0xdbff) {
+        start -= 1
+      }
+    }
+  }
+  let end = limit === undefined ? totalChars : Math.min(totalChars, start + limit)
+  if (end > start && end < totalChars) {
+    const prev = text.charCodeAt(end - 1)
+    const next = text.charCodeAt(end)
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+      end -= 1
+    }
+  }
+  const content = text.slice(start, end)
+  const returnedChars = content.length
+  return {
+    content,
+    offset: start,
+    returnedChars,
+    totalChars,
+    hasMore: start + returnedChars < totalChars,
+  }
+}
+
+/** Create the `bunny_context_offload` DSH tool definition (NOOA model-driven context offload). */
+export function createContextOffloadTool(service: BunnyStateService): DshToolDefinition {
+  return {
+    name: 'bunny_context_offload',
+    description:
+      'Store bulky text, logs, or large documents off-context under a durable artifact handle and keep only a compact summary in active context. Use bunny_context_recall later to retrieve full or sliced content.',
+    host: 'independent',
+    isConcurrencySafe: () => false,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['title', 'summary', 'content'],
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Short descriptive title for the offloaded artifact.',
+        },
+        summary: {
+          type: 'string',
+          description: 'Concise summary of key findings to retain in active context.',
+        },
+        content: {
+          type: 'string',
+          description: 'Full bulky text, logs, or raw content to persist off-context.',
+        },
+        tags: {
+          type: 'array',
+          description: 'Optional tags categorizing this offloaded artifact.',
+          items: { type: 'string' },
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['artifactId', 'title', 'summary', 'charsStored'],
+        properties: {
+          artifactId: { type: 'string' },
+          title: { type: 'string' },
+          summary: { type: 'string' },
+          charsStored: { type: 'integer' },
+          tags: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      render(_args: unknown, value: JsonValue): DshContentBlock[] {
+        const obj = value as {
+          artifactId?: string
+          title?: string
+          summary?: string
+          charsStored?: number
+        }
+        const id = obj?.artifactId ?? ''
+        const title = obj?.title ?? ''
+        const charsStored = obj?.charsStored ?? 0
+        const summary = obj?.summary ?? ''
+        const lines = [
+          `Offloaded artifact ${id} ("${title}", ${charsStored} chars stored).`,
+          ...(summary.length > 0 ? [`Summary: ${summary}`] : []),
+          `Recall with bunny_context_recall({ artifactId: "${id}" }).`,
+        ]
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args: unknown, exec: DshToolRunContext): Promise<JsonValue> {
+      exec.signal?.throwIfAborted()
+      const sessionId = requireSessionId('bunny_context_offload', exec)
+      if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+        throw createCodedError('bunny_context_offload arguments must be an object', 'INVALID_TOOL_ARGS')
+      }
+      const obj = args as Record<string, unknown>
+      if (typeof obj.title !== 'string' || obj.title.trim().length === 0) {
+        throw createCodedError('title must be a non-empty string', 'INVALID_TOOL_ARGS')
+      }
+      if (typeof obj.summary !== 'string') {
+        throw createCodedError('summary must be a string', 'INVALID_TOOL_ARGS')
+      }
+      if (typeof obj.content !== 'string') {
+        throw createCodedError('content must be a string', 'INVALID_TOOL_ARGS')
+      }
+      const tags = obj.tags !== undefined ? parseStringArray(obj.tags, 'tags') : undefined
+
+      const handle = await service.offloadArtifact(sessionId, {
+        title: obj.title,
+        summary: obj.summary,
+        content: obj.content,
+        ...(tags === undefined ? {} : { tags }),
+      })
+
+      return {
+        artifactId: handle.artifactId,
+        title: handle.title,
+        summary: handle.summary,
+        charsStored: handle.charsStored,
+        ...(handle.tags.length > 0 ? { tags: [...handle.tags] } : {}),
+      }
+    },
+  }
+}
+
+/** Create the `bunny_context_recall` DSH tool definition (full or character-sliced artifact recall). */
+export function createContextRecallTool(service: BunnyStateService): DshToolDefinition {
+  return {
+    name: 'bunny_context_recall',
+    description:
+      'Retrieve full or character-sliced content for a previously offloaded context artifact by artifactId. Pass offset and limit to inspect large artifacts incrementally without overflowing context.',
+    host: 'independent',
+    isConcurrencySafe: () => true,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['artifactId'],
+      properties: {
+        artifactId: {
+          type: 'string',
+          description: 'Identifier of the offloaded artifact to retrieve.',
+        },
+        offset: {
+          type: 'integer',
+          description: 'Optional 0-based character offset into the stored content (defaults to 0).',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Optional maximum number of characters to return starting at offset.',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'found',
+          'artifactId',
+          'title',
+          'summary',
+          'content',
+          'offset',
+          'returnedChars',
+          'totalChars',
+          'hasMore',
+        ],
+        properties: {
+          found: { type: 'boolean' },
+          artifactId: { type: 'string' },
+          title: { type: 'string' },
+          summary: { type: 'string' },
+          content: { type: 'string' },
+          offset: { type: 'integer' },
+          returnedChars: { type: 'integer' },
+          totalChars: { type: 'integer' },
+          hasMore: { type: 'boolean' },
+          tags: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      render(_args: unknown, value: JsonValue): DshContentBlock[] {
+        const obj = value as {
+          found?: boolean
+          artifactId?: string
+          title?: string
+          summary?: string
+          content?: string
+          offset?: number
+          returnedChars?: number
+          totalChars?: number
+          hasMore?: boolean
+        }
+        const id = obj?.artifactId ?? ''
+        if (!obj?.found) {
+          return [{
+            type: 'text',
+            text: `Artifact "${id}" was not found in this session (it may not exist or may have been evicted).`,
+          }]
+        }
+        const offset = obj.offset ?? 0
+        const returnedChars = obj.returnedChars ?? 0
+        const totalChars = obj.totalChars ?? 0
+        const rangeEnd = offset + returnedChars
+        const moreNote = obj.hasMore ? `; more available at offset=${rangeEnd}` : ''
+        const lines = [
+          `Artifact ${id}: ${obj.title ?? ''} (chars ${offset}..${rangeEnd} of ${totalChars}${moreNote})`,
+          ...(obj.summary && obj.summary.length > 0 ? [`Summary: ${obj.summary}`] : []),
+          '---',
+          obj.content ?? '',
+        ]
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args: unknown, exec: DshToolRunContext): Promise<JsonValue> {
+      exec.signal?.throwIfAborted()
+      const sessionId = requireSessionId('bunny_context_recall', exec)
+      if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+        throw createCodedError('bunny_context_recall arguments must be an object', 'INVALID_TOOL_ARGS')
+      }
+      const obj = args as Record<string, unknown>
+      if (typeof obj.artifactId !== 'string' || obj.artifactId.trim().length === 0) {
+        throw createCodedError('artifactId must be a non-empty string', 'INVALID_TOOL_ARGS')
+      }
+      const artifactId = obj.artifactId.trim()
+
+      let offset = 0
+      if (obj.offset !== undefined) {
+        if (typeof obj.offset !== 'number' || !Number.isInteger(obj.offset) || obj.offset < 0) {
+          throw createCodedError('offset must be a non-negative integer', 'INVALID_TOOL_ARGS')
+        }
+        offset = obj.offset
+      }
+
+      let limit: number | undefined
+      if (obj.limit !== undefined) {
+        if (typeof obj.limit !== 'number' || !Number.isInteger(obj.limit) || obj.limit < 0) {
+          throw createCodedError('limit must be a non-negative integer', 'INVALID_TOOL_ARGS')
+        }
+        limit = obj.limit
+      }
+
+      const artifact = service.recallArtifact(sessionId, artifactId)
+      if (!artifact) {
+        return {
+          found: false,
+          artifactId,
+          title: '',
+          summary: '',
+          content: '',
+          offset: 0,
+          returnedChars: 0,
+          totalChars: 0,
+          hasMore: false,
+        }
+      }
+
+      const sliced = sliceUtf16Safely(artifact.content, offset, limit)
+      return {
+        found: true,
+        artifactId: artifact.artifactId,
+        title: artifact.title,
+        summary: artifact.summary,
+        content: sliced.content,
+        offset: sliced.offset,
+        returnedChars: sliced.returnedChars,
+        totalChars: sliced.totalChars,
+        hasMore: sliced.hasMore,
+        ...(artifact.tags.length > 0 ? { tags: [...artifact.tags] } : {}),
+      }
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Three-Tier Personal Memory Tools (P1-1)
+// ---------------------------------------------------------------------------
+
+const VALID_MEMORY_KINDS = new Set<MemoryKind>(['profile', 'episode', 'procedure'])
+const VALID_PROFILE_CATEGORIES = new Set<ProfileFactCategory>([
+  'preference',
+  'stack',
+  'constraint',
+  'contact',
+  'fact',
+])
+const VALID_PROVENANCES = new Set<MemoryProvenance>(['user_explicit', 'inferred'])
+
+const MEMORY_ITEM_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['id', 'kind', 'scope', 'score', 'utilityScore', 'quarantined', 'timestamp', 'summary'],
+  properties: {
+    id: { type: 'string' },
+    kind: { type: 'string', enum: ['profile', 'episode', 'procedure'] },
+    scope: { type: 'string' },
+    score: { type: 'number' },
+    utilityScore: { type: 'number' },
+    quarantined: { type: 'boolean' },
+    taintSources: { type: 'array', items: { type: 'string' } },
+    timestamp: { type: 'number' },
+    summary: { type: 'string' },
+    category: { type: 'string', enum: ['preference', 'stack', 'constraint', 'contact', 'fact'] },
+    key: { type: 'string' },
+    value: { type: 'string' },
+    confidence: { type: 'number' },
+    provenance: { type: 'string', enum: ['user_explicit', 'inferred'] },
+    outcome: { type: 'string', enum: ['passed', 'failed', 'aborted'] },
+    reworkCount: { type: 'integer' },
+    lessons: { type: 'array', items: { type: 'string' } },
+    triggerPattern: { type: 'string' },
+    ruleText: { type: 'string' },
+    successCount: { type: 'integer' },
+    failureCount: { type: 'integer' },
+    verified: { type: 'boolean' },
+  },
+}
+
+function recalledItemToJson(item: RecalledMemoryItem): Record<string, JsonValue> {
+  const base: Record<string, JsonValue> = {
+    id: item.id,
+    kind: item.kind,
+    scope: item.scope,
+    score: item.score,
+    utilityScore: item.utilityScore,
+    quarantined: item.quarantined,
+    ...(item.taintSources === undefined ? {} : { taintSources: [...item.taintSources] }),
+    timestamp: item.timestamp,
+    summary: item.summaryText,
+  }
+  if (item.fact !== undefined) {
+    base.category = item.fact.category
+    base.key = item.fact.key
+    base.value = item.fact.value
+    base.confidence = item.fact.confidence
+    base.provenance = item.fact.provenance
+  } else if (item.episode !== undefined) {
+    base.outcome = item.episode.outcome
+    base.reworkCount = item.episode.reworkCount
+    base.lessons = [...item.episode.lessons]
+  } else if (item.procedure !== undefined) {
+    base.triggerPattern = item.procedure.triggerPattern
+    base.ruleText = item.procedure.ruleText
+    base.successCount = item.procedure.successCount
+    base.failureCount = item.procedure.failureCount
+    base.verified = item.procedure.verified
+  }
+  return base
+}
+
+function parseMemoryKinds(raw: unknown): MemoryKind[] {
+  if (!Array.isArray(raw)) {
+    throw createCodedError('kinds must be an array of memory kinds (profile, episode, procedure)', 'INVALID_TOOL_ARGS')
+  }
+  const out: MemoryKind[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !VALID_MEMORY_KINDS.has(item as MemoryKind)) {
+      throw createCodedError(
+        `Invalid memory kind "${String(item)}". Expected one of profile, episode, procedure.`,
+        'INVALID_TOOL_ARGS',
+      )
+    }
+    out.push(item as MemoryKind)
+  }
+  return out
+}
+
+/** Create the `bunny_memory_remember` DSH tool definition. */
+export function createMemoryRememberTool(service: BunnyStateService): DshToolDefinition {
+  return {
+    name: 'bunny_memory_remember',
+    description:
+      'Persist a durable semantic profile fact or procedural workflow rule into scoped Personal Memory. Memories written during a session that ingested untrusted external input are automatically quarantined until human approval.',
+    host: 'independent',
+    isConcurrencySafe: () => false,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['kind'],
+      properties: {
+        kind: {
+          type: 'string',
+          enum: ['profile', 'procedure'],
+          description: "Memory tier to save: 'profile' for user/project facts or 'procedure' for reusable workflow rules.",
+        },
+        scope: {
+          type: 'string',
+          description: "Target scope: 'global', 'repo' (current repository), 'repo:<sha12>', or 'project:<id>'. Defaults to current repo scope when cwd is available, otherwise 'global'.",
+        },
+        category: {
+          type: 'string',
+          enum: ['preference', 'stack', 'constraint', 'contact', 'fact'],
+          description: "Required when kind='profile': semantic category for the fact.",
+        },
+        key: {
+          type: 'string',
+          description: "Required when kind='profile': concise normalized key for the fact.",
+        },
+        value: {
+          type: 'string',
+          description: "Required when kind='profile': durable fact value to remember.",
+        },
+        confidence: {
+          type: 'number',
+          description: "Optional when kind='profile': confidence score between 0 and 1 (defaults to 1.0).",
+        },
+        provenance: {
+          type: 'string',
+          enum: ['user_explicit', 'inferred'],
+          description: "Optional when kind='profile': whether the fact was stated explicitly by the user or inferred.",
+        },
+        trigger_pattern: {
+          type: 'string',
+          description: "Required when kind='procedure': situation or trigger condition when this rule applies.",
+        },
+        rule_text: {
+          type: 'string',
+          description: "Required when kind='procedure': actionable procedural rule or heuristic.",
+        },
+        verified: {
+          type: 'boolean',
+          description: "Optional when kind='procedure': whether this procedural rule has been verified.",
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'kind', 'scope', 'quarantined'],
+        properties: {
+          id: { type: 'string' },
+          kind: { type: 'string', enum: ['profile', 'procedure'] },
+          scope: { type: 'string' },
+          quarantined: { type: 'boolean' },
+          taintSources: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      render(_args: unknown, value: JsonValue): DshContentBlock[] {
+        const obj = value as {
+          id?: string
+          kind?: string
+          scope?: string
+          quarantined?: boolean
+          taintSources?: string[]
+        }
+        if (obj?.quarantined) {
+          const sources = Array.isArray(obj.taintSources) && obj.taintSources.length > 0
+            ? obj.taintSources.join(', ')
+            : 'untrusted_input'
+          return [{
+            type: 'text',
+            text: `Saved ${obj.kind ?? 'memory'} ${obj.id ?? ''} (scope=${obj.scope ?? 'global'}) in QUARANTINED state due to untrusted session input [${sources}]. It will not be injected or recalled by default until reviewed by a human operator.`,
+          }]
+        }
+        return [{
+          type: 'text',
+          text: `Saved active ${obj?.kind ?? 'memory'} ${obj?.id ?? ''} (scope=${obj?.scope ?? 'global'}).`,
+        }]
+      },
+    },
+    async execute(args: unknown, exec: DshToolRunContext): Promise<JsonValue> {
+      exec.signal?.throwIfAborted()
+      if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+        throw createCodedError('bunny_memory_remember arguments must be an object', 'INVALID_TOOL_ARGS')
+      }
+      const obj = args as Record<string, unknown>
+      const kind = obj.kind
+      if (kind !== 'profile' && kind !== 'procedure') {
+        throw createCodedError('kind must be "profile" or "procedure"', 'INVALID_TOOL_ARGS')
+      }
+
+      const scope = obj.scope !== undefined
+        ? (typeof obj.scope === 'string' ? obj.scope : (() => {
+            throw createCodedError('scope must be a string', 'INVALID_TOOL_ARGS')
+          })())
+        : undefined
+      const sessionId = exec.agent?.session?.id
+      const cwd = exec.agent?.session?.header?.cwd
+
+      if (kind === 'profile') {
+        if (typeof obj.category !== 'string' || !VALID_PROFILE_CATEGORIES.has(obj.category as ProfileFactCategory)) {
+          throw createCodedError(
+            'category must be one of preference, stack, constraint, contact, fact',
+            'INVALID_TOOL_ARGS',
+          )
+        }
+        if (typeof obj.key !== 'string' || obj.key.trim().length === 0) {
+          throw createCodedError('key must be a non-empty string for kind="profile"', 'INVALID_TOOL_ARGS')
+        }
+        if (typeof obj.value !== 'string' || obj.value.trim().length === 0) {
+          throw createCodedError('value must be a non-empty string for kind="profile"', 'INVALID_TOOL_ARGS')
+        }
+        let confidence: number | undefined
+        if (obj.confidence !== undefined) {
+          if (typeof obj.confidence !== 'number' || !Number.isFinite(obj.confidence) || obj.confidence < 0 || obj.confidence > 1) {
+            throw createCodedError('confidence must be a finite number between 0 and 1', 'INVALID_TOOL_ARGS')
+          }
+          confidence = obj.confidence
+        }
+        let provenance: MemoryProvenance | undefined
+        if (obj.provenance !== undefined) {
+          if (typeof obj.provenance !== 'string' || !VALID_PROVENANCES.has(obj.provenance as MemoryProvenance)) {
+            throw createCodedError('provenance must be "user_explicit" or "inferred"', 'INVALID_TOOL_ARGS')
+          }
+          provenance = obj.provenance as MemoryProvenance
+        }
+
+        try {
+          const saved = await service.rememberFact({
+            ...(scope === undefined ? {} : { scope }),
+            ...(cwd === undefined ? {} : { cwd }),
+            ...(sessionId === undefined ? {} : { sessionId }),
+            category: obj.category as ProfileFactCategory,
+            key: obj.key,
+            value: obj.value,
+            ...(confidence === undefined ? {} : { confidence }),
+            ...(provenance === undefined ? {} : { provenance }),
+          })
+          return {
+            id: saved.id,
+            kind: 'profile',
+            scope: saved.scope,
+            quarantined: saved.quarantined,
+            ...(saved.taintSources === undefined ? {} : { taintSources: [...saved.taintSources] }),
+          }
+        } catch (error) {
+          throw createCodedError(
+            error instanceof Error ? error.message : String(error),
+            'INVALID_TOOL_ARGS',
+          )
+        }
+      }
+
+      if (typeof obj.trigger_pattern !== 'string' || obj.trigger_pattern.trim().length === 0) {
+        throw createCodedError('trigger_pattern must be a non-empty string for kind="procedure"', 'INVALID_TOOL_ARGS')
+      }
+      if (typeof obj.rule_text !== 'string' || obj.rule_text.trim().length === 0) {
+        throw createCodedError('rule_text must be a non-empty string for kind="procedure"', 'INVALID_TOOL_ARGS')
+      }
+      if (obj.verified !== undefined && typeof obj.verified !== 'boolean') {
+        throw createCodedError('verified must be a boolean', 'INVALID_TOOL_ARGS')
+      }
+
+      try {
+        const saved = await service.upsertProcedure({
+          ...(scope === undefined ? {} : { scope }),
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(sessionId === undefined ? {} : { sessionId }),
+          triggerPattern: obj.trigger_pattern,
+          ruleText: obj.rule_text,
+          ...(obj.verified === undefined ? {} : { verified: obj.verified }),
+        })
+        return {
+          id: saved.id,
+          kind: 'procedure',
+          scope: saved.scope,
+          quarantined: saved.quarantined,
+          ...(saved.taintSources === undefined ? {} : { taintSources: [...saved.taintSources] }),
+        }
+      } catch (error) {
+        throw createCodedError(
+          error instanceof Error ? error.message : String(error),
+          'INVALID_TOOL_ARGS',
+        )
+      }
+    },
+  }
+}
+
+/** Create the `bunny_memory_recall` DSH tool definition. */
+export function createMemoryRecallTool(service: BunnyStateService): DshToolDefinition {
+  return {
+    name: 'bunny_memory_recall',
+    description:
+      'Query scoped Personal Memory (profile facts, procedural rules, and past episodes) ranked by relevance, recency, and MemRL utility score. Quarantined memories are excluded by default unless include_quarantined is true.',
+    host: 'independent',
+    isConcurrencySafe: () => true,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Optional keywords or phrase to search memories.',
+        },
+        kinds: {
+          type: 'array',
+          description: 'Optional subset of memory tiers to search (profile, episode, procedure).',
+          items: { type: 'string', enum: ['profile', 'episode', 'procedure'] },
+        },
+        scope: {
+          type: 'string',
+          description: "Optional scope filter ('global', 'repo', 'repo:<sha12>', or 'project:<id>').",
+        },
+        project_scopes: {
+          type: 'array',
+          description: "Optional additional 'project:<id>' scopes to include alongside global and current repo scopes.",
+          items: { type: 'string' },
+        },
+        limit: {
+          type: 'integer',
+          description: 'Maximum number of memories to return (defaults to 10).',
+        },
+        include_quarantined: {
+          type: 'boolean',
+          description: 'When true, include quarantined memories for operator inspection (defaults to false).',
+        },
+        since_ms: {
+          type: 'integer',
+          description: 'Optional epoch timestamp in milliseconds; only memories updated/recorded at or after since_ms are returned.',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['activeScope', 'total', 'items'],
+        properties: {
+          activeScope: { type: 'string' },
+          total: { type: 'integer' },
+          items: { type: 'array', items: MEMORY_ITEM_OUTPUT_SCHEMA },
+        },
+      },
+      render(_args: unknown, value: JsonValue): DshContentBlock[] {
+        const obj = value as {
+          activeScope?: string
+          total?: number
+          items?: Array<{ id?: string; kind?: string; scope?: string; quarantined?: boolean; summary?: string }>
+        }
+        const items = Array.isArray(obj?.items) ? obj.items : []
+        if (items.length === 0) {
+          return [{
+            type: 'text',
+            text: `No matching personal memories found for scope ${obj?.activeScope ?? 'global'}.`,
+          }]
+        }
+        const lines = [`Recalled ${items.length} memory item(s) (activeScope=${obj?.activeScope ?? 'global'}):`]
+        for (const item of items) {
+          const qTag = item.quarantined ? ' [QUARANTINED]' : ''
+          lines.push(`- (${item.kind ?? 'memory'}:${item.id ?? ''}, ${item.scope ?? ''}${qTag}) ${item.summary ?? ''}`)
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args: unknown, exec: DshToolRunContext): Promise<JsonValue> {
+      exec.signal?.throwIfAborted()
+      const obj = args === undefined || args === null
+        ? {}
+        : (typeof args === 'object' && !Array.isArray(args)
+            ? (args as Record<string, unknown>)
+            : (() => {
+                throw createCodedError('bunny_memory_recall arguments must be an object', 'INVALID_TOOL_ARGS')
+              })())
+
+      let query: string | undefined
+      if (obj.query !== undefined) {
+        if (typeof obj.query !== 'string') {
+          throw createCodedError('query must be a string', 'INVALID_TOOL_ARGS')
+        }
+        query = obj.query
+      }
+
+      const kinds = obj.kinds !== undefined ? parseMemoryKinds(obj.kinds) : undefined
+
+      let scope: string | undefined
+      if (obj.scope !== undefined) {
+        if (typeof obj.scope !== 'string') {
+          throw createCodedError('scope must be a string', 'INVALID_TOOL_ARGS')
+        }
+        scope = obj.scope
+      }
+
+      const projectScopes = obj.project_scopes !== undefined
+        ? parseStringArray(obj.project_scopes, 'project_scopes')
+        : undefined
+
+      let limit: number | undefined
+      if (obj.limit !== undefined) {
+        if (typeof obj.limit !== 'number' || !Number.isInteger(obj.limit) || obj.limit < 1) {
+          throw createCodedError('limit must be a positive integer', 'INVALID_TOOL_ARGS')
+        }
+        limit = obj.limit
+      }
+
+      let includeQuarantined = false
+      if (obj.include_quarantined !== undefined) {
+        if (typeof obj.include_quarantined !== 'boolean') {
+          throw createCodedError('include_quarantined must be a boolean', 'INVALID_TOOL_ARGS')
+        }
+        includeQuarantined = obj.include_quarantined
+      }
+
+      let sinceTimestamp: number | undefined
+      if (obj.since_ms !== undefined) {
+        if (typeof obj.since_ms !== 'number' || !Number.isFinite(obj.since_ms) || obj.since_ms < 0) {
+          throw createCodedError('since_ms must be a non-negative integer timestamp', 'INVALID_TOOL_ARGS')
+        }
+        sinceTimestamp = Math.trunc(obj.since_ms)
+      }
+
+      const cwd = exec.agent?.session?.header?.cwd
+      const activeScope = service.deriveRepoScope(cwd)
+
+      try {
+        const recalled = service.recallMemory({
+          ...(query === undefined ? {} : { query }),
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(scope === undefined ? {} : { scope }),
+          ...(projectScopes === undefined ? {} : { projectScopes }),
+          ...(kinds === undefined ? {} : { kinds }),
+          ...(limit === undefined ? {} : { limit }),
+          includeQuarantined,
+          ...(sinceTimestamp === undefined ? {} : { sinceTimestamp }),
+        })
+
+        return {
+          activeScope,
+          total: recalled.length,
+          items: recalled.map(recalledItemToJson),
+        }
+      } catch (error) {
+        throw createCodedError(
+          error instanceof Error ? error.message : String(error),
+          'INVALID_TOOL_ARGS',
+        )
+      }
+    },
+  }
+}
+
+/** Create the `bunny_memory_forget` DSH tool definition. */
+export function createMemoryForgetTool(service: BunnyStateService): DshToolDefinition {
+  return {
+    name: 'bunny_memory_forget',
+    description:
+      'Delete a specific Personal Memory record by id, list scoped records with their IDs, or clear all records in an explicitly targeted scope.',
+    host: 'independent',
+    isConcurrencySafe: () => false,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        id: {
+          type: 'string',
+          description: 'Specific memory record ID to delete.',
+        },
+        action: {
+          type: 'string',
+          enum: ['delete', 'list', 'clear_scoped'],
+          description: "Operation mode: 'delete' a single record by id (default when id is given), 'list' scoped records, or 'clear_scoped' to delete all matching records in the target scope.",
+        },
+        scope: {
+          type: 'string',
+          description: "Target scope ('global', 'repo', 'repo:<sha12>', or 'project:<id>') used with action='list' or action='clear_scoped'.",
+        },
+        kinds: {
+          type: 'array',
+          description: 'Optional subset of memory kinds to list or clear.',
+          items: { type: 'string', enum: ['profile', 'episode', 'procedure'] },
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['action', 'deleted', 'deletedCount', 'deletedIds'],
+        properties: {
+          action: { type: 'string', enum: ['delete', 'list', 'clear_scoped'] },
+          deleted: { type: 'boolean' },
+          deletedCount: { type: 'integer' },
+          deletedIds: { type: 'array', items: { type: 'string' } },
+          items: { type: 'array', items: MEMORY_ITEM_OUTPUT_SCHEMA },
+        },
+      },
+      render(_args: unknown, value: JsonValue): DshContentBlock[] {
+        const obj = value as {
+          action?: string
+          deleted?: boolean
+          deletedCount?: number
+          deletedIds?: string[]
+          items?: Array<{ id?: string; kind?: string; scope?: string; summary?: string }>
+        }
+        if (obj?.action === 'list') {
+          const items = Array.isArray(obj.items) ? obj.items : []
+          if (items.length === 0) {
+            return [{ type: 'text', text: 'No memories found in the requested scope.' }]
+          }
+          const lines = [`Listed ${items.length} memory record(s):`]
+          for (const item of items) {
+            lines.push(`- ${item.id ?? ''} [${item.kind ?? ''}, ${item.scope ?? ''}]: ${item.summary ?? ''}`)
+          }
+          return [{ type: 'text', text: lines.join('\n') }]
+        }
+        if (obj?.deleted) {
+          const ids = Array.isArray(obj.deletedIds) ? obj.deletedIds.join(', ') : ''
+          return [{
+            type: 'text',
+            text: `Deleted ${obj.deletedCount ?? 0} memory record(s): ${ids}.`,
+          }]
+        }
+        return [{ type: 'text', text: 'No matching memory records were deleted.' }]
+      },
+    },
+    async execute(args: unknown, exec: DshToolRunContext): Promise<JsonValue> {
+      exec.signal?.throwIfAborted()
+      if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+        throw createCodedError('bunny_memory_forget arguments must be an object', 'INVALID_TOOL_ARGS')
+      }
+      const obj = args as Record<string, unknown>
+
+      const action = obj.action !== undefined
+        ? obj.action
+        : (typeof obj.id === 'string' && obj.id.trim().length > 0 ? 'delete' : 'list')
+
+      if (action !== 'delete' && action !== 'list' && action !== 'clear_scoped') {
+        throw createCodedError('action must be one of delete, list, clear_scoped', 'INVALID_TOOL_ARGS')
+      }
+
+      const kinds = obj.kinds !== undefined ? parseMemoryKinds(obj.kinds) : undefined
+      let scope: string | undefined
+      if (obj.scope !== undefined) {
+        if (typeof obj.scope !== 'string') {
+          throw createCodedError('scope must be a string', 'INVALID_TOOL_ARGS')
+        }
+        scope = obj.scope
+      }
+      const cwd = exec.agent?.session?.header?.cwd
+
+      if (action === 'list') {
+        try {
+          const items = service.recallMemory({
+            ...(cwd === undefined ? {} : { cwd }),
+            ...(scope === undefined ? {} : { scope }),
+            ...(kinds === undefined ? {} : { kinds }),
+            limit: 50,
+            includeQuarantined: true,
+          })
+          return {
+            action: 'list',
+            deleted: false,
+            deletedCount: 0,
+            deletedIds: [],
+            items: items.map(recalledItemToJson),
+          }
+        } catch (error) {
+          throw createCodedError(
+            error instanceof Error ? error.message : String(error),
+            'INVALID_TOOL_ARGS',
+          )
+        }
+      }
+
+      if (action === 'clear_scoped') {
+        // Prevent accidentally clearing 'global' when neither explicit scope nor cwd is provided.
+        if (scope === undefined && (cwd === undefined || cwd.trim().length === 0)) {
+          throw createCodedError(
+            'clear_scoped requires an explicit scope (e.g. "global", "repo:<sha12>", or "project:<id>") when session cwd is unavailable',
+            'INVALID_TOOL_ARGS',
+          )
+        }
+        try {
+          const res = await service.forgetMemory({
+            clearScoped: true,
+            ...(scope === undefined ? { scope: 'repo' } : { scope }),
+            ...(cwd === undefined ? {} : { cwd }),
+            ...(kinds === undefined ? {} : { kinds }),
+          })
+          return {
+            action: 'clear_scoped',
+            deleted: res.deleted,
+            deletedCount: res.deletedCount,
+            deletedIds: [...res.deletedIds],
+          }
+        } catch (error) {
+          throw createCodedError(
+            error instanceof Error ? error.message : String(error),
+            'INVALID_TOOL_ARGS',
+          )
+        }
+      }
+
+      if (typeof obj.id !== 'string' || obj.id.trim().length === 0) {
+        throw createCodedError('id must be a non-empty string for action="delete"', 'INVALID_TOOL_ARGS')
+      }
+      const res = await service.forgetMemory(obj.id.trim())
+      return {
+        action: 'delete',
+        deleted: res.deleted,
+        deletedCount: res.deletedCount,
+        deletedIds: [...res.deletedIds],
+      }
+    },
+  }
+}
+
+/** Create the `bunny_memory_approve_quarantined` DSH tool definition. */
+export function createMemoryApproveQuarantinedTool(service: BunnyStateService): DshToolDefinition {
+  return {
+    name: 'bunny_memory_approve_quarantined',
+    description:
+      'Approve (promote into active long-term memory) or reject (permanently delete) a quarantined memory record. Requires explicit human operator confirmation and is prohibited for delegated subagents.',
+    host: 'independent',
+    isConcurrencySafe: () => false,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id', 'decision'],
+      properties: {
+        id: {
+          type: 'string',
+          description: 'ID of the quarantined memory record to approve or reject.',
+        },
+        decision: {
+          type: 'string',
+          enum: ['approve', 'reject'],
+          description: "'approve' to promote the memory into active recall/injection, or 'reject' to permanently delete it.",
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['found', 'id', 'decision', 'status'],
+        properties: {
+          found: { type: 'boolean' },
+          id: { type: 'string' },
+          decision: { type: 'string', enum: ['approve', 'reject'] },
+          status: {
+            type: 'string',
+            enum: ['approved', 'rejected', 'not_found', 'already_active', 'not_quarantined'],
+          },
+          kind: { type: 'string', enum: ['profile', 'episode', 'procedure'] },
+          scope: { type: 'string' },
+          quarantined: { type: 'boolean' },
+        },
+      },
+      render(_args: unknown, value: JsonValue): DshContentBlock[] {
+        const obj = value as {
+          found?: boolean
+          id?: string
+          decision?: string
+          status?: string
+          kind?: string
+          scope?: string
+        }
+        if (!obj?.found) {
+          return [{ type: 'text', text: `Quarantined memory "${obj?.id ?? ''}" was not found.` }]
+        }
+        if (obj.status === 'approved') {
+          return [{
+            type: 'text',
+            text: `Approved and promoted ${obj.kind ?? 'memory'} "${obj.id ?? ''}" (scope=${obj.scope ?? 'global'}) into active personal memory.`,
+          }]
+        }
+        if (obj.status === 'rejected') {
+          return [{
+            type: 'text',
+            text: `Rejected and permanently deleted quarantined ${obj.kind ?? 'memory'} "${obj.id ?? ''}".`,
+          }]
+        }
+        return [{
+          type: 'text',
+          text: `Memory "${obj.id ?? ''}" (${obj.kind ?? 'memory'}) is not quarantined (status=${obj.status ?? 'unknown'}).`,
+        }]
+      },
+    },
+    async execute(args: unknown, exec: DshToolRunContext): Promise<JsonValue> {
+      exec.signal?.throwIfAborted()
+      if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+        throw createCodedError('bunny_memory_approve_quarantined arguments must be an object', 'INVALID_TOOL_ARGS')
+      }
+      const obj = args as Record<string, unknown>
+      if (typeof obj.id !== 'string' || obj.id.trim().length === 0) {
+        throw createCodedError('id must be a non-empty string', 'INVALID_TOOL_ARGS')
+      }
+      if (obj.decision !== 'approve' && obj.decision !== 'reject') {
+        throw createCodedError('decision must be "approve" or "reject"', 'INVALID_TOOL_ARGS')
+      }
+
+      const res = await service.approveQuarantinedMemory(obj.id.trim(), obj.decision as QuarantinedMemoryDecision)
+      return {
+        found: res.found,
+        id: res.id,
+        decision: res.decision,
+        status: res.status,
+        ...(res.kind === undefined ? {} : { kind: res.kind }),
+        ...(res.scope === undefined ? {} : { scope: res.scope }),
+        ...(res.quarantined === undefined ? {} : { quarantined: res.quarantined }),
       }
     },
   }

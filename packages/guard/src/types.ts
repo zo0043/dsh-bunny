@@ -1,9 +1,9 @@
 /**
- * Public TypeScript contracts and structural DSH 0.4.0-alpha.1 types for `@dsh-bunny/guard`.
+ * Public TypeScript contracts and structural DSH 0.3 / 0.4 (`>=0.3.0-rc.3 <0.5.0`) types for `@dsh-bunny/guard`.
  *
  * Kept self-contained (without runtime or type imports from unpublished `@deepseek-ai/dsh-*`
  * or dev-only `@dsh-bunny/test-utils`) so downstream plugins such as `@dsh-bunny/hive` and
- * real DSH 0.4.0-alpha.1 hosts consume clean `.d.ts` declarations.
+ * real DSH 0.3 / 0.4 hosts consume clean `.d.ts` declarations.
  *
  * @module @dsh-bunny/guard/types
  */
@@ -12,7 +12,7 @@ import type { Volatile } from '@deepseek-ai/cordis'
 import type { ZodType } from 'zod'
 
 // ---------------------------------------------------------------------------
-// Structural DSH 0.4.0-alpha.1 Host Contracts
+// Structural DSH 0.3 / 0.4 Host Contracts
 // ---------------------------------------------------------------------------
 
 export type JsonPrimitive = string | number | boolean | null
@@ -246,6 +246,21 @@ export type RequestFinishAction =
   | { readonly kind: 'retry'; readonly beforeResend?: () => Promise<void> }
   | undefined
 
+/** DSH 0.3 (`>=0.3.0-rc.3`) `agent/request-error` waterfall payload. */
+export interface RequestErrorPayloadLike {
+  readonly agent?: AgentLike
+  readonly turn?: number
+  readonly step?: number
+  readonly provider?: string
+  readonly failure?: Partial<LlmFailureLike>
+  readonly error?: Partial<LlmFailureLike>
+  readonly signal?: AbortSignal
+}
+
+export type RequestErrorAction =
+  | { readonly kind: 'retry' }
+  | undefined
+
 export interface PreStepPayloadLike {
   readonly agent: AgentLike
   readonly messages: UserMessage[]
@@ -292,6 +307,11 @@ export interface ResolvedConfig {
   readonly idempotencyTools: readonly string[]
   readonly idempotencyWindowMs: number
   readonly warnShellOutboundPatterns: boolean
+  readonly requireHumanApprovalForAdminTools: boolean
+  readonly reconcileRequiredNeverExpires: boolean
+  readonly enforceLethalTrifecta: boolean
+  readonly untrustedToolPatterns: readonly string[]
+  readonly privatePathPatterns: readonly string[]
 }
 
 /** Cordis schema-resolved Config with `.volatile()` handles on all live-editable fields. */
@@ -304,6 +324,11 @@ export interface Config {
   idempotencyTools: Volatile<string[]>
   idempotencyWindowMs: Volatile<number>
   warnShellOutboundPatterns: Volatile<boolean>
+  requireHumanApprovalForAdminTools: Volatile<boolean>
+  reconcileRequiredNeverExpires: Volatile<boolean>
+  enforceLethalTrifecta: Volatile<boolean>
+  untrustedToolPatterns: Volatile<string[]>
+  privatePathPatterns: Volatile<string[]>
 }
 
 export type MaybeVolatile<T> = Volatile<T> | T
@@ -333,7 +358,12 @@ export interface McpToolFingerprint {
   readonly outputSchemaHash: string
 }
 
-export type McpTrustState = 'pinned' | 'changed' | 'approved'
+export interface McpToolPoisoningDetection {
+  readonly poisoned: boolean
+  readonly indicators: string[]
+}
+
+export type McpTrustState = 'pinned' | 'changed' | 'suspect' | 'approved'
 
 export interface McpFingerprintRecord {
   readonly toolName: string
@@ -349,12 +379,14 @@ export interface McpFingerprintRecord {
   readonly previousParametersHash?: string
   readonly previousOutputSchemaHash?: string
   readonly changedFields?: string[]
+  readonly poisoningIndicators?: string[]
 }
 
 export interface McpScanReport {
   readonly scanned: number
   readonly pinned: string[]
   readonly changed: string[]
+  readonly suspect: string[]
   readonly unchanged: string[]
 }
 
@@ -382,6 +414,18 @@ export interface OutboundReceiptRecord {
 }
 
 // ---------------------------------------------------------------------------
+// Lightweight CaMeL Information-Flow Taint Tracking Types
+// ---------------------------------------------------------------------------
+
+export interface TaintState {
+  readonly hasPrivateData: boolean
+  readonly privateSources: readonly string[]
+  readonly hasUntrustedInput: boolean
+  readonly untrustedSources: readonly string[]
+  readonly lastUpdatedAt: number
+}
+
+// ---------------------------------------------------------------------------
 // Hive Seat Policy Coordination Types
 // ---------------------------------------------------------------------------
 
@@ -402,7 +446,8 @@ export interface BunnyGuardService {
 
   /**
    * Scan all visible `mcp__*` tools (excluding `mcp__*__load_tools` on-demand loader tools).
-   * Pins unseen tools when `mcpPinOnFirstSeen` is enabled, and flags mutated definitions as `trustState: 'changed'`.
+   * Pins unseen tools when `mcpPinOnFirstSeen` is enabled, flags poisoned first-seen tools as `trustState: 'suspect'`,
+   * and flags mutated definitions as `trustState: 'changed'`.
    */
   scanMcpTools(scope?: object): Promise<McpScanReport>
 
@@ -412,10 +457,13 @@ export interface BunnyGuardService {
   /** Return all tracked MCP fingerprint records sorted by `toolName`. */
   listMcpFingerprints(): McpFingerprintRecord[]
 
-  /** Return all MCP tools currently in `trustState: 'changed'`, sorted by `toolName`. */
+  /** Return all MCP tools currently in `trustState: 'changed'` or `trustState: 'suspect'`, sorted by `toolName`. */
   listChangedMcpTools(): McpFingerprintRecord[]
 
-  /** Approve a changed MCP tool, pinning its latest observed (or live) definition as `trustState: 'approved'`. */
+  /** Return all MCP tools currently in `trustState: 'suspect'`, sorted by `toolName`. */
+  listSuspectMcpTools(): McpFingerprintRecord[]
+
+  /** Approve a changed or suspect MCP tool, pinning its latest observed (or live) definition as `trustState: 'approved'`. */
   approveMcpChange(toolName: string, scope?: object): Promise<McpFingerprintRecord>
 
   /** Return the persisted outbound receipt for `key`, if any. */
@@ -447,6 +495,24 @@ export interface BunnyGuardService {
    * Returns a disposer function that unregisters the hook.
    */
   registerSeatPolicyHook(hook: SeatPolicyHook): () => void
+
+  /** Return the current information-flow taint snapshot for `sessionId`. */
+  getTaintState(sessionId: string): TaintState
+
+  /** Return `true` when `sessionId` has accessed BOTH private data AND untrusted input (Lethal Trifecta). */
+  isLethalTrifectaActive(sessionId: string): boolean
+
+  /** Mark `sessionId` as having accessed private data from `source`. */
+  markPrivateData(sessionId: string, source: string): void
+
+  /** Mark `sessionId` as having ingested untrusted external input from `source`. */
+  markUntrustedInput(sessionId: string, source: string): void
+
+  /** Propagate any active private-data and/or untrusted-input taint from `fromSessionId` to `toSessionId`. */
+  propagateTaint(fromSessionId: string, toSessionId: string, label?: string): void
+
+  /** Clear all tracked taint state for `sessionId`. */
+  clearTaint(sessionId: string): void
 }
 
 declare module '@deepseek-ai/cordis' {

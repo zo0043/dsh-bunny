@@ -23,15 +23,20 @@ export const seatSpecSchema: zod.ZodType<SeatSpec> = zod.object({
   subagentName: zod.string().min(1),
   prompt: zod.string(),
   angle: zod.string().optional(),
+  provider: zod.string().optional(),
+  model: zod.string().optional(),
   allowedTools: zod.array(zod.string()).optional(),
   writeScopes: zod.array(zod.string()),
   approvalRequiredTools: zod.array(zod.string()),
+  allowUnsandboxedShell: zod.boolean().default(false),
   teamTaskId: zod.string().optional(),
   teamTaskRevision: zod.number().int().optional(),
   status: zod.enum(['pending', 'running', 'completed', 'error', 'aborted']),
   stopReason: zod.string().optional(),
   outputText: zod.string().optional(),
   diagnostic: zod.string().optional(),
+  tainted: zod.boolean().optional(),
+  taintSources: zod.array(zod.string()).optional(),
 })
 
 export const approvalTicketSchema: zod.ZodType<ApprovalTicket> = zod.object({

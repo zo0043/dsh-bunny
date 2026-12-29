@@ -1,12 +1,20 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   createFullMockHarness,
+  defineDomain,
   MOCK_SERVICE_BIND,
   volatile,
 } from '@dsh-bunny/test-utils'
 import * as bunnyGuard from '@dsh-bunny/guard'
 import * as bunnyHive from '../dist/index.js'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const HIVE_DIST_INDEX = path.resolve(__dirname, '../dist/index.js')
 
 function makeTool(name, handler) {
   return {
@@ -372,5 +380,647 @@ describe('@dsh-bunny/hive — hive_think_independently', () => {
     assert.equal(splitLateResult.error.info?.code, 'BUNNY_SEAT_TOOL_DENIED')
 
     await harness.ctx.dispose()
+  })
+
+  it('P1-2 & structured synthesis: parses optional JSON { stance, confidence, keyEvidence, risks }, preserves conclusion verbatim, propagates child taint, and reports synthesisMeta', async () => {
+    const { harness, lead } = await setupHarness()
+    const ac = new AbortController()
+
+    const rawJsonConclusion = JSON.stringify({
+      stance: 'split-worker',
+      confidence: 0.85,
+      keyEvidence: ['p99 drops from 180ms to 22ms', 'avoids main event loop stalls'],
+      risks: ['eventual consistency lag during failover'],
+    })
+    const fencedJsonConclusion = [
+      'Independent analysis complete.',
+      '```json',
+      JSON.stringify({
+        stance: 'keep-inline',
+        confidence: 'medium',
+        keyEvidence: ['zero cross-process IPC overhead'],
+        risks: ['higher tail latency under burst writes'],
+      }, null, 2),
+      '```',
+    ].join('\n')
+    const plainTextConclusion = 'Keep current design until queue depth exceeds 10k/s.'
+
+    harness.subagents.setRunner(async (_spec, childAgent) => {
+      const binding = harness.ctx.bunnyHive.getSeatBySession(childAgent.session.id)
+      if (binding.seat.seatId === 'perf') {
+        return { output: [{ type: 'text', text: rawJsonConclusion }], stopReason: 'completed' }
+      }
+      if (binding.seat.seatId === 'reliability') {
+        // Simulate child reading untrusted external info -> must propagate taint to Lead!
+        harness.ctx.bunnyGuard.markUntrustedInput(childAgent.session.id, 'tool:web_fetch')
+        return { output: [{ type: 'text', text: fencedJsonConclusion }], stopReason: 'completed' }
+      }
+      return { output: [{ type: 'text', text: plainTextConclusion }], stopReason: 'completed' }
+    })
+
+    const res = await harness.tools.executeTool({
+      callId: 'think-structured-taint',
+      name: 'hive_think_independently',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'blind-synthesis',
+        topic: 'Split cache invalidation worker?',
+        perspectives: [
+          { seat_id: 'perf', angle: 'latency' },
+          { seat_id: 'reliability', angle: 'consistency' },
+          { seat_id: 'ops', angle: 'simplicity' },
+        ],
+      },
+    })
+
+    assert.equal(res.isError, false)
+    assert.deepEqual(res.value.synthesisMeta, {
+      totalSeats: 3,
+      completedSeats: 3,
+      taintedSeats: 1,
+      distinctModels: [],
+    })
+    assert.equal(res.value.synthesisMatrix.hasDivergentStances, true)
+    assert.equal(res.value.synthesisMatrix.disagreementPoints.length, 1)
+    assert.equal(res.value.synthesisMatrix.highConfidenceFindings.length, 1)
+    assert.equal(res.value.synthesisMatrix.highConfidenceFindings[0].seatId, 'perf')
+    assert.deepEqual(res.value.synthesisMatrix.combinedRisks, [
+      'eventual consistency lag during failover',
+      'higher tail latency under burst writes',
+    ])
+
+    const perf = res.value.perspectives.find(p => p.seatId === 'perf')
+    const reliability = res.value.perspectives.find(p => p.seatId === 'reliability')
+    const ops = res.value.perspectives.find(p => p.seatId === 'ops')
+
+    // Raw JSON perspective: conclusion preserved verbatim + structured parsed
+    assert.equal(perf.conclusion, rawJsonConclusion)
+    assert.deepEqual(perf.structured, {
+      stance: 'split-worker',
+      confidence: 0.85,
+      keyEvidence: ['p99 drops from 180ms to 22ms', 'avoids main event loop stalls'],
+      risks: ['eventual consistency lag during failover'],
+    })
+    assert.equal(perf.tainted, undefined)
+
+    // Fenced JSON + tainted perspective: conclusion preserved verbatim, structured parsed, taint reported & propagated
+    assert.equal(reliability.conclusion, fencedJsonConclusion)
+    assert.deepEqual(reliability.structured, {
+      stance: 'keep-inline',
+      confidence: 'medium',
+      keyEvidence: ['zero cross-process IPC overhead'],
+      risks: ['higher tail latency under burst writes'],
+    })
+    assert.equal(reliability.tainted, true)
+    assert.deepEqual(reliability.taintSources, ['tool:web_fetch'])
+
+    // Plain-text perspective: conclusion preserved verbatim, structured omitted
+    assert.equal(ops.conclusion, plainTextConclusion)
+    assert.equal(ops.structured, undefined)
+    assert.equal(ops.tainted, undefined)
+
+    // Lead session MUST inherit taint from the tainted perspective seat!
+    const leadTaint = harness.ctx.bunnyGuard.getTaintState(lead.session.id)
+    assert.equal(leadTaint.hasUntrustedInput, true)
+    assert.ok(leadTaint.untrustedSources.some(s => s === 'hive:blind-synthesis:reliability:tool:web_fetch'))
+
+    await harness.ctx.dispose()
+  })
+
+  it('P2-3: forwards per-perspective provider/model via DSH agentOptions without mutating parent, tracks distinctModels/modelDiversity, and renders synthesis summary', async () => {
+    const { harness } = await setupHarness()
+    const leadHandle = await harness.agents.create({
+      sessionId: 'lead-hetero-think',
+      meta: { cwd: '/workspace', origin: 'user', delegationDepth: 0 },
+      agentOptions: { provider: 'deepseek', model: 'deepseek-chat' },
+    })
+    const lead = leadHandle.agent
+    const ac = new AbortController()
+
+    const capturedBySeat = new Map()
+    harness.subagents.setRunner(async (spec, childAgent) => {
+      const binding = harness.ctx.bunnyHive.getSeatBySession(childAgent.session.id)
+      capturedBySeat.set(binding.seat.seatId, {
+        specAgentOptions: spec.agentOptions,
+        childOptions: { ...childAgent.options },
+      })
+
+      if (binding.seat.seatId === 'openai-seat') {
+        return {
+          output: [{
+            type: 'text',
+            text: JSON.stringify({
+              stance: 'adopt-queue',
+              confidence: 0.9,
+              keyEvidence: ['smooths write spikes', 'isolates backpressure'],
+              risks: ['extra operational component'],
+            }),
+          }],
+          stopReason: 'completed',
+        }
+      }
+      if (binding.seat.seatId === 'anthropic-seat') {
+        return {
+          output: [{
+            type: 'text',
+            text: JSON.stringify({
+              stance: 'keep-direct',
+              confidence: 'high',
+              keyEvidence: ['isolates backpressure', 'simpler debugging'],
+              risks: ['Extra operational component.', 'higher p99 under burst'],
+            }),
+          }],
+          stopReason: 'completed',
+        }
+      }
+      if (binding.seat.seatId === 'reasoner-seat') {
+        return {
+          output: [{
+            type: 'text',
+            text: JSON.stringify({
+              stance: 'Adopt Queue',
+              confidence: 0.65,
+              keyEvidence: ['bounded retry semantics'],
+              risks: ['duplicate delivery requires idempotency'],
+            }),
+          }],
+          stopReason: 'completed',
+        }
+      }
+      return {
+        output: [{ type: 'text', text: 'Keep direct until throughput doubles.' }],
+        stopReason: 'completed',
+      }
+    })
+
+    const res = await harness.tools.executeTool({
+      callId: 'think-hetero-1',
+      name: 'hive_think_independently',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'heterogeneous-panel',
+        topic: 'Introduce an async write queue?',
+        perspectives: [
+          { seat_id: 'openai-seat', angle: 'scalability', provider: 'openai', model: 'gpt-5' },
+          { seat_id: 'anthropic-seat', angle: 'maintainability', provider: ' anthropic ', model: ' claude-sonnet-4 ' },
+          { seat_id: 'reasoner-seat', angle: 'edge-cases', model: 'deepseek-reasoner' },
+          { seat_id: 'inherit-seat', angle: 'baseline', provider: '   ', model: '' },
+        ],
+      },
+    })
+
+    assert.equal(res.isError, false)
+
+    // Verify EXACT DSH SubagentActivationSpec.agentOptions forwarding
+    assert.deepEqual(capturedBySeat.get('openai-seat').specAgentOptions, {
+      provider: 'openai',
+      model: 'gpt-5',
+    })
+    assert.deepEqual(capturedBySeat.get('anthropic-seat').specAgentOptions, {
+      provider: 'anthropic',
+      model: 'claude-sonnet-4',
+    })
+    assert.deepEqual(capturedBySeat.get('reasoner-seat').specAgentOptions, {
+      model: 'deepseek-reasoner',
+    })
+    assert.equal('provider' in capturedBySeat.get('reasoner-seat').specAgentOptions, false)
+    assert.equal(capturedBySeat.get('inherit-seat').specAgentOptions, undefined)
+
+    // Parent options MUST remain untouched
+    assert.deepEqual(lead.options, { provider: 'deepseek', model: 'deepseek-chat' })
+
+    // Verify per-perspective provider/model & synthesisMeta.distinctModels & synthesisMatrix.modelDiversity
+    assert.deepEqual(res.value.synthesisMeta, {
+      totalSeats: 4,
+      completedSeats: 4,
+      taintedSeats: 0,
+      distinctModels: ['openai/gpt-5', 'anthropic/claude-sonnet-4', 'deepseek-reasoner'],
+    })
+    assert.deepEqual(res.value.synthesisMatrix.modelDiversity, [
+      'openai/gpt-5',
+      'anthropic/claude-sonnet-4',
+      'deepseek-reasoner',
+    ])
+
+    const openaiPersp = res.value.perspectives.find(p => p.seatId === 'openai-seat')
+    const anthropicPersp = res.value.perspectives.find(p => p.seatId === 'anthropic-seat')
+    const reasonerPersp = res.value.perspectives.find(p => p.seatId === 'reasoner-seat')
+    const inheritPersp = res.value.perspectives.find(p => p.seatId === 'inherit-seat')
+
+    assert.equal(openaiPersp.provider, 'openai')
+    assert.equal(openaiPersp.model, 'gpt-5')
+    assert.equal(anthropicPersp.provider, 'anthropic')
+    assert.equal(anthropicPersp.model, 'claude-sonnet-4')
+    assert.equal(reasonerPersp.provider, undefined)
+    assert.equal(reasonerPersp.model, 'deepseek-reasoner')
+    assert.equal(inheritPersp.provider, undefined)
+    assert.equal(inheritPersp.model, undefined)
+
+    // Persisted SeatSpec on room + hive_room_status expose provider/model
+    const persistedRoom = harness.ctx.bunnyHive.getRoom(res.value.roomId)
+    assert.equal(persistedRoom.seats[0].provider, 'openai')
+    assert.equal(persistedRoom.seats[0].model, 'gpt-5')
+    assert.equal(persistedRoom.seats[3].provider, undefined)
+
+    // Verify synthesisMatrix captured divergence, partial alignment, shared evidence, high confidence, deduplicated risks
+    const matrix = res.value.synthesisMatrix
+    assert.equal(matrix.hasDivergentStances, true)
+    assert.equal(matrix.disagreementPoints.length, 1)
+    assert.equal(matrix.disagreementPoints[0].dimension, 'overall_stance')
+    assert.equal(matrix.disagreementPoints[0].positions.length, 4)
+    assert.ok(matrix.consensusPoints.some(c => c.includes('Partial alignment (2/4 seats: openai-seat, reasoner-seat)')))
+    assert.ok(matrix.consensusPoints.some(c => c.includes('Shared evidence (openai-seat, anthropic-seat): isolates backpressure')))
+    assert.deepEqual(
+      matrix.highConfidenceFindings.map(f => f.seatId),
+      ['openai-seat', 'anthropic-seat'],
+    )
+    assert.deepEqual(matrix.combinedRisks, [
+      'extra operational component',
+      'higher p99 under burst',
+      'duplicate delivery requires idempotency',
+    ])
+
+    // Verify human-readable render() surfaces divergence, consensus, risks, models, and perspectives
+    const renderedText = res.content[0].text
+    assert.match(renderedText, /DIVERGENT STANCES DETECTED/)
+    assert.match(renderedText, /openai\/gpt-5, anthropic\/claude-sonnet-4, deepseek-reasoner/)
+    assert.match(renderedText, /Disagreements:/)
+    assert.match(renderedText, /Consensus:/)
+    assert.match(renderedText, /High-Confidence Findings:/)
+    assert.match(renderedText, /Combined Risks:/)
+    assert.match(renderedText, /openai-seat.*model=openai\/gpt-5/)
+
+    // Verify wait: false also populates distinctModels, modelDiversity, and valid synthesisMatrix
+    const asyncRes = await harness.tools.executeTool({
+      callId: 'think-hetero-async',
+      name: 'hive_think_independently',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'hetero-async',
+        topic: 'Async check',
+        wait: false,
+        perspectives: [
+          { seat_id: 's1', angle: 'a1', provider: 'openai', model: 'gpt-5' },
+          { seat_id: 's2', angle: 'a2', provider: 'anthropic', model: 'claude-sonnet-4' },
+        ],
+      },
+    })
+    assert.equal(asyncRes.isError, false)
+    assert.equal(asyncRes.value.waited, false)
+    assert.deepEqual(asyncRes.value.synthesisMeta.distinctModels, ['openai/gpt-5', 'anthropic/claude-sonnet-4'])
+    assert.deepEqual(asyncRes.value.synthesisMatrix.modelDiversity, ['openai/gpt-5', 'anthropic/claude-sonnet-4'])
+    assert.equal(asyncRes.value.synthesisMatrix.hasDivergentStances, false)
+
+    // Non-string provider/model rejected cleanly
+    const badProvider = await harness.tools.executeTool({
+      callId: 'think-bad-provider',
+      name: 'hive_think_independently',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'bad-route',
+        topic: 'Validate types',
+        perspectives: [{ seat_id: 's1', angle: 'a1', provider: 123 }],
+      },
+    })
+    assert.equal(badProvider.isError, true)
+    assert.match(badProvider.error.message, /must be a string/i)
+
+    await harness.ctx.dispose()
+  })
+
+  it('P2-3: buildThinkSynthesisMatrix handles aligned stances, conflicting stances, mixed prose/failed seats, and empty input deterministically', () => {
+    // 1. Empty input never throws
+    const empty = bunnyHive.buildThinkSynthesisMatrix([])
+    assert.deepEqual(empty, {
+      consensusPoints: [],
+      disagreementPoints: [],
+      highConfidenceFindings: [],
+      combinedRisks: [],
+      modelDiversity: [],
+      hasDivergentStances: false,
+    })
+
+    // 2. Aligned structured stances (case/hyphen normalized) -> populated consensusPoints, hasDivergentStances: false
+    const aligned = bunnyHive.buildThinkSynthesisMatrix([
+      {
+        seatId: 'sec',
+        angle: 'security',
+        childSessionId: 'c1',
+        subagentName: 'h1-sec',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4',
+        status: 'completed',
+        conclusion: 'Adopt mTLS',
+        structured: {
+          stance: 'adopt-mtls',
+          confidence: 0.92,
+          keyEvidence: ['Prevents lateral movement', 'Zero shared static secrets'],
+          risks: ['Certificate rotation complexity'],
+        },
+      },
+      {
+        seatId: 'infra',
+        angle: 'operations',
+        childSessionId: 'c2',
+        subagentName: 'h1-infra',
+        provider: 'openai',
+        model: 'gpt-5',
+        status: 'completed',
+        conclusion: 'Adopt mTLS',
+        structured: {
+          stance: 'Adopt mTLS!',
+          confidence: 'high',
+          keyEvidence: ['prevents lateral movement.', 'Supported natively by service mesh'],
+          risks: ['certificate rotation complexity', 'Handshake CPU overhead'],
+        },
+      },
+    ])
+
+    assert.equal(aligned.hasDivergentStances, false)
+    assert.deepEqual(aligned.disagreementPoints, [])
+    assert.deepEqual(aligned.consensusPoints, [
+      'Aligned stance (sec, infra): adopt-mtls',
+      'Shared evidence (sec, infra): Prevents lateral movement',
+    ])
+    assert.deepEqual(aligned.highConfidenceFindings, [
+      {
+        seatId: 'sec',
+        stance: 'adopt-mtls',
+        keyEvidence: ['Prevents lateral movement', 'Zero shared static secrets'],
+        confidence: 0.92,
+      },
+      {
+        seatId: 'infra',
+        stance: 'Adopt mTLS!',
+        keyEvidence: ['prevents lateral movement.', 'Supported natively by service mesh'],
+        confidence: 'high',
+      },
+    ])
+    assert.deepEqual(aligned.combinedRisks, [
+      'Certificate rotation complexity',
+      'Handshake CPU overhead',
+    ])
+    assert.deepEqual(aligned.modelDiversity, ['anthropic/claude-sonnet-4', 'openai/gpt-5'])
+
+    // 3. Conflicting stances + mixed prose + failed/aborted/empty seats -> graceful handling
+    const mixed = bunnyHive.buildThinkSynthesisMatrix([
+      {
+        seatId: 'structured-a',
+        angle: 'perf',
+        childSessionId: 'c1',
+        subagentName: 'h2-a',
+        provider: 'deepseek',
+        model: 'deepseek-reasoner',
+        status: 'completed',
+        conclusion: '{"stance":"use-postgres"}',
+        structured: {
+          stance: 'use-postgres',
+          confidence: 0.7,
+          keyEvidence: ['ACID transactions'],
+          risks: ['Vertical write scaling limit'],
+        },
+      },
+      {
+        seatId: 'prose-b',
+        angle: 'cost',
+        childSessionId: 'c2',
+        subagentName: 'h2-b',
+        provider: 'openai',
+        model: 'gpt-5-mini',
+        status: 'completed',
+        conclusion: 'Recommendation: use-sqlite\nLower operational overhead for single-node installs.',
+      },
+      {
+        seatId: 'low-conf-c',
+        angle: 'ops',
+        childSessionId: 'c3',
+        subagentName: 'h2-c',
+        status: 'completed',
+        conclusion: 'uncertain',
+        structured: {
+          stance: 'use-sqlite',
+          confidence: 0.69,
+          keyEvidence: ['Zero external daemon'],
+          risks: ['vertical write scaling limit.', 'No concurrent remote writers'],
+        },
+      },
+      {
+        seatId: 'failed-d',
+        angle: 'reliability',
+        childSessionId: 'c4',
+        subagentName: 'h2-d',
+        provider: 'google',
+        model: 'gemini-2.5-pro',
+        status: 'error',
+        diagnostic: 'Provider rate limit',
+      },
+      {
+        seatId: 'empty-e',
+        angle: 'extra',
+        childSessionId: 'c5',
+        subagentName: 'h2-e',
+        status: 'completed',
+        conclusion: '',
+      },
+    ])
+
+    assert.equal(mixed.hasDivergentStances, true)
+    assert.equal(mixed.disagreementPoints.length, 1)
+    assert.equal(mixed.disagreementPoints[0].dimension, 'overall_stance')
+    assert.deepEqual(mixed.disagreementPoints[0].positions, [
+      { seatId: 'structured-a', stance: 'use-postgres', confidence: 0.7 },
+      { seatId: 'prose-b', stance: 'use-sqlite' },
+      { seatId: 'low-conf-c', stance: 'use-sqlite', confidence: 0.69 },
+    ])
+    assert.deepEqual(mixed.consensusPoints, [
+      'Partial alignment (2/3 seats: prose-b, low-conf-c): use-sqlite',
+    ])
+    // 0.7 qualifies, 0.69 does not
+    assert.deepEqual(mixed.highConfidenceFindings, [
+      {
+        seatId: 'structured-a',
+        stance: 'use-postgres',
+        keyEvidence: ['ACID transactions'],
+        confidence: 0.7,
+      },
+    ])
+    assert.deepEqual(mixed.combinedRisks, [
+      'Vertical write scaling limit',
+      'No concurrent remote writers',
+    ])
+    assert.deepEqual(mixed.modelDiversity, [
+      'deepseek/deepseek-reasoner',
+      'openai/gpt-5-mini',
+      'google/gemini-2.5-pro',
+    ])
+
+    // 4. Unstructured prose seats with matching labeled stances align cleanly
+    const proseAligned = bunnyHive.buildThinkSynthesisMatrix([
+      {
+        seatId: 'p1',
+        angle: 'a1',
+        childSessionId: 'c1',
+        subagentName: 'h3-p1',
+        status: 'completed',
+        conclusion: 'Stance: Ship Phase 3 now\nAll tests are green.',
+      },
+      {
+        seatId: 'p2',
+        angle: 'a2',
+        childSessionId: 'c2',
+        subagentName: 'h3-p2',
+        status: 'completed',
+        conclusion: 'Verdict: ship phase 3 now.',
+      },
+    ])
+    assert.equal(proseAligned.hasDivergentStances, false)
+    assert.deepEqual(proseAligned.disagreementPoints, [])
+    assert.deepEqual(proseAligned.consensusPoints, [
+      'Aligned stance (p1, p2): Ship Phase 3 now',
+    ])
+  })
+
+  it('P2-3: passes real DSH assertToolDefinition, assertObjectJsonSchema, validateJsonSchemaValue, and defineDomain checks', () => {
+    // 1. Validate domain spec & backward-compatible seatSpecSchema via test-utils defineDomain
+    const defined = defineDomain(bunnyHive.bunnyHiveDomainSpec)
+    assert.equal(defined.name, 'bunny_hive_rooms')
+
+    const legacySeat = bunnyHive.seatSpecSchema.parse({
+      seatId: 'legacy-1',
+      childSessionId: 'sess-legacy-1',
+      subagentName: 'h001-legacy',
+      prompt: 'Legacy task',
+      writeScopes: [],
+      approvalRequiredTools: [],
+      status: 'completed',
+    })
+    assert.equal(legacySeat.provider, undefined)
+    assert.equal(legacySeat.model, undefined)
+
+    const routedSeat = bunnyHive.seatSpecSchema.parse({
+      seatId: 'routed-1',
+      childSessionId: 'sess-routed-1',
+      subagentName: 'h001-routed',
+      prompt: 'Routed task',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4',
+      writeScopes: [],
+      approvalRequiredTools: [],
+      status: 'running',
+    })
+    assert.equal(routedSeat.provider, 'anthropic')
+    assert.equal(routedSeat.model, 'claude-sonnet-4')
+
+    // 2. Validate against real deepseek-harness validators when present in workspace
+    const dshRoot = process.env.DSH_HARNESS_ROOT || '/home/antigravity/deepseek-harness'
+    const tsxEsm = path.join(dshRoot, 'node_modules/tsx/dist/esm/index.mjs')
+    const dshTsconfig = path.join(dshRoot, 'tsconfig.json')
+    if (fs.existsSync(tsxEsm) && fs.existsSync(dshTsconfig)) {
+      const checkScript = `
+        import assert from 'node:assert/strict';
+        import { assertToolDefinition } from '${path.join(dshRoot, 'packages/core/tools/src/entries.ts')}';
+        import { assertObjectJsonSchema, validateJsonSchemaValue } from '${path.join(dshRoot, 'packages/core/tools/src/json-schema.ts')}';
+        import { defineDomain } from '${path.join(dshRoot, 'packages/storage/storage-domain/src/spec.ts')}';
+        import * as hive from '${HIVE_DIST_INDEX}';
+
+        defineDomain(hive.bunnyHiveDomainSpec);
+
+        const stubService = {};
+        const tools = [
+          hive.createHiveSplitWorkTool(stubService),
+          hive.createHiveThinkIndependentlyTool(stubService),
+          hive.createHiveSeatApproveTool(stubService),
+          hive.createHiveRoomStatusTool(stubService),
+        ];
+
+        for (const tool of tools) {
+          assertToolDefinition(tool);
+          assertObjectJsonSchema(tool.parameters);
+        }
+
+        const thinkTool = tools.find(t => t.name === 'hive_think_independently');
+        const sampleThinkOutput = {
+          roomId: 'hive-123456',
+          roomName: 'panel',
+          topic: 'Architecture decision',
+          mode: 'think-independently',
+          waited: true,
+          toolAllowlist: ['read', 'grep'],
+          perspectives: [
+            {
+              seatId: 'a',
+              angle: 'perf',
+              childSessionId: 's1',
+              subagentName: 'h1-a',
+              provider: 'openai',
+              model: 'gpt-5',
+              status: 'completed',
+              conclusion: 'split-worker',
+              structured: {
+                stance: 'split-worker',
+                confidence: 0.88,
+                keyEvidence: ['lower p99'],
+                risks: ['IPC overhead'],
+              },
+            },
+          ],
+          synthesisMeta: {
+            totalSeats: 1,
+            completedSeats: 1,
+            taintedSeats: 0,
+            distinctModels: ['openai/gpt-5'],
+          },
+          synthesisMatrix: {
+            consensusPoints: [],
+            disagreementPoints: [
+              {
+                dimension: 'overall_stance',
+                positions: [{ seatId: 'a', stance: 'split-worker', confidence: 0.88 }],
+              },
+            ],
+            highConfidenceFindings: [
+              {
+                seatId: 'a',
+                stance: 'split-worker',
+                keyEvidence: ['lower p99'],
+                confidence: 0.88,
+              },
+            ],
+            combinedRisks: ['IPC overhead'],
+            modelDiversity: ['openai/gpt-5'],
+            hasDivergentStances: false,
+          },
+        };
+        assert.deepEqual(validateJsonSchemaValue(thinkTool.output.schema, sampleThinkOutput), []);
+
+        const splitTool = tools.find(t => t.name === 'hive_split_work');
+        const sampleSplitOutput = {
+          roomId: 'hive-abcdef',
+          roomName: 'work',
+          mode: 'split-work',
+          waited: true,
+          seats: [
+            {
+              seatId: 'backend',
+              childSessionId: 's2',
+              subagentName: 'h2-backend',
+              provider: 'anthropic',
+              model: 'claude-sonnet-4',
+              status: 'completed',
+              writeScopes: ['/workspace/packages/backend'],
+            },
+          ],
+        };
+        assert.deepEqual(validateJsonSchemaValue(splitTool.output.schema, sampleSplitOutput), []);
+      `
+      execFileSync(process.execPath, ['--import', tsxEsm, '--input-type=module', '-e', checkScript], {
+        env: { ...process.env, TSX_TSCONFIG_PATH: dshTsconfig },
+        stdio: 'pipe',
+      })
+    }
   })
 })

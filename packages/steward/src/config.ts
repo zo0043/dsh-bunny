@@ -20,7 +20,7 @@ export type Config = BunnyStewardConfig
 const VALID_INBOX_POLICIES: ReadonlySet<string> = new Set(['permissive', 'guarded', 'strict'])
 const VALID_OUTBOX_LEVELS: ReadonlySet<string> = new Set(['L0', 'L1', 'L2'])
 
-/** Default configuration values for `@dsh-bunny/steward` matching RFC Section 3.3. */
+/** Default configuration values for `@dsh-bunny/steward` matching RFC Section 3.3 + P1-5 Adaptive Scrutiny. */
 export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   alwaysOn: true,
   maxAutoNudgesPerTurn: 3,
@@ -28,12 +28,14 @@ export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   outboxDefaultLevel: 'L1',
   outboxToolOverrides: Object.freeze({}),
   requireVerificationBeforeOutboxDeliverable: true,
+  enableSessionAllowlist: true,
+  maxInterruptionsPerHour: 20,
 })
 
 /**
  * Schemastery schema for `@dsh-bunny/steward`.
  *
- * All 6 live-editable fields carry `.volatile()` so DeepSeek Harness Settings
+ * All 8 live-editable fields carry `.volatile()` so DeepSeek Harness Settings
  * (`volatileForm(Config)`) can edit policies and thresholds at runtime without
  * remounting the plugin.
  */
@@ -63,7 +65,17 @@ export const Config: z<Partial<ResolvedConfig>, Config> = z.object({
     .volatile(),
   requireVerificationBeforeOutboxDeliverable: z.boolean()
     .default(DEFAULT_CONFIG.requireVerificationBeforeOutboxDeliverable)
-    .description('Block deliverable/external publish tools when the session ledger has evidencePaths but verificationStatus is not passed.')
+    .description('Block deliverable/external publish tools when the session ledger has evidencePaths or unverified mutations and verification is not current.')
+    .volatile(),
+  enableSessionAllowlist: z.boolean()
+    .default(DEFAULT_CONFIG.enableSessionAllowlist)
+    .description('Allow session-scoped L1 tool approvals to suppress repeated confirmation prompts (always bypassed for privileged admin tools or when Lethal Trifecta taint is active).')
+    .volatile(),
+  maxInterruptionsPerHour: z.number()
+    .step(1)
+    .min(0)
+    .default(DEFAULT_CONFIG.maxInterruptionsPerHour)
+    .description('Maximum hourly non-critical interruption budget per session (0 = unlimited).')
     .volatile(),
 }) as unknown as z<Partial<ResolvedConfig>, Config>
 
@@ -157,6 +169,16 @@ export function readConfig(config: ConfigInput): ResolvedConfig {
     requireVerificationBeforeOutboxDeliverable: readBoolean(
       root.requireVerificationBeforeOutboxDeliverable,
       DEFAULT_CONFIG.requireVerificationBeforeOutboxDeliverable,
+    ),
+    enableSessionAllowlist: readBoolean(
+      root.enableSessionAllowlist,
+      DEFAULT_CONFIG.enableSessionAllowlist,
+    ),
+    maxInterruptionsPerHour: readInt(
+      root.maxInterruptionsPerHour,
+      DEFAULT_CONFIG.maxInterruptionsPerHour,
+      0,
+      Number.MAX_SAFE_INTEGER,
     ),
   }
 }

@@ -173,9 +173,32 @@ function interpolateText(template, options) {
   const lastToolText = lastTool ? extractContentText(lastTool.content).trim() : ''
   const lastUser = [...messages].reverse().find((m) => m?.role === 'user')
   const lastUserText = lastUser ? extractContentText(lastUser.content).trim() : ''
+  const lastArtifactMatch = lastToolText.match(/\bart_[a-f0-9]+\b/)
+  const lastArtifactId = lastArtifactMatch ? lastArtifactMatch[0] : ''
   return template
     .replaceAll('{{lastToolText}}', lastToolText)
     .replaceAll('{{lastUserText}}', lastUserText)
+    .replaceAll('{{lastArtifactId}}', lastArtifactId)
+}
+
+/**
+ * Recursively interpolate template placeholders in scripted tool call arguments.
+ * @param {unknown} value
+ * @param {Record<string, unknown>} options
+ * @returns {unknown}
+ */
+function interpolateValue(value, options) {
+  if (typeof value === 'string') return interpolateText(value, options)
+  if (Array.isArray(value)) return value.map((item) => interpolateValue(item, options))
+  if (value && typeof value === 'object') {
+    /** @type {Record<string, unknown>} */
+    const out = {}
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = interpolateValue(v, options)
+    }
+    return out
+  }
+  return value
 }
 
 class ScriptedMockAdapter {
@@ -403,8 +426,8 @@ class ScriptedMockAdapter {
       if (!call || typeof call !== 'object' || typeof call.name !== 'string') continue
       const callId = typeof call.id === 'string' && call.id ? call.id : `mock-call-${callIndex}-${j}`
       const serializedArgs = typeof call.arguments === 'string'
-        ? call.arguments
-        : JSON.stringify(call.arguments ?? {})
+        ? interpolateText(call.arguments, options)
+        : JSON.stringify(interpolateValue(call.arguments ?? {}, options))
       yield { type: 'block-start', index: blockIndex, blockType: 'tool-call' }
       yield { type: 'tool-call-delta', index: blockIndex, id: callId, name: call.name, argumentsDelta: serializedArgs }
       yield { type: 'block-end', index: blockIndex, block: { type: 'tool-call', id: callId, name: call.name, arguments: serializedArgs } }

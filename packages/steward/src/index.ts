@@ -19,6 +19,7 @@ import {
 } from './inbox.js'
 import {
   buildUnfinishedPlanNudgeMessage,
+  computeLedgerProgressFingerprint,
   findUnfinishedRequiredSteps,
   NUDGE_SOURCE_KIND,
   registerUnfinishedPlanNudgeHooks,
@@ -29,10 +30,14 @@ import {
   CODE_OUTBOX_L2_DENIED,
   CODE_OUTBOX_UNVERIFIED,
   DELIVERABLE_OUTBOX_TOOLS,
+  isDelegatedSubagent,
   isDeliverableOutboxTool,
+  isOutboundReconcileResolve,
+  isPrivilegedAdminToolCall,
   LOCAL_L0_TOOL_PATTERNS,
   matchesToolGlob,
   OUTBOX_DEFAULT_TOOL_PATTERNS,
+  PRIVILEGED_ADMIN_TOOLS,
   registerOutboxGateHooks,
 } from './outbox.js'
 import {
@@ -42,6 +47,7 @@ import {
   STEWARD_SECTION_RETIREMENT,
 } from './prompt.js'
 import type {
+  BunnyGuardLike,
   BunnyStewardService,
   Config as BunnyStewardConfig,
   ConfigInput,
@@ -53,6 +59,7 @@ import type {
   InboxPolicy,
   MaybeVolatile,
   OutboxClassification,
+  OutboxClassifyOptions,
   OutboxLevel,
   ResolvedConfig,
   StewardTurnState,
@@ -85,17 +92,23 @@ export {
   CODE_OUTBOX_L2_DENIED,
   CODE_OUTBOX_UNVERIFIED,
   DELIVERABLE_OUTBOX_TOOLS,
+  isDelegatedSubagent,
   isDeliverableOutboxTool,
+  isOutboundReconcileResolve,
+  isPrivilegedAdminToolCall,
   LOCAL_L0_TOOL_PATTERNS,
   matchesToolGlob,
   OUTBOX_DEFAULT_TOOL_PATTERNS,
+  PRIVILEGED_ADMIN_TOOLS,
 }
 export {
   buildUnfinishedPlanNudgeMessage,
+  computeLedgerProgressFingerprint,
   findUnfinishedRequiredSteps,
   NUDGE_SOURCE_KIND,
 }
 export type {
+  BunnyGuardLike,
   BunnyStewardConfig,
   BunnyStewardService,
   ConfigInput,
@@ -104,6 +117,7 @@ export type {
   InboxPolicy,
   MaybeVolatile,
   OutboxClassification,
+  OutboxClassifyOptions,
   OutboxLevel,
   ResolvedConfig,
   StewardTurnState,
@@ -116,9 +130,11 @@ export type {
  * 1. `bunnySteward` Cordis service via 2-arg `ctx.provide('bunnySteward', service)`
  * 2. `bunny:steward` system prompt section via `ctx.systemPrompt.section()`
  * 3. Inbox 3-level gate on `agent/pre-step` (`{ prepend: true }`)
- * 4. Outbox 3-level & deliverable verification gate on `tools/pre-execute`
- *    plus optional `im/send-markdown` & `im/publish` waterfalls via `ctx.inject(['im'], ...)`
- * 5. Always-On unfinished-plan auto-nudge on `agent/turn-stopping` (`{ prepend: true }`)
+ * 4. Outbox 3-level, privileged admin, stale verification & adaptive scrutiny gate on
+ *    `tools/pre-execute` plus optional `im/send-markdown` & `im/publish` waterfalls
+ *    via `ctx.inject(['im'], ...)`
+ * 5. Always-On unfinished-plan auto-nudge + zero-progress circuit breaker on
+ *    `agent/turn-stopping` (`{ prepend: true }`)
  * 6. Optional Settings auto-form integration via `ctx.inject(['settings'], ...)`
  */
 export function apply(ctx: Context, config?: ConfigInput): void {
@@ -140,16 +156,19 @@ export function apply(ctx: Context, config?: ConfigInput): void {
   const offInboxGate = registerInboxGateHook(runtimeCtx, getConfig, isStrictLocked)
   runtimeCtx.effect(() => offInboxGate, 'bunny-steward:inbox-gate')
 
-  // 3. Outbox 3-level & verification gate (`tools/pre-execute` + optional `im`)
-  const offOutboxGate = registerOutboxGateHooks(runtimeCtx, getConfig)
-  runtimeCtx.effect(() => offOutboxGate, 'bunny-steward:outbox-gate')
+  // 3. Outbox 3-level, verification & adaptive scrutiny gate (`tools/pre-execute` + optional `im`)
+  const outboxController = registerOutboxGateHooks(runtimeCtx, getConfig)
+  runtimeCtx.effect(() => () => {
+    outboxController.dispose()
+  }, 'bunny-steward:outbox-gate')
 
-  // 4. Always-On unfinished-plan nudge (`agent/turn-stopping`, `{ prepend: true }`)
+  // 4. Always-On unfinished-plan nudge + turn-steer tracking (`agent/turn-stopping`, `{ prepend: true }`)
   const nudgeController = registerUnfinishedPlanNudgeHooks(
     runtimeCtx,
     getConfig,
     (sessionId: string) => {
       strictLockedSessions.delete(sessionId)
+      outboxController.clearSession(sessionId)
     },
   )
   runtimeCtx.effect(() => () => {
@@ -166,11 +185,14 @@ export function apply(ctx: Context, config?: ConfigInput): void {
         isStrictLocked: sessionId ? isStrictLocked(sessionId) : false,
       })
     },
-    classifyOutboxTool(toolName: string): OutboxClassification {
-      return classifyOutboxTool(toolName, getConfig())
+    classifyOutboxTool(toolName: string, options?: OutboxClassifyOptions): OutboxClassification {
+      return classifyOutboxTool(toolName, getConfig(), options)
     },
     getTurnState(agentId: string): StewardTurnState {
       return nudgeController.getTurnState(agentId)
+    },
+    wasSteeredInTurn(sessionId: string, turn: number): boolean {
+      return nudgeController.wasSteeredInTurn(sessionId, turn)
     },
     setStrictLock(sessionId: string, locked: boolean): void {
       if (locked) {
@@ -180,6 +202,15 @@ export function apply(ctx: Context, config?: ConfigInput): void {
       }
     },
     isStrictLocked,
+    approveToolForSession(sessionId: string, toolPattern: string): void {
+      outboxController.approveToolForSession(sessionId, toolPattern)
+    },
+    isApprovedForSession(sessionId: string, toolName: string): boolean {
+      return outboxController.isApprovedForSession(sessionId, toolName)
+    },
+    clearSessionApprovals(sessionId: string): void {
+      outboxController.clearSessionApprovals(sessionId)
+    },
   }
   runtimeCtx.provide('bunnySteward', service)
 

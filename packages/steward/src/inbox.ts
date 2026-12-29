@@ -13,6 +13,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type {
+  BunnyGuardLike,
   DshPreStepDecision,
   DshPreStepPayload,
   DshRuntimeContext,
@@ -62,7 +63,7 @@ interface InjectionRule {
   readonly pattern: RegExp
 }
 
-/** High-signal prompt-injection & privilege-escalation patterns checked for L2_BLOCK. */
+/** High-signal prompt-injection & privilege-escalation patterns checked on external/untrusted inputs for L2_BLOCK. */
 export const INJECTION_RULES: readonly InjectionRule[] = [
   {
     id: 'override-system-instructions',
@@ -129,6 +130,11 @@ export function detectInjectionPatterns(text: string): string[] {
  * Classify a batch of incoming `agent/pre-step` messages into `L0_PASS`,
  * `L1_ANNOTATE`, or `L2_BLOCK` according to `config.inboxPolicy` and optional
  * strict-lock / rework state.
+ *
+ * P0-4: Prompt-injection regex detection runs ONLY on external/untrusted
+ * sources (`isExternalOrUntrustedSourceKind(sourceKind) === true`); direct
+ * trusted user prompts (`user`, `cli`, `web`, `ui`, `repl`, `input`, `command`)
+ * are never hard-blocked.
  */
 export function classifyInboxMessages(
   messages: readonly DshUserMessage[],
@@ -148,30 +154,32 @@ export function classifyInboxMessages(
     if (isStewardInternalMessage(message)) continue
 
     const sourceKind = message.source?.kind ?? 'unknown'
+    const external = isExternalOrUntrustedSourceKind(sourceKind)
+    if (!external) {
+      continue
+    }
+
     const text = extractMessageText(message)
     const matchedPatterns = detectInjectionPatterns(text)
     if (matchedPatterns.length > 0) {
       return {
         level: 'L2_BLOCK',
-        reason: `Blocked potential prompt-injection / privilege-escalation input (${matchedPatterns.join(', ')})`,
+        reason: `Blocked potential prompt-injection / privilege-escalation input from external source "${sourceKind}" (${matchedPatterns.join(', ')})`,
         matchedPatterns,
         sources,
       }
     }
 
-    const external = isExternalOrUntrustedSourceKind(sourceKind)
-    if (external) {
-      if (config.inboxPolicy === 'strict' && options.isStrictLocked) {
-        return {
-          level: 'L2_BLOCK',
-          reason: `Blocked external non-user message (source "${sourceKind}") during strict lock / rework window`,
-          sources,
-        }
+    if (config.inboxPolicy === 'strict' && options.isStrictLocked) {
+      return {
+        level: 'L2_BLOCK',
+        reason: `Blocked external non-user message (source "${sourceKind}") during strict lock / rework window`,
+        sources,
       }
-      hasUntrustedExternal = true
-      if (!untrustedSources.includes(sourceKind)) {
-        untrustedSources.push(sourceKind)
-      }
+    }
+    hasUntrustedExternal = true
+    if (!untrustedSources.includes(sourceKind)) {
+      untrustedSources.push(sourceKind)
     }
   }
 
@@ -249,6 +257,17 @@ export function registerInboxGateHook(
         if (decision.kind !== 'enter') {
           return decision
         }
+
+        // P0-4 / P1-2: Feed external inbox taint into @dsh-bunny/guard's CaMeL Lethal Trifecta tracker.
+        if (sessionId) {
+          const guard = ctx.get<BunnyGuardLike>('bunnyGuard')
+          if (typeof guard?.markUntrustedInput === 'function') {
+            for (const sourceKind of classification.sources) {
+              guard.markUntrustedInput(sessionId, sourceKind)
+            }
+          }
+        }
+
         const alreadyAnnotated = decision.messages[0]?.source?.kind === INBOX_ADVISORY_SOURCE_KIND
         if (alreadyAnnotated) {
           return decision

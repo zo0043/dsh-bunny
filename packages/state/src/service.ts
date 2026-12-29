@@ -1,9 +1,12 @@
 /**
- * Durable Work Ledger and context-pressure state service (`ctx.bunnyState`).
+ * Durable Work Ledger, offloaded context artifacts, and context-pressure state
+ * service (`ctx.bunnyState`).
  *
  * @module @dsh-bunny/state/service
  */
 
+import { randomBytes } from 'node:crypto'
+import { deriveRepoScope, type PersonalMemoryStore } from './memory.js'
 import {
   createEmptyWorkLedger,
   dedupeStrings,
@@ -11,10 +14,29 @@ import {
   mergeWorkLedger,
 } from './schema.js'
 import type {
+  ApproveQuarantinedResult,
   BunnyStateService,
+  ContextArtifact,
+  ContextArtifactHandle,
   DshKvTable,
+  ForgetMemoryOptions,
+  ForgetMemoryResult,
+  FormatPersonalMemoryOptions,
+  ListQuarantinedFilter,
+  MemoryEpisode,
+  MemoryOutcomeUpdate,
+  MemoryReward,
+  OffloadArtifactInput,
   PressureSnapshot,
+  ProceduralRule,
+  ProfileFact,
+  QuarantinedMemoryDecision,
+  RecalledMemoryItem,
+  RecallMemoryQuery,
+  RecordEpisodeInput,
+  RememberFactInput,
   ResolvedConfig,
+  UpsertProcedureInput,
   VerificationStatus,
   WorkLedger,
   WorkLedgerPatch,
@@ -26,8 +48,13 @@ export interface BunnyStateController {
   setPressure(sessionId: string, snapshot: PressureSnapshot): void
   getLastPruneTurn(sessionId: string): number | undefined
   setLastPruneTurn(sessionId: string, turn: number): void
+  getZeroSavingsSurfaceLength(sessionId: string): number | undefined
+  setZeroSavingsSurfaceLength(sessionId: string, surfaceLength: number): void
+  clearZeroSavingsSurfaceLength(sessionId: string): void
+  observeSessionCwd(sessionId: string, cwd: string | undefined): void
   snapshotLedger(sessionId: string): Promise<void>
   recordEvidenceBatch(sessionId: string, paths: readonly string[]): Promise<WorkLedger | undefined>
+  recordMutationFromHook(sessionId: string, paths: readonly string[]): Promise<WorkLedger | undefined>
   clearSessionTransientState(sessionId: string): void
   markClosed(): void
 }
@@ -41,6 +68,8 @@ function cloneLedger(ledger: WorkLedger): WorkLedger {
     evidencePaths: [...ledger.evidencePaths],
     verificationStatus: ledger.verificationStatus,
     ...(ledger.verificationDetails === undefined ? {} : { verificationDetails: ledger.verificationDetails }),
+    mutationRevision: ledger.mutationRevision ?? 0,
+    verifiedAtRevision: ledger.verifiedAtRevision ?? -1,
     notes: ledger.notes,
     updatedAt: ledger.updatedAt,
   }
@@ -56,18 +85,49 @@ function clonePressure(pressure: PressureSnapshot): PressureSnapshot {
   }
 }
 
+function toArtifactHandle(artifact: ContextArtifact): ContextArtifactHandle {
+  return {
+    artifactId: artifact.artifactId,
+    title: artifact.title,
+    summary: artifact.summary,
+    charsStored: artifact.charsStored,
+    tags: [...artifact.tags],
+    createdAt: artifact.createdAt,
+  }
+}
+
+function cloneArtifact(artifact: ContextArtifact): ContextArtifact {
+  return {
+    ...toArtifactHandle(artifact),
+    sessionId: artifact.sessionId,
+    content: artifact.content,
+  }
+}
+
+function compareArtifactsFifo(a: ContextArtifact, b: ContextArtifact): number {
+  if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+  return a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0
+}
+
 /**
- * Create the `BunnyStateService` backed by the `bunny_work_ledger` table and
- * transient per-session pressure tracking.
+ * Create the `BunnyStateService` backed by the `bunny_work_ledger` table,
+ * optional `bunny_context_artifacts` table, optional `bunny_personal_memory`
+ * store, and transient per-session pressure / zero-savings backoff tracking.
  */
 export function createBunnyStateController(options: {
   readonly table: DshKvTable<string, WorkLedger>
+  readonly artifactsTable?: DshKvTable<string, ContextArtifact>
+  readonly memoryStore?: PersonalMemoryStore
+  readonly resolveSessionCwd?: (sessionId: string) => string | undefined
   readonly getConfig: () => ResolvedConfig
 }): BunnyStateController {
-  const { table, getConfig } = options
+  const { table, artifactsTable, memoryStore, resolveSessionCwd, getConfig } = options
   const pressures = new Map<string, PressureSnapshot>()
   const lastPruneTurns = new Map<string, number>()
+  const zeroSavingsSurfaceLengths = new Map<string, number>()
+  const observedSessionCwds = new Map<string, string>()
   const writeQueues = new Map<string, Promise<unknown>>()
+  let lastArtifactTimestamp = 0
   let closed = false
 
   const enqueueSessionWrite = <T>(sessionId: string, task: () => Promise<T>): Promise<T> => {
@@ -137,20 +197,189 @@ export function createBunnyStateController(options: {
     })
   }
 
+  const recordMutation = (
+    sessionId: string,
+    paths?: readonly string[],
+  ): Promise<WorkLedger> => {
+    if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+      return Promise.reject(new Error('bunnyState.recordMutation requires a non-empty sessionId'))
+    }
+    const cleaned = paths !== undefined ? dedupeStrings(paths) : []
+    return enqueueSessionWrite(sessionId, async () => {
+      const existing = table.get(sessionId)
+      const prevRevision = existing?.mutationRevision ?? 0
+      const next = mergeWorkLedger(existing, {
+        ...(cleaned.length > 0 ? { evidencePaths: cleaned } : {}),
+        mutationRevision: prevRevision + 1,
+        verificationStatus: 'unverified',
+        clearVerificationDetails: true,
+      })
+      await table.put(sessionId, next)
+      return cloneLedger(next)
+    })
+  }
+
+  const recordMutationFromHook = (
+    sessionId: string,
+    paths: readonly string[],
+  ): Promise<WorkLedger | undefined> => {
+    if (closed) return Promise.resolve(undefined)
+    const cleaned = dedupeStrings(paths)
+    return enqueueSessionWrite(sessionId, async () => {
+      if (closed) return undefined
+      const existing = table.get(sessionId)
+      const prevRevision = existing?.mutationRevision ?? 0
+      const next = mergeWorkLedger(existing, {
+        ...(cleaned.length > 0 ? { evidencePaths: cleaned } : {}),
+        mutationRevision: prevRevision + 1,
+        verificationStatus: 'unverified',
+        clearVerificationDetails: true,
+      })
+      await table.put(sessionId, next)
+      return cloneLedger(next)
+    })
+  }
+
   const setVerificationStatus = (
     sessionId: string,
     status: VerificationStatus,
     details?: string,
+    verifiedRevision?: number,
   ): Promise<WorkLedger> => {
-    return upsertLedger(sessionId, {
-      verificationStatus: status,
-      ...(details === undefined ? {} : { verificationDetails: details }),
+    if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+      return Promise.reject(new Error('bunnyState.setVerificationStatus requires a non-empty sessionId'))
+    }
+    return enqueueSessionWrite(sessionId, async () => {
+      const existing = table.get(sessionId)
+      const currentRevision = existing?.mutationRevision ?? 0
+      const hasDetails = typeof details === 'string' && details.trim().length > 0
+      const patch: WorkLedgerPatch = {
+        verificationStatus: status,
+        ...(hasDetails ? { verificationDetails: details } : { clearVerificationDetails: true }),
+        ...(status === 'passed'
+          ? {
+              verifiedAtRevision:
+                verifiedRevision !== undefined && Number.isInteger(verifiedRevision) && verifiedRevision >= -1
+                  ? verifiedRevision
+                  : currentRevision,
+            }
+          : status === 'unverified'
+            ? { verifiedAtRevision: -1 }
+            : {}),
+      }
+      const next = mergeWorkLedger(existing, patch)
+      await table.put(sessionId, next)
+
+      // P1-1: Automatic episodic consolidation on verification settlement ('passed' | 'failed')
+      if (memoryStore !== undefined && (status === 'passed' || status === 'failed')) {
+        const cwd = resolveSessionCwd?.(sessionId) ?? observedSessionCwds.get(sessionId)
+        try {
+          await memoryStore.consolidateLedgerEpisode(sessionId, next, cwd)
+        } catch {
+          // Episodic consolidation must never fail or roll back Work Ledger verification updates.
+        }
+      }
+
+      return cloneLedger(next)
     })
+  }
+
+  const isVerificationCurrent = (sessionId: string): boolean => {
+    const ledger = safeGet(sessionId)
+    if (ledger === undefined) return false
+    return ledger.verificationStatus === 'passed' && ledger.verifiedAtRevision === ledger.mutationRevision
   }
 
   const getPressure = (sessionId: string): PressureSnapshot | undefined => {
     const current = pressures.get(sessionId)
     return current ? clonePressure(current) : undefined
+  }
+
+  const listArtifactsRaw = (sessionId: string): ContextArtifact[] => {
+    if (closed || !artifactsTable) return []
+    try {
+      const matched: ContextArtifact[] = []
+      for (const [, record] of artifactsTable.entries()) {
+        if (record.sessionId === sessionId) {
+          matched.push(record)
+        }
+      }
+      matched.sort(compareArtifactsFifo)
+      return matched
+    } catch {
+      return []
+    }
+  }
+
+  const listArtifacts = (sessionId: string): readonly ContextArtifactHandle[] => {
+    return listArtifactsRaw(sessionId).map(toArtifactHandle)
+  }
+
+  const recallArtifact = (sessionId: string, artifactId: string): ContextArtifact | undefined => {
+    if (closed || !artifactsTable) return undefined
+    if (typeof artifactId !== 'string' || artifactId.trim().length === 0) return undefined
+    try {
+      const record = artifactsTable.get(artifactId.trim())
+      if (!record || record.sessionId !== sessionId) return undefined
+      return cloneArtifact(record)
+    } catch {
+      return undefined
+    }
+  }
+
+  const offloadArtifact = (
+    sessionId: string,
+    input: OffloadArtifactInput,
+  ): Promise<ContextArtifactHandle> => {
+    if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+      return Promise.reject(new Error('bunnyState.offloadArtifact requires a non-empty sessionId'))
+    }
+    if (!artifactsTable || closed) {
+      return Promise.reject(new Error('bunnyState context artifact store is unavailable or closed'))
+    }
+    const title = typeof input.title === 'string' ? input.title.trim() : ''
+    if (title.length === 0) {
+      return Promise.reject(new Error('bunnyState.offloadArtifact requires a non-empty title'))
+    }
+    const summary = typeof input.summary === 'string' ? input.summary.trim() : ''
+    const content = typeof input.content === 'string' ? input.content : ''
+    const tags = input.tags !== undefined ? dedupeStrings(input.tags) : []
+
+    return enqueueSessionWrite(sessionId, async () => {
+      if (closed) {
+        throw new Error('bunnyState context artifact store is closed')
+      }
+      let artifactId = `art_${randomBytes(6).toString('hex')}`
+      while (artifactsTable.get(artifactId) !== undefined) {
+        artifactId = `art_${randomBytes(6).toString('hex')}`
+      }
+      const createdAt = Math.max(Date.now(), lastArtifactTimestamp + 1)
+      lastArtifactTimestamp = createdAt
+
+      const record: ContextArtifact = {
+        artifactId,
+        sessionId,
+        title,
+        summary,
+        content,
+        charsStored: content.length,
+        tags,
+        createdAt,
+      }
+      await artifactsTable.put(artifactId, record)
+
+      const maxEntries = Math.max(1, getConfig().contextOffloadMaxEntries)
+      const sessionArtifacts = listArtifactsRaw(sessionId)
+      if (sessionArtifacts.length > maxEntries) {
+        const overflow = sessionArtifacts.length - maxEntries
+        const evictIds = sessionArtifacts.slice(0, overflow).map(entry => entry.artifactId)
+        if (evictIds.length > 0) {
+          await artifactsTable.deleteMany(evictIds)
+        }
+      }
+
+      return toArtifactHandle(record)
+    })
   }
 
   const formatLedgerContext = (sessionId: string, maxChars?: number): string => {
@@ -161,6 +390,7 @@ export function createBunnyStateController(options: {
     return formatWorkLedgerContext(safeGet(sessionId), getPressure(sessionId), {
       maxChars: limit,
       softCompactRatio: cfg.softCompactRatio,
+      artifacts: listArtifacts(sessionId),
     })
   }
 
@@ -178,13 +408,104 @@ export function createBunnyStateController(options: {
     })
   }
 
+  const requireMemoryStore = (): PersonalMemoryStore => {
+    if (!memoryStore || closed) {
+      throw new Error('bunnyState personal memory store is unavailable or closed')
+    }
+    return memoryStore
+  }
+
+  const rememberFact = (input: RememberFactInput): Promise<ProfileFact> => {
+    try {
+      return requireMemoryStore().rememberFact(input)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
+  const upsertProcedure = (input: UpsertProcedureInput): Promise<ProceduralRule> => {
+    try {
+      return requireMemoryStore().upsertProcedure(input)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
+  const recordEpisode = (input: RecordEpisodeInput): Promise<MemoryEpisode> => {
+    try {
+      return requireMemoryStore().recordEpisode(input)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
+  const recallMemory = (query?: RecallMemoryQuery): readonly RecalledMemoryItem[] => {
+    if (!memoryStore || closed) return []
+    return memoryStore.recallMemory(query)
+  }
+
+  const forgetMemory = (input: string | ForgetMemoryOptions): Promise<ForgetMemoryResult> => {
+    try {
+      return requireMemoryStore().forgetMemory(input)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
+  const listQuarantinedMemories = (filter?: ListQuarantinedFilter): readonly RecalledMemoryItem[] => {
+    if (!memoryStore || closed) return []
+    return memoryStore.listQuarantinedMemories(filter)
+  }
+
+  const approveQuarantinedMemory = (
+    id: string,
+    decision: QuarantinedMemoryDecision,
+  ): Promise<ApproveQuarantinedResult> => {
+    try {
+      return requireMemoryStore().approveQuarantinedMemory(id, decision)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
+  const recordMemoryOutcome = (
+    ids: readonly string[],
+    reward: MemoryReward,
+  ): Promise<readonly MemoryOutcomeUpdate[]> => {
+    try {
+      return requireMemoryStore().recordMemoryOutcome(ids, reward)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
+  const formatPersonalMemoryContext = (opts?: FormatPersonalMemoryOptions): string => {
+    if (!memoryStore || closed) return ''
+    return memoryStore.formatPersonalMemoryContext(opts)
+  }
+
   const service: BunnyStateService = {
     getLedger: safeGet,
     upsertLedger,
     recordEvidence,
+    recordMutation,
     setVerificationStatus,
+    isVerificationCurrent,
     getPressure,
     formatLedgerContext,
+    offloadArtifact,
+    recallArtifact,
+    listArtifacts,
+    deriveRepoScope,
+    rememberFact,
+    upsertProcedure,
+    recordEpisode,
+    recallMemory,
+    forgetMemory,
+    listQuarantinedMemories,
+    approveQuarantinedMemory,
+    recordMemoryOutcome,
+    formatPersonalMemoryContext,
   }
 
   return {
@@ -198,14 +519,32 @@ export function createBunnyStateController(options: {
     setLastPruneTurn(sessionId: string, turn: number): void {
       lastPruneTurns.set(sessionId, turn)
     },
+    getZeroSavingsSurfaceLength(sessionId: string): number | undefined {
+      return zeroSavingsSurfaceLengths.get(sessionId)
+    },
+    setZeroSavingsSurfaceLength(sessionId: string, surfaceLength: number): void {
+      zeroSavingsSurfaceLengths.set(sessionId, surfaceLength)
+    },
+    clearZeroSavingsSurfaceLength(sessionId: string): void {
+      zeroSavingsSurfaceLengths.delete(sessionId)
+    },
+    observeSessionCwd(sessionId: string, cwd: string | undefined): void {
+      if (typeof sessionId === 'string' && sessionId.length > 0 && typeof cwd === 'string' && cwd.trim().length > 0) {
+        observedSessionCwds.set(sessionId, cwd.trim())
+      }
+    },
     snapshotLedger,
     recordEvidenceBatch,
+    recordMutationFromHook,
     clearSessionTransientState(sessionId: string): void {
       pressures.delete(sessionId)
       lastPruneTurns.delete(sessionId)
+      zeroSavingsSurfaceLengths.delete(sessionId)
+      observedSessionCwds.delete(sessionId)
     },
     markClosed(): void {
       closed = true
+      memoryStore?.markClosed()
     },
   }
 }

@@ -1,6 +1,11 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { createFullMockHarness, volatile } from '@dsh-bunny/test-utils'
+import {
+  createFullMockHarness,
+  emitRequestError,
+  emitRequestFinish,
+  volatile,
+} from '@dsh-bunny/test-utils'
 import { apply, bunnyGuardDomainSpec } from '../dist/index.js'
 
 function makeTool(toolName, execute) {
@@ -150,7 +155,25 @@ describe('Guard 3 — Non-Idempotent Outbound Idempotency, Reconciliation & Retr
     assert.equal(listRes.value.receipts[0].key, opKey)
     assert.equal(listRes.value.receipts[0].status, 'unknown')
 
-    // 4. Resolve as 'failed' -> retry is now permitted and commits cleanly!
+    // 4. Resolve as 'failed' requires human approval (P0-1) -> once confirmed, retry is permitted and commits cleanly!
+    const unapprovedResolve = await tools.executeTool({
+      callId: 'rec-fail-unapproved',
+      name: 'bunny_outbound_reconcile',
+      arguments: { action: 'resolve', key: opKey, resolution: 'failed' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(unapprovedResolve.isError, true)
+    assert.equal(unapprovedResolve.error.info?.code, 'APPROVAL_DENIED')
+
+    let resolveAsks = 0
+    tools.setApprovalHandler(async (_exec, decision) => {
+      resolveAsks += 1
+      assert.ok(decision.displayReason?.en)
+      assert.ok(decision.displayReason?.zh)
+      return 'allowed-once'
+    })
+
     const resolveFailed = await tools.executeTool({
       callId: 'rec-fail',
       name: 'bunny_outbound_reconcile',
@@ -158,6 +181,7 @@ describe('Guard 3 — Non-Idempotent Outbound Idempotency, Reconciliation & Retr
       agent: agentHandle.agent,
       signal: new AbortController().signal,
     })
+    assert.equal(resolveAsks, 1)
     assert.equal(resolveFailed.isError, false)
     assert.equal(resolveFailed.value.record.status, 'failed')
 
@@ -181,6 +205,7 @@ describe('Guard 3 — Non-Idempotent Outbound Idempotency, Reconciliation & Retr
       agent: agentHandle.agent,
       signal: new AbortController().signal,
     })
+    assert.equal(resolveAsks, 2)
     assert.equal(resetRes.isError, false)
     assert.equal(resetRes.value.record, null)
     assert.equal(ctx.bunnyGuard.getOutboundReceipt(opKey), undefined)
@@ -441,5 +466,410 @@ describe('Guard 3 — Non-Idempotent Outbound Idempotency, Reconciliation & Retr
     const reopened = await storageDomain.open(bunnyGuardDomainSpec)
     assert.equal(reopened.name, 'bunny_guard_state')
     await reopened.close()
+  })
+
+  it('P0-5: blocks same-tick concurrent identical http_post calls synchronously via reservingOpKeys', async () => {
+    const { ctx, tools, agents } = createFullMockHarness()
+    let execCount = 0
+    let releaseFirst
+    const firstEntered = new Promise((resolve) => {
+      tools.register(makeTool('http_post_transfer', async () => {
+        execCount += 1
+        resolve()
+        await new Promise((r) => { releaseFirst = r })
+        return { ok: true, transactionId: `tx-conc-${execCount}` }
+      }))
+    })
+
+    await apply(ctx)
+    const agentHandle = await agents.create({ sessionId: 'sess-concurrent' })
+
+    // Fire two identical calls in the exact same tick before either `receiptsTable.put` finishes!
+    const p1 = tools.executeTool({
+      callId: 'conc-1',
+      name: 'http_post_transfer',
+      arguments: { amount: 500, idempotency_key: 'xfer-1' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    const p2 = tools.executeTool({
+      callId: 'conc-2',
+      name: 'http_post_transfer',
+      arguments: { amount: 500, idempotency_key: 'xfer-1' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+
+    const r2 = await p2
+    assert.equal(r2.isError, true)
+    assert.equal(r2.error.info?.code, 'BUNNY_IDEMPOTENCY_RECONCILE_REQUIRED')
+    assert.match(r2.error.message, /concurrently|in flight/i)
+    assert.match(r2.error.message, /human operator confirmation/i)
+
+    await firstEntered
+    assert.equal(execCount, 1, 'second concurrent call must never reach tool body')
+
+    releaseFirst()
+    const r1 = await p1
+    assert.equal(r1.isError, false)
+    assert.equal(execCount, 1)
+
+    const opKey = 'sess-concurrent:http_post_transfer:xfer-1'
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(opKey)?.status, 'committed')
+
+    await ctx.dispose()
+  })
+
+  it('P0-5: converts leftover pending receipts to unknown on startup crash recovery and never expires unknown receipts', async () => {
+    const { ctx, tools, agents, storageDomain } = createFullMockHarness()
+
+    // Simulate a previous crashed process leaving an old 'pending' receipt and an old 'committed' receipt on disk
+    const preDomain = await storageDomain.open(bunnyGuardDomainSpec)
+    const preReceipts = preDomain.table('outbound_receipts')
+    const staleTimestamp = Date.now() - 10_000 // 10 seconds ago
+    const orphanKey = 'sess-crash:http_post_wire:orphan-1'
+    const oldCommittedKey = 'sess-crash:http_post_wire:old-committed-1'
+
+    await preReceipts.put(orphanKey, {
+      key: orphanKey,
+      sessionId: 'sess-crash',
+      toolName: 'http_post_wire',
+      callId: 'crashed-call-1',
+      canonicalArgsHash: 'abc123',
+      status: 'pending',
+      createdAt: staleTimestamp,
+      updatedAt: staleTimestamp,
+    })
+    await preReceipts.put(oldCommittedKey, {
+      key: oldCommittedKey,
+      sessionId: 'sess-crash',
+      toolName: 'http_post_wire',
+      callId: 'old-call-1',
+      canonicalArgsHash: 'def456',
+      status: 'committed',
+      createdAt: staleTimestamp,
+      updatedAt: staleTimestamp,
+    })
+    await preDomain.close()
+
+    let execCount = 0
+    tools.register(makeTool('http_post_wire', async () => {
+      execCount += 1
+      return { ok: true, id: `wire-${execCount}` }
+    }))
+
+    // Short window (1000ms) so both staleTimestamp records are past idempotencyWindowMs!
+    const neverExpiresVol = volatile(true)
+    await apply(ctx, {
+      idempotencyWindowMs: 1000,
+      reconcileRequiredNeverExpires: neverExpiresVol,
+    })
+
+    // 1. Startup recovery transitioned the leftover 'pending' record to 'unknown' with CRASH_RECOVERY_PENDING
+    const recovered = ctx.bunnyGuard.getOutboundReceipt(orphanKey)
+    assert.ok(recovered)
+    assert.equal(recovered.status, 'unknown')
+    assert.equal(recovered.errorCode, 'CRASH_RECOVERY_PENDING')
+
+    const agentHandle = await agents.create({ sessionId: 'sess-crash' })
+
+    // 2. Old 'committed' receipt DID expire after idempotencyWindowMs -> retry allowed
+    const expiredCommittedRetry = await tools.executeTool({
+      callId: 'wire-new-1',
+      name: 'http_post_wire',
+      arguments: { idempotency_key: 'old-committed-1', amount: 1 },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(expiredCommittedRetry.isError, false)
+    assert.equal(execCount, 1)
+
+    // 3. Even with an ancient 'unknown' receipt way past idempotencyWindowMs, reconcileRequiredNeverExpires=true STILL blocks!
+    const oldUnknownKey = 'sess-crash:http_post_wire:ancient-unknown'
+    // Seed an expired unknown receipt by setting window to 1ms and waiting briefly, or directly testing our recovered one after 2ms
+    const shortWindowCtx = createFullMockHarness()
+    const seedDomain = await shortWindowCtx.storageDomain.open(bunnyGuardDomainSpec)
+    await seedDomain.table('outbound_receipts').put(oldUnknownKey, {
+      key: oldUnknownKey,
+      sessionId: 'sess-crash',
+      toolName: 'http_post_wire',
+      callId: 'ancient-call',
+      canonicalArgsHash: 'xyz',
+      status: 'unknown',
+      errorCode: 'TOOL_TIMEOUT',
+      createdAt: Date.now() - 60_000,
+      updatedAt: Date.now() - 60_000,
+    })
+    await seedDomain.close()
+
+    let execCount2 = 0
+    shortWindowCtx.tools.register(makeTool('http_post_wire', async () => {
+      execCount2 += 1
+      return { ok: true }
+    }))
+    const neverExpireToggle = volatile(true)
+    await apply(shortWindowCtx.ctx, {
+      idempotencyWindowMs: 1000,
+      reconcileRequiredNeverExpires: neverExpireToggle,
+    })
+    const agent2 = await shortWindowCtx.agents.create({ sessionId: 'sess-crash' })
+
+    const stillBlocked = await shortWindowCtx.tools.executeTool({
+      callId: 'ancient-retry-1',
+      name: 'http_post_wire',
+      arguments: { idempotency_key: 'ancient-unknown', amount: 99 },
+      agent: agent2.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(stillBlocked.isError, true)
+    assert.equal(stillBlocked.error.info?.code, 'BUNNY_IDEMPOTENCY_RECONCILE_REQUIRED')
+    assert.equal(execCount2, 0)
+
+    // 4. Toggling reconcileRequiredNeverExpires live to false allows the expired unknown receipt to expire
+    neverExpireToggle.set(false)
+    const allowedAfterToggle = await shortWindowCtx.tools.executeTool({
+      callId: 'ancient-retry-2',
+      name: 'http_post_wire',
+      arguments: { idempotency_key: 'ancient-unknown', amount: 99 },
+      agent: agent2.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(allowedAfterToggle.isError, false)
+    assert.equal(execCount2, 1)
+
+    await shortWindowCtx.ctx.dispose()
+    await ctx.dispose()
+  })
+
+  it('maintains 100% behavioral parity between DSH 0.3 (agent/request-error) and DSH 0.4 (agent/request-finish)', async () => {
+    async function runParityScenario(mode, failureVariant) {
+      const { ctx, tools, agents } = createFullMockHarness()
+      let releaseTurn1
+      let releaseTurn2
+      let execCount = 0
+      const turn1Started = new Promise((resolve) => {
+        tools.register(makeTool('http_post_transfer', async (args) => {
+          execCount += 1
+          if (args.idempotency_key === 'tx-t1' && execCount === 1) {
+            resolve()
+            await new Promise((r) => { releaseTurn1 = r })
+          } else if (args.idempotency_key === 'tx-t2') {
+            await new Promise((r) => { releaseTurn2 = r })
+          }
+          return { ok: true, txId: `remote-${execCount}` }
+        }))
+      })
+
+      await apply(ctx, { requireHumanApprovalForAdminTools: false })
+      assert.equal(ctx.listenerCount('agent/request-finish'), 1)
+      assert.equal(ctx.listenerCount('agent/request-error'), 1)
+
+      // Downstream mock dsh-smart-retry listener verifying waterfall next() passthrough
+      let downstreamCalls = 0
+      const eventName = mode === '0.3' ? 'agent/request-error' : 'agent/request-finish'
+      ctx.on(eventName, async (_payload, next) => {
+        downstreamCalls += 1
+        await next()
+        return { kind: 'retry' }
+      })
+
+      const agentHandle = await agents.create({ sessionId: `sess-parity-${mode}-${failureVariant}` })
+      const enterTurn = async (turn) => {
+        await ctx.waterfall(
+          'agent/pre-step',
+          {
+            agent: agentHandle.agent,
+            messages: [],
+            turn,
+            step: 1,
+            signal: new AbortController().signal,
+            modelSelection: { provider: 'mock', model: 'mock' },
+          },
+          async () => ({ kind: 'enter', messages: [] }),
+        )
+      }
+
+      // Turn 1 pending outbound call
+      await enterTurn(1)
+      const pTurn1 = tools.executeTool({
+        callId: 'call-t1',
+        name: 'http_post_transfer',
+        arguments: { idempotency_key: 'tx-t1', amount: 250 },
+        agent: agentHandle.agent,
+        signal: new AbortController().signal,
+      })
+      await turn1Started
+
+      // Turn 2 pending outbound call (must NOT be touched when turn 1 fails!)
+      await enterTurn(2)
+      const pTurn2 = tools.executeTool({
+        callId: 'call-t2',
+        name: 'http_post_transfer',
+        arguments: { idempotency_key: 'tx-t2', amount: 500 },
+        agent: agentHandle.agent,
+        signal: new AbortController().signal,
+      })
+      // Yield a tick so turn 2 reservation is persisted
+      await new Promise(r => setTimeout(r, 10))
+
+      const key1 = `${agentHandle.agent.session.id}:http_post_transfer:tx-t1`
+      const key2 = `${agentHandle.agent.session.id}:http_post_transfer:tx-t2`
+      assert.equal(ctx.bunnyGuard.getOutboundReceipt(key1)?.status, 'pending')
+      assert.equal(ctx.bunnyGuard.getOutboundReceipt(key1)?.turn, 1)
+      assert.equal(ctx.bunnyGuard.getOutboundReceipt(key2)?.status, 'pending')
+      assert.equal(ctx.bunnyGuard.getOutboundReceipt(key2)?.turn, 2)
+
+      // Trigger failure event for turn 1 only
+      let action
+      if (mode === '0.3') {
+        const payload = failureVariant === 'explicit'
+          ? {
+              agent: agentHandle.agent,
+              turn: 1,
+              step: 1,
+              provider: 'mock',
+              failure: { code: 'RATE_LIMITED', message: '429 upstream reset' },
+            }
+          : failureVariant === 'error-field'
+            ? {
+                agent: agentHandle.agent,
+                turn: 1,
+                step: 1,
+                provider: 'mock',
+                error: { code: 'BAD_GATEWAY', message: '502 proxy error' },
+              }
+            : {
+                agent: agentHandle.agent,
+                turn: 1,
+                step: 1,
+                provider: 'mock',
+              }
+        action = await emitRequestError(ctx, payload)
+      } else {
+        const reason = failureVariant === 'explicit'
+          ? { kind: 'error', failure: { code: 'RATE_LIMITED', message: '429 upstream reset' } }
+          : failureVariant === 'error-field'
+            ? { kind: 'error', error: { code: 'BAD_GATEWAY', message: '502 proxy error' } }
+            : { kind: 'error' }
+        action = await emitRequestFinish(ctx, {
+          agent: agentHandle.agent,
+          turn: 1,
+          step: 1,
+          reason,
+        })
+      }
+
+      const r1AfterFail = ctx.bunnyGuard.getOutboundReceipt(key1)
+      const r2AfterFail = ctx.bunnyGuard.getOutboundReceipt(key2)
+
+      // Retrying key1 before reconciliation MUST block with BUNNY_IDEMPOTENCY_RECONCILE_REQUIRED
+      const blockedRetry = await tools.executeTool({
+        callId: 'call-t1-retry-blocked',
+        name: 'http_post_transfer',
+        arguments: { idempotency_key: 'tx-t1', amount: 250 },
+        agent: agentHandle.agent,
+        signal: new AbortController().signal,
+      })
+
+      // Settle original inflight promises before reconciling
+      releaseTurn1()
+      releaseTurn2()
+      await Promise.all([pTurn1, pTurn2])
+
+      // Re-mark key1 as unknown (in case releaseTurn1 settled it) and verify reconcile tool unblocks
+      const recAfterSettle = ctx.bunnyGuard.getOutboundReceipt(key1)
+      assert.ok(recAfterSettle)
+
+      // Also test full unknown -> reconcile(failed) -> retry allowed cycle on a fresh turn-3 pending receipt
+      await enterTurn(3)
+      let releaseTurn3
+      const turn3Started = new Promise((resolve) => {
+        tools.register(makeTool('http_post_notify', async () => {
+          resolve()
+          await new Promise((r) => { releaseTurn3 = r })
+          return { ok: true }
+        }))
+      })
+      const pTurn3 = tools.executeTool({
+        callId: 'call-t3',
+        name: 'http_post_notify',
+        arguments: { idempotency_key: 'ntf-3' },
+        agent: agentHandle.agent,
+        signal: new AbortController().signal,
+      })
+      await turn3Started
+      const key3 = `${agentHandle.agent.session.id}:http_post_notify:ntf-3`
+      if (mode === '0.3') {
+        await emitRequestError(ctx, {
+          agent: agentHandle.agent,
+          turn: 3,
+          step: 1,
+          failure: { code: 'SERVER', message: 'connection dropped' },
+        })
+      } else {
+        await emitRequestFinish(ctx, {
+          agent: agentHandle.agent,
+          turn: 3,
+          step: 1,
+          reason: { kind: 'error', failure: { code: 'SERVER', message: 'connection dropped' } },
+        })
+      }
+      assert.equal(ctx.bunnyGuard.getOutboundReceipt(key3)?.status, 'unknown')
+      const blocked3 = await tools.executeTool({
+        callId: 'call-t3-blocked',
+        name: 'http_post_notify',
+        arguments: { idempotency_key: 'ntf-3' },
+        agent: agentHandle.agent,
+        signal: new AbortController().signal,
+      })
+      assert.equal(blocked3.isError, true)
+      assert.equal(blocked3.error.info?.code, 'BUNNY_IDEMPOTENCY_RECONCILE_REQUIRED')
+
+      // Reconcile as 'failed' via bunny_outbound_reconcile -> retry now permitted!
+      const reconRes = await tools.executeTool({
+        callId: 'call-t3-reconcile',
+        name: 'bunny_outbound_reconcile',
+        arguments: { action: 'resolve', key: key3, resolution: 'failed' },
+        agent: agentHandle.agent,
+        signal: new AbortController().signal,
+      })
+      assert.equal(reconRes.isError, false)
+      assert.equal(ctx.bunnyGuard.getOutboundReceipt(key3)?.status, 'failed')
+
+      releaseTurn3()
+      await pTurn3
+      await ctx.dispose()
+
+      // Verify clean listener teardown for BOTH 0.3 and 0.4 listeners
+      assert.equal(ctx.listenerCount('agent/request-finish'), 0)
+      assert.equal(ctx.listenerCount('agent/request-error'), 0)
+
+      return {
+        action,
+        downstreamCalls,
+        turn1Status: r1AfterFail?.status,
+        turn1ErrorCode: r1AfterFail?.errorCode,
+        turn1ErrorMessage: r1AfterFail?.errorMessage,
+        turn2Status: r2AfterFail?.status,
+        blockedIsError: blockedRetry.isError,
+        blockedCode: blockedRetry.error?.info?.code,
+      }
+    }
+
+    for (const variant of ['explicit', 'error-field', 'default-fallback']) {
+      const res03 = await runParityScenario('0.3', variant)
+      const res04 = await runParityScenario('0.4', variant)
+      assert.deepEqual(res03, res04, `DSH 0.3 and DSH 0.4 must produce identical outcomes for variant="${variant}"`)
+      assert.deepEqual(res03.action, { kind: 'retry' })
+      assert.equal(res03.downstreamCalls, 2)
+      assert.equal(res03.turn1Status, 'unknown')
+      assert.equal(res03.turn2Status, 'pending')
+      assert.equal(res03.blockedIsError, true)
+      assert.equal(res03.blockedCode, 'BUNNY_IDEMPOTENCY_RECONCILE_REQUIRED')
+      if (variant === 'default-fallback') {
+        assert.equal(res03.turn1ErrorCode, 'ERROR')
+        assert.equal(res03.turn1ErrorMessage, 'Request ended with "error" while outbound call was pending')
+      }
+    }
   })
 })

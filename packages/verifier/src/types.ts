@@ -34,11 +34,35 @@ export interface DeterministicCheckResult {
   readonly durationMs: number
 }
 
+/** Severity level for a structured Step-2 verification finding. */
+export type VerificationFindingSeverity = 'blocker' | 'warning' | 'nit'
+
+/** Minimum finding severity threshold that triggers silent rework. */
+export type ReworkSeverityThreshold = 'blocker' | 'warning'
+
+/** Multi-aspect binary checks evaluated by the Step-2 Verifier. */
+export interface VerificationAspects {
+  readonly completeness: boolean
+  readonly correctness: boolean
+  readonly safety: boolean
+}
+
+/** Single structured finding produced by the Step-2 Verifier. */
+export interface VerificationFinding {
+  readonly severity: VerificationFindingSeverity
+  readonly file?: string
+  readonly line?: number
+  readonly issue: string
+  readonly requiredFix: string
+}
+
 /** Structured verdict produced by Step 1 (deterministic) or Step 2 (LLM verifier). */
 export interface VerificationVerdict {
   readonly passed: boolean
   readonly issues: readonly string[]
   readonly requiredFixes: readonly string[]
+  readonly aspects?: VerificationAspects
+  readonly findings?: readonly VerificationFinding[]
   readonly source?: 'deterministic' | 'ephemeral-agent' | 'subagent-caller' | 'skipped'
   readonly rawOutput?: string
   readonly checkResults?: readonly DeterministicCheckResult[]
@@ -76,6 +100,9 @@ export interface Config {
   verifierModel: Volatile<string | undefined>
   checkCommands: Volatile<string[]>
   checkTimeoutMs: Volatile<number>
+  blindToAssistantProse: Volatile<boolean>
+  reworkOnSeverity: Volatile<ReworkSeverityThreshold>
+  runChecksInParallel: Volatile<boolean>
 }
 
 /** Resolved plain-value snapshot of `@dsh-bunny/verifier` config. */
@@ -89,6 +116,9 @@ export interface ResolvedConfig {
   readonly verifierModel: string | undefined
   readonly checkCommands: readonly string[]
   readonly checkTimeoutMs: number
+  readonly blindToAssistantProse: boolean
+  readonly reworkOnSeverity: ReworkSeverityThreshold
+  readonly runChecksInParallel: boolean
 }
 
 /** Accepts either a Cordis `Volatile<T>` handle or a plain value `T`. */
@@ -111,6 +141,9 @@ export type ConfigInput =
     readonly verifierModel?: MaybeVolatile<string | undefined>
     readonly checkCommands?: MaybeVolatile<readonly string[]>
     readonly checkTimeoutMs?: MaybeVolatile<number>
+    readonly blindToAssistantProse?: MaybeVolatile<boolean>
+    readonly reworkOnSeverity?: MaybeVolatile<ReworkSeverityThreshold>
+    readonly runChecksInParallel?: MaybeVolatile<boolean>
   }
   | undefined
 
@@ -409,6 +442,11 @@ export interface DshLogger {
   warn(...args: unknown[]): void
   error(...args: unknown[]): void
   debug(...args: unknown[]): void
+}
+
+/** Minimal structural view of optional `@dsh-bunny/steward` service (`ctx.get('bunnySteward')`). */
+export interface DshBunnyStewardServiceLike {
+  wasSteeredInTurn?(sessionId: string, turn: number): boolean
 }
 
 /** Structural runtime view of a Cordis Context with DSH services mounted. */

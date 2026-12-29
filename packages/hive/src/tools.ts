@@ -11,6 +11,7 @@
  * @module @dsh-bunny/hive/tools
  */
 
+import { formatSeatModelId } from './synthesis.js'
 import type {
   ApprovalDecision,
   ApprovalTicket,
@@ -21,12 +22,114 @@ import type {
   JsonValue,
   SeatSpec,
   SplitWorkSeatInput,
+  ThinkIndependentlyResponse,
   ThinkPerspectiveInput,
   ToolDefinitionLike,
 } from './types.js'
 
 function renderJson(_args: unknown, value: JsonValue): ContentBlock[] {
   return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
+}
+
+function renderThinkIndependently(_args: unknown, value: JsonValue): ContentBlock[] {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return renderJson(_args, value)
+  }
+  const res = value as unknown as Partial<ThinkIndependentlyResponse>
+  const meta = res.synthesisMeta
+  const matrix = res.synthesisMatrix
+  const perspectives = Array.isArray(res.perspectives) ? res.perspectives : []
+  const lines: string[] = []
+
+  lines.push(`[Hive think-independently] Room "${res.roomName ?? ''}" (${res.roomId ?? ''})`)
+  if (typeof res.topic === 'string' && res.topic.length > 0) {
+    lines.push(`Topic: ${res.topic}`)
+  }
+
+  const totalSeats = meta?.totalSeats ?? perspectives.length
+  const completedSeats = meta?.completedSeats ?? 0
+  const taintedSeats = meta?.taintedSeats ?? 0
+  const distinctModels = Array.isArray(meta?.distinctModels)
+    ? meta.distinctModels
+    : Array.isArray(matrix?.modelDiversity)
+      ? matrix.modelDiversity
+      : []
+
+  const statusParts = [
+    `Seats: ${completedSeats}/${totalSeats} completed`,
+    ...(res.waited === false ? ['async (wait: false)'] : []),
+    ...(taintedSeats > 0 ? [`${taintedSeats} tainted`] : []),
+    ...(distinctModels.length > 0 ? [`Models (${distinctModels.length}): ${distinctModels.join(', ')}`] : []),
+  ]
+  lines.push(statusParts.join(' | '))
+
+  if (matrix) {
+    lines.push('')
+    lines.push('## Synthesis Matrix')
+    if (matrix.hasDivergentStances) {
+      lines.push('Status: DIVERGENT STANCES DETECTED — weigh all positions before deciding.')
+    } else if (matrix.consensusPoints.length > 0) {
+      lines.push('Status: CONSENSUS — seats are aligned.')
+    } else {
+      lines.push('Status: NO MULTI-SEAT CONSENSUS OR DIVERGENCE YET.')
+    }
+
+    if (matrix.consensusPoints.length > 0) {
+      lines.push('Consensus:')
+      for (const point of matrix.consensusPoints) {
+        lines.push(`  - ${point}`)
+      }
+    }
+
+    if (matrix.disagreementPoints.length > 0) {
+      lines.push('Disagreements:')
+      for (const disagreement of matrix.disagreementPoints) {
+        lines.push(`  - [${disagreement.dimension}]`)
+        for (const pos of disagreement.positions) {
+          const conf = pos.confidence === undefined ? '' : ` (confidence: ${String(pos.confidence)})`
+          lines.push(`      • ${pos.seatId}: ${pos.stance}${conf}`)
+        }
+      }
+    }
+
+    if (matrix.highConfidenceFindings.length > 0) {
+      lines.push('High-Confidence Findings:')
+      for (const finding of matrix.highConfidenceFindings) {
+        const evidenceSuffix = finding.keyEvidence.length > 0
+          ? ` | Evidence: ${finding.keyEvidence.join('; ')}`
+          : ''
+        lines.push(`  - ${finding.seatId} (confidence: ${String(finding.confidence)}): ${finding.stance}${evidenceSuffix}`)
+      }
+    }
+
+    if (matrix.combinedRisks.length > 0) {
+      lines.push('Combined Risks:')
+      for (const risk of matrix.combinedRisks) {
+        lines.push(`  - ${risk}`)
+      }
+    }
+  }
+
+  if (perspectives.length > 0) {
+    lines.push('')
+    lines.push('## Perspectives')
+    for (const p of perspectives) {
+      const modelLabel = formatSeatModelId(p.provider, p.model)
+      const tags = [
+        p.status,
+        ...(modelLabel ? [`model=${modelLabel}`] : []),
+        ...(p.tainted ? ['TAINTED'] : []),
+      ].join(', ')
+      const body = p.conclusion && p.conclusion.length > 0
+        ? p.conclusion
+        : p.diagnostic && p.diagnostic.length > 0
+          ? `[diagnostic] ${p.diagnostic}`
+          : '(no output)'
+      lines.push(`- ${p.seatId} [angle: ${p.angle}] (${tags}): ${body}`)
+    }
+  }
+
+  return [{ type: 'text', text: lines.join('\n') }]
 }
 
 function serializeTicket(ticket: ApprovalTicket): JsonObject {
@@ -50,15 +153,20 @@ function serializeSeat(seat: SeatSpec): JsonObject {
     seatId: seat.seatId,
     childSessionId: seat.childSessionId,
     subagentName: seat.subagentName,
+    ...(seat.provider === undefined ? {} : { provider: seat.provider }),
+    ...(seat.model === undefined ? {} : { model: seat.model }),
     status: seat.status,
     writeScopes: [...seat.writeScopes],
     approvalRequiredTools: [...seat.approvalRequiredTools],
+    ...(seat.allowUnsandboxedShell === undefined ? {} : { allowUnsandboxedShell: seat.allowUnsandboxedShell }),
     ...(seat.angle === undefined ? {} : { angle: seat.angle }),
     ...(seat.allowedTools === undefined ? {} : { allowedTools: [...seat.allowedTools] }),
     ...(seat.teamTaskId === undefined ? {} : { teamTaskId: seat.teamTaskId }),
     ...(seat.stopReason === undefined ? {} : { stopReason: seat.stopReason }),
     ...(seat.outputText === undefined ? {} : { outputText: seat.outputText }),
     ...(seat.diagnostic === undefined ? {} : { diagnostic: seat.diagnostic }),
+    ...(seat.tainted === undefined ? {} : { tainted: seat.tainted }),
+    ...(seat.taintSources === undefined ? {} : { taintSources: [...seat.taintSources] }),
   }
 }
 
@@ -87,10 +195,19 @@ function readStringArrayField(raw: unknown, fieldName: string): string[] | undef
   return raw
 }
 
+function readOptionalRouteField(raw: unknown, fieldName: string): string | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string') {
+    throw new Error(`"${fieldName}" must be a string when provided`)
+  }
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
 export function createHiveSplitWorkTool(service: BunnyHiveService): ToolDefinitionLike {
   return {
     name: 'hive_split_work',
-    description: 'Create a split-work Agent Hive room that spawns parallel child seats with disjoint write scopes, per-seat tool restrictions, sandbox writable roots, optional Agent Teams task tracking, and unified child approval relay.',
+    description: 'Create a split-work Agent Hive room that spawns parallel child seats with disjoint write scopes, per-seat tool restrictions, optional per-seat provider/model routing, sandbox writable roots, optional Agent Teams task tracking, and unified child approval relay.',
     host: 'independent',
     parameters: {
       type: 'object',
@@ -113,6 +230,14 @@ export function createHiveSplitWorkTool(service: BunnyHiveService): ToolDefiniti
                 type: 'string',
                 description: 'Task instructions delivered to this seat.',
               },
+              provider: {
+                type: 'string',
+                description: 'Optional LLM provider route override for this seat. Inherits the Lead agent provider when omitted.',
+              },
+              model: {
+                type: 'string',
+                description: 'Optional LLM model identifier override for this seat. Inherits the Lead agent model when omitted.',
+              },
               allowed_tools: {
                 type: 'array',
                 items: { type: 'string' },
@@ -127,6 +252,10 @@ export function createHiveSplitWorkTool(service: BunnyHiveService): ToolDefiniti
                 type: 'array',
                 items: { type: 'string' },
                 description: 'Optional tool names or wildcard patterns that require unified Lead/human approval via hive_seat_approve before executing.',
+              },
+              allow_unsandboxed_shell: {
+                type: 'boolean',
+                description: 'When true on a seat with write_scopes, permits shell tools (e.g. bash) and automatically routes them through the unified approval relay (default: false; shell tools are blocked on write-scoped seats).',
               },
             },
             required: ['seat_id', 'prompt'],
@@ -157,13 +286,18 @@ export function createHiveSplitWorkTool(service: BunnyHiveService): ToolDefiniti
                 seatId: { type: 'string' },
                 childSessionId: { type: 'string' },
                 subagentName: { type: 'string' },
+                provider: { type: 'string' },
+                model: { type: 'string' },
                 status: { type: 'string' },
                 writeScopes: { type: 'array', items: { type: 'string' } },
                 allowedTools: { type: 'array', items: { type: 'string' } },
+                allowUnsandboxedShell: { type: 'boolean' },
                 teamTaskId: { type: 'string' },
                 stopReason: { type: 'string' },
                 outputText: { type: 'string' },
                 diagnostic: { type: 'string' },
+                tainted: { type: 'boolean' },
+                taintSources: { type: 'array', items: { type: 'string' } },
               },
               required: ['seatId', 'childSessionId', 'subagentName', 'status', 'writeScopes'],
             },
@@ -199,6 +333,11 @@ export function createHiveSplitWorkTool(service: BunnyHiveService): ToolDefiniti
         if (typeof rec.prompt !== 'string' || rec.prompt.trim().length === 0) {
           throw new Error(`seats[${idx}].prompt must be a non-empty string`)
         }
+        if (rec.allow_unsandboxed_shell !== undefined && typeof rec.allow_unsandboxed_shell !== 'boolean') {
+          throw new Error(`seats[${idx}].allow_unsandboxed_shell must be a boolean when provided`)
+        }
+        const provider = readOptionalRouteField(rec.provider, `seats[${idx}].provider`)
+        const model = readOptionalRouteField(rec.model, `seats[${idx}].model`)
         const allowed_tools = readStringArrayField(rec.allowed_tools, `seats[${idx}].allowed_tools`)
         const write_scopes = readStringArrayField(rec.write_scopes, `seats[${idx}].write_scopes`)
         const approval_required_tools = readStringArrayField(
@@ -208,9 +347,12 @@ export function createHiveSplitWorkTool(service: BunnyHiveService): ToolDefiniti
         return {
           seat_id: rec.seat_id.trim(),
           prompt: rec.prompt,
+          ...(provider === undefined ? {} : { provider }),
+          ...(model === undefined ? {} : { model }),
           ...(allowed_tools === undefined ? {} : { allowed_tools }),
           ...(write_scopes === undefined ? {} : { write_scopes }),
           ...(approval_required_tools === undefined ? {} : { approval_required_tools }),
+          ...(rec.allow_unsandboxed_shell === undefined ? {} : { allow_unsandboxed_shell: rec.allow_unsandboxed_shell }),
         }
       })
 
@@ -234,13 +376,18 @@ export function createHiveSplitWorkTool(service: BunnyHiveService): ToolDefiniti
           seatId: seat.seatId,
           childSessionId: seat.childSessionId,
           subagentName: seat.subagentName,
+          ...(seat.provider === undefined ? {} : { provider: seat.provider }),
+          ...(seat.model === undefined ? {} : { model: seat.model }),
           status: seat.status,
           writeScopes: [...seat.writeScopes],
           ...(seat.allowedTools === undefined ? {} : { allowedTools: [...seat.allowedTools] }),
+          ...(seat.allowUnsandboxedShell === undefined ? {} : { allowUnsandboxedShell: seat.allowUnsandboxedShell }),
           ...(seat.teamTaskId === undefined ? {} : { teamTaskId: seat.teamTaskId }),
           ...(seat.stopReason === undefined ? {} : { stopReason: seat.stopReason }),
           ...(seat.outputText === undefined ? {} : { outputText: seat.outputText }),
           ...(seat.diagnostic === undefined ? {} : { diagnostic: seat.diagnostic }),
+          ...(seat.tainted === undefined ? {} : { tainted: seat.tainted }),
+          ...(seat.taintSources === undefined ? {} : { taintSources: [...seat.taintSources] }),
         })),
       }
     },
@@ -250,7 +397,7 @@ export function createHiveSplitWorkTool(service: BunnyHiveService): ToolDefiniti
 export function createHiveThinkIndependentlyTool(service: BunnyHiveService): ToolDefinitionLike {
   return {
     name: 'hive_think_independently',
-    description: 'Create a think-independently Agent Hive room that spawns isolated read-only seats with zero shared history and strict read-only tools to analyze a topic independently before Lead synthesis.',
+    description: 'Create a think-independently Agent Hive room that spawns isolated read-only seats with zero shared history, strict read-only tools, optional heterogeneous provider/model routing, and a structured consensus/disagreement synthesis matrix for Lead decision-making.',
     host: 'independent',
     parameters: {
       type: 'object',
@@ -280,6 +427,14 @@ export function createHiveThinkIndependentlyTool(service: BunnyHiveService): Too
               prompt: {
                 type: 'string',
                 description: 'Optional extra instructions specific to this perspective.',
+              },
+              provider: {
+                type: 'string',
+                description: 'Optional LLM provider route override for heterogeneous blind review. Inherits the Lead agent provider when omitted.',
+              },
+              model: {
+                type: 'string',
+                description: 'Optional LLM model identifier override for heterogeneous blind review. Inherits the Lead agent model when omitted.',
               },
             },
             required: ['seat_id', 'angle'],
@@ -313,18 +468,103 @@ export function createHiveThinkIndependentlyTool(service: BunnyHiveService): Too
                 angle: { type: 'string' },
                 childSessionId: { type: 'string' },
                 subagentName: { type: 'string' },
+                provider: { type: 'string' },
+                model: { type: 'string' },
                 status: { type: 'string' },
                 stopReason: { type: 'string' },
                 conclusion: { type: 'string' },
+                structured: {
+                  type: 'object',
+                  properties: {
+                    stance: { type: 'string' },
+                    confidence: { oneOf: [{ type: 'number' }, { type: 'string' }] },
+                    keyEvidence: { type: 'array', items: { type: 'string' } },
+                    risks: { type: 'array', items: { type: 'string' } },
+                  },
+                },
                 diagnostic: { type: 'string' },
+                tainted: { type: 'boolean' },
+                taintSources: { type: 'array', items: { type: 'string' } },
               },
               required: ['seatId', 'angle', 'childSessionId', 'subagentName', 'status'],
             },
           },
+          synthesisMeta: {
+            type: 'object',
+            properties: {
+              totalSeats: { type: 'integer' },
+              completedSeats: { type: 'integer' },
+              taintedSeats: { type: 'integer' },
+              distinctModels: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['totalSeats', 'completedSeats', 'taintedSeats', 'distinctModels'],
+          },
+          synthesisMatrix: {
+            type: 'object',
+            properties: {
+              consensusPoints: { type: 'array', items: { type: 'string' } },
+              disagreementPoints: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    dimension: { type: 'string' },
+                    positions: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          seatId: { type: 'string' },
+                          stance: { type: 'string' },
+                          confidence: { oneOf: [{ type: 'number' }, { type: 'string' }] },
+                        },
+                        required: ['seatId', 'stance'],
+                      },
+                    },
+                  },
+                  required: ['dimension', 'positions'],
+                },
+              },
+              highConfidenceFindings: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    seatId: { type: 'string' },
+                    stance: { type: 'string' },
+                    keyEvidence: { type: 'array', items: { type: 'string' } },
+                    confidence: { oneOf: [{ type: 'number' }, { type: 'string' }] },
+                  },
+                  required: ['seatId', 'stance', 'keyEvidence', 'confidence'],
+                },
+              },
+              combinedRisks: { type: 'array', items: { type: 'string' } },
+              modelDiversity: { type: 'array', items: { type: 'string' } },
+              hasDivergentStances: { type: 'boolean' },
+            },
+            required: [
+              'consensusPoints',
+              'disagreementPoints',
+              'highConfidenceFindings',
+              'combinedRisks',
+              'modelDiversity',
+              'hasDivergentStances',
+            ],
+          },
         },
-        required: ['roomId', 'roomName', 'topic', 'mode', 'waited', 'toolAllowlist', 'perspectives'],
+        required: [
+          'roomId',
+          'roomName',
+          'topic',
+          'mode',
+          'waited',
+          'toolAllowlist',
+          'perspectives',
+          'synthesisMeta',
+          'synthesisMatrix',
+        ],
       },
-      render: renderJson,
+      render: renderThinkIndependently,
     },
     async execute(args, exec): Promise<JsonObject> {
       if (!exec.agent) {
@@ -358,10 +598,14 @@ export function createHiveThinkIndependentlyTool(service: BunnyHiveService): Too
         if (rec.prompt !== undefined && typeof rec.prompt !== 'string') {
           throw new Error(`perspectives[${idx}].prompt must be a string when provided`)
         }
+        const provider = readOptionalRouteField(rec.provider, `perspectives[${idx}].provider`)
+        const model = readOptionalRouteField(rec.model, `perspectives[${idx}].model`)
         return {
           seat_id: rec.seat_id.trim(),
           angle: rec.angle.trim(),
           ...(rec.prompt === undefined ? {} : { prompt: rec.prompt }),
+          ...(provider === undefined ? {} : { provider }),
+          ...(model === undefined ? {} : { model }),
         }
       })
 
@@ -389,11 +633,51 @@ export function createHiveThinkIndependentlyTool(service: BunnyHiveService): Too
           angle: p.angle,
           childSessionId: p.childSessionId,
           subagentName: p.subagentName,
+          ...(p.provider === undefined ? {} : { provider: p.provider }),
+          ...(p.model === undefined ? {} : { model: p.model }),
           status: p.status,
           ...(p.stopReason === undefined ? {} : { stopReason: p.stopReason }),
           ...(p.conclusion === undefined ? {} : { conclusion: p.conclusion }),
+          ...(p.structured === undefined
+            ? {}
+            : {
+              structured: {
+                ...(p.structured.stance === undefined ? {} : { stance: p.structured.stance }),
+                ...(p.structured.confidence === undefined ? {} : { confidence: p.structured.confidence }),
+                ...(p.structured.keyEvidence === undefined ? {} : { keyEvidence: [...p.structured.keyEvidence] }),
+                ...(p.structured.risks === undefined ? {} : { risks: [...p.structured.risks] }),
+              },
+            }),
           ...(p.diagnostic === undefined ? {} : { diagnostic: p.diagnostic }),
+          ...(p.tainted === undefined ? {} : { tainted: p.tainted }),
+          ...(p.taintSources === undefined ? {} : { taintSources: [...p.taintSources] }),
         })),
+        synthesisMeta: {
+          totalSeats: res.synthesisMeta.totalSeats,
+          completedSeats: res.synthesisMeta.completedSeats,
+          taintedSeats: res.synthesisMeta.taintedSeats,
+          distinctModels: [...res.synthesisMeta.distinctModels],
+        },
+        synthesisMatrix: {
+          consensusPoints: [...res.synthesisMatrix.consensusPoints],
+          disagreementPoints: res.synthesisMatrix.disagreementPoints.map(point => ({
+            dimension: point.dimension,
+            positions: point.positions.map(pos => ({
+              seatId: pos.seatId,
+              stance: pos.stance,
+              ...(pos.confidence === undefined ? {} : { confidence: pos.confidence }),
+            })),
+          })),
+          highConfidenceFindings: res.synthesisMatrix.highConfidenceFindings.map(finding => ({
+            seatId: finding.seatId,
+            stance: finding.stance,
+            keyEvidence: [...finding.keyEvidence],
+            confidence: finding.confidence,
+          })),
+          combinedRisks: [...res.synthesisMatrix.combinedRisks],
+          modelDiversity: [...res.synthesisMatrix.modelDiversity],
+          hasDivergentStances: res.synthesisMatrix.hasDivergentStances,
+        },
       }
     },
   }

@@ -176,3 +176,182 @@ test('auto-captures evidence paths from successful write/edit/apply_patch/presen
 
   await harness.ctx.dispose()
 })
+
+test('P0-3: file mutations increment mutationRevision and invalidate passed verification even on already-listed paths; present does not invalidate', async () => {
+  const harness = createFullMockHarness()
+  const autoCapture = volatile(true)
+
+  harness.tools.register({
+    name: 'write',
+    description: 'Write a file',
+    parameters: { type: 'object', properties: { file_path: { type: 'string' } } },
+    output: {
+      schema: { type: 'object' },
+      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
+    },
+    async execute() {
+      return { ok: true }
+    },
+  })
+
+  harness.tools.register({
+    name: 'edit',
+    description: 'Edit a file',
+    parameters: { type: 'object', properties: { path: { type: 'string' } } },
+    output: {
+      schema: { type: 'object' },
+      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
+    },
+    async execute() {
+      return { ok: true }
+    },
+  })
+
+  harness.tools.register({
+    name: 'present',
+    description: 'Present deliverables to user',
+    parameters: { type: 'object', properties: { files: { type: 'array', items: { type: 'string' } } } },
+    output: {
+      schema: { type: 'object' },
+      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
+    },
+    async execute(args) {
+      return { files: args.files }
+    },
+  })
+
+  await apply(harness.ctx, { autoCaptureEvidence: autoCapture })
+
+  const agent = harness.agents.createMockAgent({ id: 'sess-p03' })
+  const signal = new AbortController().signal
+  const state = harness.ctx.bunnyState
+
+  // Before any verification, isVerificationCurrent is false
+  assert.equal(state.isVerificationCurrent(agent.session.id), false)
+
+  // Turn 1: write report.txt -> mutationRevision becomes 1
+  await harness.tools.executeTool({
+    callId: 'c1',
+    name: 'write',
+    arguments: { file_path: '/workspace/report.txt' },
+    agent,
+    signal,
+  })
+  await flushMicrotasks()
+
+  let ledger = state.getLedger(agent.session.id)
+  assert.equal(ledger?.mutationRevision, 1)
+  assert.equal(ledger?.verifiedAtRevision, -1)
+  assert.equal(ledger?.verificationStatus, 'unverified')
+  assert.deepEqual(ledger?.evidencePaths, ['/workspace/report.txt'])
+  assert.equal(state.isVerificationCurrent(agent.session.id), false)
+
+  // Verifier passes at revision 1 -> verifiedAtRevision === 1 === mutationRevision
+  await state.setVerificationStatus(agent.session.id, 'passed', 'All checks passed')
+  ledger = state.getLedger(agent.session.id)
+  assert.equal(ledger?.verificationStatus, 'passed')
+  assert.equal(ledger?.verificationDetails, 'All checks passed')
+  assert.equal(ledger?.verifiedAtRevision, 1)
+  assert.equal(state.isVerificationCurrent(agent.session.id), true)
+
+  // Calling `present` (tool) and emitting `deliverables/presented` captures evidence
+  // WITHOUT incrementing mutationRevision or invalidating 'passed' verification!
+  await harness.tools.executeTool({
+    callId: 'c2',
+    name: 'present',
+    arguments: { files: ['/workspace/report.txt', '/workspace/summary.md'] },
+    agent,
+    signal,
+  })
+  agent.session.append('deliverables/presented', {
+    turn: 1,
+    callId: 'c2',
+    files: [{ path: '/workspace/appendix.md' }],
+  })
+  await flushMicrotasks()
+
+  ledger = state.getLedger(agent.session.id)
+  assert.equal(ledger?.mutationRevision, 1)
+  assert.equal(ledger?.verifiedAtRevision, 1)
+  assert.equal(ledger?.verificationStatus, 'passed')
+  assert.equal(ledger?.verificationDetails, 'All checks passed')
+  assert.equal(state.isVerificationCurrent(agent.session.id), true)
+  assert.deepEqual(ledger?.evidencePaths, [
+    '/workspace/report.txt',
+    '/workspace/summary.md',
+    '/workspace/appendix.md',
+  ])
+
+  // Turn 2: re-editing ALREADY-LISTED /workspace/report.txt MUST increment mutationRevision
+  // to 2, reset verificationStatus to 'unverified', clear stale verificationDetails,
+  // and flip isVerificationCurrent to false!
+  await harness.tools.executeTool({
+    callId: 'c3',
+    name: 'edit',
+    arguments: { path: '/workspace/report.txt' },
+    agent,
+    signal,
+  })
+  await flushMicrotasks()
+
+  ledger = state.getLedger(agent.session.id)
+  assert.equal(ledger?.mutationRevision, 2)
+  assert.equal(ledger?.verifiedAtRevision, 1)
+  assert.equal(ledger?.verificationStatus, 'unverified')
+  assert.equal(ledger?.verificationDetails, undefined)
+  assert.equal(state.isVerificationCurrent(agent.session.id), false)
+
+  // Stale verifier completion race: passing verifiedRevision=1 when mutationRevision=2
+  // MUST NOT make isVerificationCurrent true!
+  await state.setVerificationStatus(agent.session.id, 'passed', 'Stale pass from rev 1', 1)
+  ledger = state.getLedger(agent.session.id)
+  assert.equal(ledger?.verificationStatus, 'passed')
+  assert.equal(ledger?.verifiedAtRevision, 1)
+  assert.equal(ledger?.mutationRevision, 2)
+  assert.equal(state.isVerificationCurrent(agent.session.id), false)
+
+  // Re-verifying at current revision 2 makes isVerificationCurrent true again
+  await state.setVerificationStatus(agent.session.id, 'passed', 'Fresh pass at rev 2')
+  ledger = state.getLedger(agent.session.id)
+  assert.equal(ledger?.verifiedAtRevision, 2)
+  assert.equal(state.isVerificationCurrent(agent.session.id), true)
+
+  // Marking failed preserves verifiedAtRevision and returns isVerificationCurrent=false
+  await state.setVerificationStatus(agent.session.id, 'failed', 'Regression found')
+  ledger = state.getLedger(agent.session.id)
+  assert.equal(ledger?.verificationStatus, 'failed')
+  assert.equal(ledger?.verifiedAtRevision, 2)
+  assert.equal(state.isVerificationCurrent(agent.session.id), false)
+
+  // Re-pass, then disable autoCaptureEvidence: file mutation STILL invalidates verification
+  // without appending new evidencePaths
+  await state.setVerificationStatus(agent.session.id, 'passed', 'Fixed')
+  assert.equal(state.isVerificationCurrent(agent.session.id), true)
+  autoCapture.set(false)
+  await harness.tools.executeTool({
+    callId: 'c4',
+    name: 'write',
+    arguments: { file_path: '/workspace/untracked.txt' },
+    agent,
+    signal,
+  })
+  await flushMicrotasks()
+
+  ledger = state.getLedger(agent.session.id)
+  assert.equal(ledger?.mutationRevision, 3)
+  assert.equal(ledger?.verificationStatus, 'unverified')
+  assert.equal(state.isVerificationCurrent(agent.session.id), false)
+  assert.equal(ledger?.evidencePaths.includes('/workspace/untracked.txt'), false)
+
+  // Direct recordMutation API increments revision and records optional paths
+  await state.setVerificationStatus(agent.session.id, 'passed', 'Verified rev 3')
+  assert.equal(state.isVerificationCurrent(agent.session.id), true)
+  const mutated = await state.recordMutation(agent.session.id, ['/workspace/direct.ts'])
+  assert.equal(mutated.mutationRevision, 4)
+  assert.equal(mutated.verificationStatus, 'unverified')
+  assert.equal(mutated.verificationDetails, undefined)
+  assert.equal(mutated.evidencePaths.includes('/workspace/direct.ts'), true)
+  assert.equal(state.isVerificationCurrent(agent.session.id), false)
+
+  await harness.ctx.dispose()
+})

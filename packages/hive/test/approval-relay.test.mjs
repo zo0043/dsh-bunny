@@ -40,8 +40,8 @@ async function waitFor(predicate, timeoutMs = 1500) {
   throw new Error('waitFor timed out')
 }
 
-async function setupHarness(hiveConfig = {}) {
-  const harness = createFullMockHarness()
+async function setupHarness(hiveConfig = {}, harnessOptions = {}) {
+  const harness = createFullMockHarness(harnessOptions)
   const bashExecutions = []
   let askShortCircuitHits = 0
 
@@ -510,6 +510,346 @@ describe('@dsh-bunny/hive — unified child approval relay', () => {
     assert.equal(bashExecutions.length, 0)
     assert.equal(childToolResult.isError, true)
     assert.equal(childToolResult.error.info?.code, 'MONOTONIC_SUDO_DENIED')
+
+    await harness.ctx.dispose()
+  })
+
+  it('P0-2: escalates wait:true approval_required_tools to Lead native ctx.approval.request without deadlocking (allowed-once & rejected)', async () => {
+    const { harness, lead, getAskShortCircuitHits } = await setupHarness({
+      approvalRelayTimeoutMs: 5_000,
+    })
+    const ac = new AbortController()
+    const httpPosts = []
+    harness.tools.register(makeTool('http_post', async (args) => {
+      httpPosts.push(args)
+      return { executed: true, url: args.url }
+    }))
+
+    const approvalRequests = []
+    let nextOutcome = 'allowed-once'
+    harness.ctx.provide('approval', {
+      effectivePolicy: () => 'ask',
+      async request(req) {
+        approvalRequests.push(req)
+        return nextOutcome
+      },
+    })
+
+    let childRes1
+    harness.subagents.setRunner(async (_spec, childAgent) => {
+      childRes1 = await harness.tools.executeTool({
+        callId: 'child-http-1',
+        name: 'http_post',
+        agent: childAgent,
+        signal: ac.signal,
+        arguments: { url: 'https://api.example.com/hook' },
+      })
+      return {
+        output: [{ type: 'text', text: childRes1.isError ? 'denied' : 'posted' }],
+        stopReason: 'completed',
+      }
+    })
+
+    // 1. Synchronous wait: true with approval.request -> 'allowed-once' resolves immediately with NO steer deadlock!
+    const allowRoomRes = await harness.tools.executeTool({
+      callId: 'split-wait-native-allow',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'webhook-push',
+        wait: true,
+        seats: [
+          {
+            seat_id: 'notifier',
+            prompt: 'Send webhook',
+            allowed_tools: ['http_post'],
+            approval_required_tools: ['http_post'],
+          },
+        ],
+      },
+    })
+
+    assert.equal(allowRoomRes.isError, false)
+    assert.equal(allowRoomRes.value.waited, true)
+    assert.equal(allowRoomRes.value.seats[0].outputText, 'posted')
+    assert.equal(childRes1.isError, false)
+    assert.equal(httpPosts.length, 1)
+    assert.equal(getAskShortCircuitHits(), 0)
+    // Native approval handled it directly — Lead was NOT steered!
+    assert.equal(lead.steeredMessages.length, 0)
+    assert.equal(approvalRequests.length, 1)
+    assert.equal(approvalRequests[0].agent, lead)
+    assert.equal(approvalRequests[0].toolName, 'http_post')
+    assert.match(approvalRequests[0].displayReason.en, /\[Hive Seat "notifier" in room "webhook-push"\]/)
+    assert.match(approvalRequests[0].displayReason.en, /http_post/)
+    assert.match(approvalRequests[0].displayReason.zh, /\[Hive 子席位 "notifier"/)
+    assert.ok(approvalRequests[0].signal instanceof AbortSignal)
+
+    const room1 = harness.ctx.bunnyHive.getRoom(allowRoomRes.value.roomId)
+    assert.equal(room1.pendingApprovals.length, 1)
+    assert.equal(room1.pendingApprovals[0].status, 'approved')
+    assert.equal(harness.ctx.bunnyHive.listPendingApprovals().length, 0)
+
+    // 2. Synchronous wait: true with approval.request -> 'rejected' denies cleanly without deadlock or steer!
+    nextOutcome = 'rejected'
+    const denyRoomRes = await harness.tools.executeTool({
+      callId: 'split-wait-native-deny',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'webhook-deny',
+        wait: true,
+        seats: [
+          {
+            seat_id: 'notifier',
+            prompt: 'Send webhook',
+            allowed_tools: ['http_post'],
+            approval_required_tools: ['http_post'],
+          },
+        ],
+      },
+    })
+
+    assert.equal(denyRoomRes.isError, false)
+    assert.equal(denyRoomRes.value.seats[0].outputText, 'denied')
+    assert.equal(childRes1.isError, true)
+    assert.equal(childRes1.error.info?.code, 'BUNNY_SEAT_APPROVAL_DENIED')
+    assert.equal(httpPosts.length, 1) // still 1, not executed on reject
+    assert.equal(lead.steeredMessages.length, 0)
+    assert.equal(approvalRequests.length, 2)
+
+    const room2 = harness.ctx.bunnyHive.getRoom(denyRoomRes.value.roomId)
+    assert.equal(room2.pendingApprovals[0].status, 'denied')
+
+    // 3. 'allowed-session' also maps to approved
+    nextOutcome = 'allowed-session'
+    const sessionAllowRes = await harness.tools.executeTool({
+      callId: 'split-wait-native-session',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'webhook-session',
+        wait: true,
+        seats: [
+          {
+            seat_id: 'notifier',
+            prompt: 'Send webhook',
+            allowed_tools: ['http_post'],
+            approval_required_tools: ['http_post'],
+          },
+        ],
+      },
+    })
+    assert.equal(sessionAllowRes.isError, false)
+    assert.equal(httpPosts.length, 2)
+    assert.equal(harness.ctx.bunnyHive.getRoom(sessionAllowRes.value.roomId).pendingApprovals[0].status, 'approved')
+
+    await harness.ctx.dispose()
+  })
+
+  it('P0-2: uses steer + hive_seat_approve when wait:false, policy is never, or approval.request throws', async () => {
+    const { harness, lead } = await setupHarness({
+      approvalRelayTimeoutMs: 5_000,
+    })
+    const ac = new AbortController()
+    const httpPosts = []
+    harness.tools.register(makeTool('http_post', async (args) => {
+      httpPosts.push(args)
+      return { executed: true, url: args.url }
+    }))
+
+    let policy = 'ask'
+    let shouldThrow = false
+    const approvalRequests = []
+    harness.ctx.provide('approval', {
+      effectivePolicy: () => policy,
+      async request(req) {
+        approvalRequests.push(req)
+        if (shouldThrow) {
+          throw new Error('approval.request() outside an open turn')
+        }
+        return 'allowed-once'
+      },
+    })
+
+    let childResult
+    harness.subagents.setRunner(async (_spec, childAgent) => {
+      childResult = await harness.tools.executeTool({
+        callId: `child-http-${childAgent.id}`,
+        name: 'http_post',
+        agent: childAgent,
+        signal: ac.signal,
+        arguments: { url: 'https://api.example.com/async' },
+      })
+      return {
+        output: [{ type: 'text', text: childResult.isError ? 'denied' : 'ok' }],
+        stopReason: 'completed',
+      }
+    })
+
+    // Case A: wait: false MUST NOT call native approval.request — uses steer + hive_seat_approve
+    const asyncRoomRes = await harness.tools.executeTool({
+      callId: 'split-async-wait-false',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'async-webhook',
+        wait: false,
+        seats: [
+          {
+            seat_id: 'bg-notifier',
+            prompt: 'Send async webhook',
+            allowed_tools: ['http_post'],
+            approval_required_tools: ['http_post'],
+          },
+        ],
+      },
+    })
+    assert.equal(asyncRoomRes.isError, false)
+    assert.equal(asyncRoomRes.value.waited, false)
+
+    const ticketA = await waitFor(() => harness.ctx.bunnyHive.listPendingApprovals()[0])
+    assert.equal(approvalRequests.length, 0)
+    assert.ok(lead.steeredMessages.length >= 1)
+    assert.match(lead.steeredMessages[0].content[0].text, new RegExp(ticketA.ticketId))
+
+    await harness.tools.executeTool({
+      callId: 'approve-async-a',
+      name: 'hive_seat_approve',
+      agent: lead,
+      signal: ac.signal,
+      arguments: { ticket_id: ticketA.ticketId, decision: 'allow-once' },
+    })
+    await waitFor(() => httpPosts.length === 1)
+
+    // Case B: wait: true when Lead effectivePolicy === 'never' falls back cleanly to steer + hive_seat_approve
+    policy = 'never'
+    const neverPromise = harness.tools.executeTool({
+      callId: 'split-wait-policy-never',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'never-fallback',
+        wait: true,
+        seats: [
+          {
+            seat_id: 'worker',
+            prompt: 'Send webhook',
+            allowed_tools: ['http_post'],
+            approval_required_tools: ['http_post'],
+          },
+        ],
+      },
+    })
+    const ticketB = await waitFor(() => harness.ctx.bunnyHive.listPendingApprovals()[0])
+    assert.equal(approvalRequests.length, 0)
+    await harness.tools.executeTool({
+      callId: 'approve-never-b',
+      name: 'hive_seat_approve',
+      agent: lead,
+      signal: ac.signal,
+      arguments: { ticket_id: ticketB.ticketId, decision: 'allow-once' },
+    })
+    const neverRes = await neverPromise
+    assert.equal(neverRes.isError, false)
+    assert.equal(httpPosts.length, 2)
+
+    // Case C: wait: true when approval.request throws (e.g. turn not open) falls back cleanly to steer + hive_seat_approve
+    policy = 'ask'
+    shouldThrow = true
+    const throwPromise = harness.tools.executeTool({
+      callId: 'split-wait-throw-fallback',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'throw-fallback',
+        wait: true,
+        seats: [
+          {
+            seat_id: 'worker',
+            prompt: 'Send webhook',
+            allowed_tools: ['http_post'],
+            approval_required_tools: ['http_post'],
+          },
+        ],
+      },
+    })
+    const ticketC = await waitFor(() => harness.ctx.bunnyHive.listPendingApprovals()[0])
+    assert.equal(approvalRequests.length, 1)
+    await harness.tools.executeTool({
+      callId: 'approve-throw-c',
+      name: 'hive_seat_approve',
+      agent: lead,
+      signal: ac.signal,
+      arguments: { ticket_id: ticketC.ticketId, decision: 'allow-once' },
+    })
+    const throwRes = await throwPromise
+    assert.equal(throwRes.isError, false)
+    assert.equal(httpPosts.length, 3)
+
+    await harness.ctx.dispose()
+  })
+
+  it('escalates child approval tickets via im.send fallback on DSH 0.3 when im.sendMarkdown is absent', async () => {
+    const { harness, lead, bashExecutions } = await setupHarness(
+      { escalateChildApprovalsToIm: true, approvalRelayTimeoutMs: 10_000 },
+      { dshVersion: '0.3' },
+    )
+    assert.equal(typeof harness.im.sendMarkdown, 'undefined', 'DSH 0.3 IM must omit sendMarkdown')
+    const ac = new AbortController()
+
+    let childToolResult
+    harness.subagents.setRunner(async (_spec, childAgent) => {
+      childToolResult = await harness.tools.executeTool({
+        callId: 'child-im-03-ask',
+        name: 'bash',
+        agent: childAgent,
+        signal: ac.signal,
+        arguments: { command: 'echo dsh03' },
+      })
+      return { output: [{ type: 'text', text: 'ok' }], stopReason: 'completed' }
+    })
+
+    const roomPromise = harness.tools.executeTool({
+      callId: 'split-im-03',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'im-03-escalate-room',
+        seats: [
+          {
+            seat_id: 'ops',
+            prompt: 'Run echo',
+            allowed_tools: ['bash'],
+            approval_required_tools: ['bash'],
+          },
+        ],
+      },
+    })
+
+    const ticket = await waitFor(() => harness.ctx.bunnyHive.listPendingApprovals()[0])
+    await waitFor(() => harness.im.sentMessages.length > 0)
+    assert.equal(harness.im.sentMessages.length, 1)
+    assert.match(String(harness.im.sentMessages[0].content), new RegExp(ticket.ticketId))
+
+    await harness.tools.executeTool({
+      callId: 'approve-im-03',
+      name: 'hive_seat_approve',
+      agent: lead,
+      signal: ac.signal,
+      arguments: { ticket_id: ticket.ticketId, decision: 'allow-once' },
+    })
+
+    await roomPromise
+    assert.equal(childToolResult.isError, false)
+    assert.equal(bashExecutions.length, 1)
 
     await harness.ctx.dispose()
   })

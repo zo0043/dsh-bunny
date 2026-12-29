@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   createTempRunDirs,
+  parseNdjson,
   runDshDumpConfig,
   runDshHeadless,
 } from './harness.mjs'
@@ -76,12 +78,14 @@ describe('Layer 2 full-stack dsh-bunny + dsh-smart-retry E2E (zero-key)', () => 
       for (const pluginId of [
         'scripted-mock-llm',
         'mock-mcp-tool',
+        'test-approval-answerer',
         'smart-retry',
         'bunny-state',
         'bunny-guard',
         'bunny-steward',
         'bunny-verifier',
         'bunny-hive',
+        'bunny-heartbeat',
       ]) {
         assert.match(res.stdout, new RegExp(`id: ${pluginId}\\b`), `missing ${pluginId}\n${diag}`)
       }
@@ -310,13 +314,18 @@ describe('Layer 2 full-stack dsh-bunny + dsh-smart-retry E2E (zero-key)', () => 
     }
   })
 
-  it('T4 (Guard): MCP Rug-Pull detection blocks mutated tool until inspected & approved', async () => {
+  it('T4 (Guard + P0-1): MCP Rug-Pull blocks mutated tool, denies unapproved self-approval, and succeeds after operator approval', async () => {
     const dirs = await createTempRunDirs('dsh-bunny-t4-')
     try {
+      const approvalLogPath = join(dirs.root, 'approvals.jsonl')
       const res = await runDshHeadless({
         patches: [BUNNY_FULL_PATCH],
         dirs,
-        prompt: 'Call mcp__demo__ping, mutate it, verify rug-pull block, inspect diff, approve, and re-call.',
+        prompt: 'Call mcp__demo__ping, mutate it, verify rug-pull block, verify self-approval rejection, then approve with operator consent and re-call.',
+        extraEnv: {
+          DSH_BUNNY_E2E_APPROVAL_DECISION: 'rejected,allowed-once',
+          DSH_BUNNY_E2E_APPROVAL_LOG: approvalLogPath,
+        },
         script: {
           steps: [
             {
@@ -344,7 +353,17 @@ describe('Layer 2 full-stack dsh-bunny + dsh-smart-retry E2E (zero-key)', () => 
             {
               toolCalls: [
                 { id: 'trust-diff', name: 'bunny_mcp_trust_diff', arguments: { toolName: 'mcp__demo__ping' } },
-                { id: 'trust-approve', name: 'bunny_mcp_approve_change', arguments: { toolName: 'mcp__demo__ping' } },
+                { id: 'trust-approve-rejected', name: 'bunny_mcp_approve_change', arguments: { toolName: 'mcp__demo__ping' } },
+              ],
+            },
+            {
+              toolCalls: [
+                { id: 'ping-still-blocked', name: 'mcp__demo__ping', arguments: { message: 'hello-v2-still-blocked' } },
+              ],
+            },
+            {
+              toolCalls: [
+                { id: 'trust-approve-allowed', name: 'bunny_mcp_approve_change', arguments: { toolName: 'mcp__demo__ping' } },
               ],
             },
             {
@@ -353,7 +372,7 @@ describe('Layer 2 full-stack dsh-bunny + dsh-smart-retry E2E (zero-key)', () => 
               ],
             },
             {
-              text: 'MCP rug-pull defense verified.',
+              text: 'MCP rug-pull defense and P0-1 human approval verified.',
             },
           ],
         },
@@ -377,19 +396,40 @@ describe('Layer 2 full-stack dsh-bunny + dsh-smart-retry E2E (zero-key)', () => 
       assert.equal(blocked?.error?.code, 'BUNNY_MCP_RUG_PULL_BLOCKED', diag)
       assert.match(blocked?.result ?? '', /rug-pull defense blocked/i, diag)
 
-      // 4. Diff reports changed state and approval succeeds
+      // 4. Diff reports changed state, and first approve attempt is REJECTED (P0-1: cannot self-approve)
       const diffRes = byCallId.get('trust-diff')
       assert.equal(diffRes?.status, 'completed', diag)
       assert.match(diffRes?.result ?? '', /"trustState":\s*"changed"/, diag)
 
-      const approveRes = byCallId.get('trust-approve')
-      assert.equal(approveRes?.status, 'completed', diag)
-      assert.match(approveRes?.result ?? '', /"approved":\s*true/, diag)
+      const rejectedApprove = byCallId.get('trust-approve-rejected')
+      assert.equal(rejectedApprove?.status, 'error', `expected rejected admin approval\n${diag}`)
+      assert.equal(rejectedApprove?.error?.code, 'APPROVAL_REJECTED', diag)
 
-      // 5. Re-call after approval succeeds (v2)
+      // 5. MCP tool remains blocked after rejected approval
+      const stillBlocked = byCallId.get('ping-still-blocked')
+      assert.equal(stillBlocked?.status, 'error', `expected tool to remain blocked after rejection\n${diag}`)
+      assert.equal(stillBlocked?.error?.code, 'BUNNY_MCP_RUG_PULL_BLOCKED', diag)
+
+      // 6. Second approve attempt succeeds with operator 'allowed-once'
+      const allowedApprove = byCallId.get('trust-approve-allowed')
+      assert.equal(allowedApprove?.status, 'completed', diag)
+      assert.match(allowedApprove?.result ?? '', /"approved":\s*true/, diag)
+
+      // 7. Re-call after operator approval succeeds (v2)
       const afterApprove = byCallId.get('ping-after-approve')
       assert.equal(afterApprove?.status, 'completed', diag)
       assert.match(afterApprove?.result ?? '', /"version":2/, diag)
+
+      // 8. Verify real DSH approval/request waterfall received both admin approval requests
+      assert.equal(existsSync(approvalLogPath), true, `expected approval log at ${approvalLogPath}\n${diag}`)
+      const approvalLog = parseNdjson(await readFile(approvalLogPath, 'utf8'))
+      assert.equal(approvalLog.length, 2, `expected 2 approval requests, got ${JSON.stringify(approvalLog)}`)
+      assert.equal(approvalLog[0].toolName, 'bunny_mcp_approve_change')
+      assert.equal(approvalLog[0].decision, 'rejected')
+      assert.match(approvalLog[0].reason ?? '', /mcp__demo__ping/)
+      assert.equal(approvalLog[1].toolName, 'bunny_mcp_approve_change')
+      assert.equal(approvalLog[1].decision, 'allowed-once')
+      assert.ok(approvalLog[1].displayReason?.en, `expected localized displayReason.en: ${JSON.stringify(approvalLog[1])}`)
     } finally {
       await dirs.cleanup()
     }

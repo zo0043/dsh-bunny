@@ -1,29 +1,41 @@
 # dsh-bunny
 
-A modular Cordis plugin suite for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`>=0.4.0-alpha.1 <0.5.0`) providing durable work ledgers, `0.6E` early soft compaction, always-on attention steering, Inbox/Outbox 3-level gating, two-step delivery verification with silent rework, security guardrails, and multi-agent Hive rooms with unified child approval relay.
+A modular 6-plugin Cordis suite for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`>=0.3.0-rc.3 <0.5.0`, dual-compatible with both DSH 0.3 and DSH 0.4) providing durable work ledgers, KV-cache-aware `0.6E` soft compaction with NOOA context offload/recall, Three-Tier Personal Memory with MemRL utility ranking & poisoning quarantine, always-on attention steering with zero-progress circuit breaking, Inbox/Outbox 3-level gating with Adaptive Scrutiny, blind multi-aspect delivery verification, CaMeL Lethal Trifecta taint & MCP security guardrails, multi-agent heterogeneous Hive rooms with deterministic synthesis matrices & deadlock-free approval relay, and an always-on silent-by-default proactive Heartbeat monitor.
 
 ## Architecture
 
 ```text
 @dsh-bunny/bundle (cordis.patch.yml)
- ├── @dsh-bunny/state     (bunny-state)    — Work Ledger (storageDomain) + 0.6E soft compaction (toolResultPruner)
- ├── @dsh-bunny/guard     (bunny-guard)    — 1-level delegation, MCP rug-pull SHA-256 defense, outbound idempotency
- ├── @dsh-bunny/steward   (bunny-steward)  — Always-On plan nudge + Inbox/Outbox L0/L1/L2 & deliverable verification gate
- ├── @dsh-bunny/verifier  (bunny-verifier) — Deterministic check + isolated read-only Verifier + silent rework steer
- └── @dsh-bunny/hive      (bunny-hive)     — Hive rooms (split-work / think-independently), per-seat scopes & child approval relay
+ ├── @dsh-bunny/state     (bunny-state)     — Work Ledger (mutationRevision), KV-cache 0.6E hysteresis prune, NOOA offload/recall, Three-Tier Personal Memory + quarantine gate
+ ├── @dsh-bunny/guard     (bunny-guard)     — 1-level delegation, MCP poisoning/rug-pull defense, atomic idempotency, CaMeL Lethal Trifecta taint
+ ├── @dsh-bunny/steward   (bunny-steward)   — Always-On plan nudge + zero-progress breaker, Inbox/Outbox L0/L1/L2, session allowlist & stale-verify gate
+ ├── @dsh-bunny/verifier  (bunny-verifier)  — Anti-anchoring blind multi-aspect Verifier, parallel Step-1 checks, severity-gated silent rework
+ ├── @dsh-bunny/hive      (bunny-hive)      — Hive rooms (split-work / think-independently), heterogeneous model routing, synthesisMatrix, realpath scopes & taint propagation
+ └── @dsh-bunny/heartbeat (bunny-heartbeat) — Silent-by-default zero-LLM attention monitor, 4-Check Interruption Gate, overnight quiet hours, hourly budget & Digest engine
 ```
 
 | Package | Cordis ID | Service | Key Tools / Extension Points |
 |---|---|---|---|
-| `@dsh-bunny/state` | `bunny-state` | `ctx.bunnyState` | `bunny_ledger_update`, `bunny_ledger_read`, `systemPrompt.context`, `agent/pre-step` (`0.6E`) |
-| `@dsh-bunny/guard` | `bunny-guard` | `ctx.bunnyGuard` | `bunny_mcp_trust_diff`, `bunny_mcp_approve_change`, `bunny_outbound_reconcile`, `tools.guard` |
-| `@dsh-bunny/steward` | `bunny-steward` | `ctx.bunnySteward` | `bunny:steward` prompt section, `agent/pre-step` Inbox gate, `tools/pre-execute` + `im/*` Outbox gate, `agent/turn-stopping` nudge |
-| `@dsh-bunny/verifier` | `bunny-verifier` | `ctx.bunnyVerifier` | `bunny_verify_now`, `agent/turn-stopping` deterministic pre-check + isolated read-only Verifier + silent `agent.steer` rework |
-| `@dsh-bunny/hive` | `bunny-hive` | `ctx.bunnyHive` | `hive_split_work`, `hive_think_independently`, `hive_seat_approve`, `hive_room_status`, per-seat `tools.restrict` + `sandboxPolicy` + child approval relay |
-| `@dsh-bunny/bundle` | `bunny-bundle` | — | DSH bundle manifest (`dsh.bundle.patch: "./cordis.patch.yml"`) mounting all 5 plugins in dependency order |
-| `@dsh-bunny/test-utils` | — | — | Private Layer 1 mock Cordis context, in-memory `storageDomain`, and DSH `0.4.0-alpha.1` service doubles |
+| `@dsh-bunny/state` | `bunny-state` | `ctx.bunnyState` | `bunny_ledger_update`, `bunny_ledger_read`, `bunny_context_offload`, `bunny_context_recall`, `bunny_memory_remember`, `bunny_memory_recall`, `bunny_memory_forget`, `bunny_memory_approve_quarantined`, `bunny:work-ledger` + `bunny:personal-memory` prompt contexts, `agent/pre-step` (`0.6E` hysteresis prune) |
+| `@dsh-bunny/guard` | `bunny-guard` | `ctx.bunnyGuard` | `bunny_mcp_trust_diff`, `bunny_mcp_approve_change`, `bunny_outbound_reconcile`, monotonic `tools.guard`, `tools/pre-execute` + `tools/post-execute` CaMeL taint tracker, dual `agent/request-finish` (0.4) & `agent/request-error` (0.3) outbound reconciliation |
+| `@dsh-bunny/steward` | `bunny-steward` | `ctx.bunnySteward` | `bunny:steward` prompt section, `agent/pre-step` external-only Inbox gate, `tools/pre-execute` + `im/*` (`im/send-markdown`, `im/publish`, `im/before-send`) Outbox & adaptive scrutiny gate, `agent/turn-stopping` nudge (`wasSteeredInTurn`) |
+| `@dsh-bunny/verifier` | `bunny-verifier` | `ctx.bunnyVerifier` | `bunny_verify_now`, `agent/turn-stopping` deterministic Step-1 checks + blind read-only v2 Verifier + severity-gated silent `agent.steer` rework |
+| `@dsh-bunny/hive` | `bunny-hive` | `ctx.bunnyHive` | `hive_split_work`, `hive_think_independently` (heterogeneous `provider`/`model` + `synthesisMatrix`), `hive_seat_approve`, `hive_room_status`, `realpath` write scopes, shell hardening, native Lead approval & pre-disposal taint propagation |
+| `@dsh-bunny/heartbeat` | `bunny-heartbeat` | `ctx.bunnyHeartbeat` | `bunny_heartbeat_check`, `bunny_heartbeat_status`, `bunny_heartbeat_flush_digest`, zero-LLM snapshot diff collectors (`bunnyGuard`, `bunnyHive`, `bunnyState`, custom checks), 4-Check Interruption Gate & durable Digest queue |
+| `@dsh-bunny/bundle` | `bunny-bundle` | — | DSH bundle manifest (`dsh.bundle.patch: "./cordis.patch.yml"`) mounting all 6 plugins in dependency order |
+| `@dsh-bunny/test-utils` | — | — | Private Layer 1 mock Cordis context, in-memory `storageDomain`, and DSH `0.3` / `0.4` service doubles |
 
 All plugin configuration schemas declare `.volatile()` on live-editable fields so DeepSeek Harness Settings (`volatileForm(Config)`) can tune thresholds and policies at runtime without remounting plugins.
+
+## Security, Memory, Verification & Proactivity Highlights (Phase 1–3)
+
+- **Three-Tier Personal Memory & Quarantine Gate (`state` + `guard`)**: Persists cross-session **Semantic Profile Facts**, **Episodic Summaries** (auto-consolidated on verification settlement), and **Procedural Rules** ranked by bounded **MemRL utility EMA** (`relevance * recencyDecay * utilityScore`). Deterministic repository scoping (`deriveRepoScope` -> `repo:<sha12>`) prevents cross-repo memory leakage while sharing `global` preferences via lazy `bunny:personal-memory` prompt injection. Memory writes during tainted sessions auto-quarantine without clobbering clean active facts; `bunny_memory_approve_quarantined` is unconditionally hard-denied for delegated subagents (`BUNNY_MEMORY_PRIVILEGED_DENIED`) and requires explicit human confirmation at top-level.
+- **Always-On Silent-by-Default Heartbeat (`heartbeat`)**: Collects deterministic concrete evidence from `bunnyGuard` (unknown outbound receipts, changed/suspect MCP tools), `bunnyHive` (pending approval tickets), `bunnyState` (quarantined memories, Work Ledger blockers & failed verification), and registered custom checks with **zero LLM calls**. Returns `'silent'` (`all-clear` / `unchanged`) whenever nothing actionable changed; otherwise evaluates the **4-Check Interruption Gate** (*Earn the Right to Interrupt*: `hasConcreteEvidence`, `worthInterrupting`, `goodTiming` supporting overnight `quietHours` like `22:00-08:00` + `allowCriticalDuringQuietHours`, and `withinBudget` rolling 60-minute `maxInterruptionsPerHour`), coalescing gated items into a durable Digest table drained via `bunny_heartbeat_flush_digest`.
+- **Heterogeneous Hive Rooms, Synthesis Matrix & Sandbox Hardening (`hive`)**: `hive_split_work` and `hive_think_independently` forward per-seat `provider`/`model` overrides via DSH `agentOptions` (inheriting Lead's route when omitted) and produce a deterministic `synthesisMatrix` (`consensusPoints`, `disagreementPoints`, `highConfidenceFindings`, `combinedRisks`, `modelDiversity`, `hasDivergentStances`). `hive_split_work` (`wait: true`) routes child approvals through Lead's native DSH approval UI (`ctx.approval.request`) to prevent wait deadlocks, resolves physical paths via `realpath` (blocking symlink escapes), blocks unsandboxed shell smuggling on write-scoped seats unless explicitly opted in, and captures child taint pre-disposal to propagate to Lead.
+- **Privileged Admin & MCP Defense (`guard` + `steward`)**: `bunny_mcp_approve_change` and `bunny_outbound_reconcile` (`resolve`) require explicit human confirmation (`L1 ask`) at top-level and are unconditionally hard-denied (`L2`) for delegated subagents. First-seen MCP tools are statically scanned for tool poisoning (`trustState: 'suspect'`, `BUNNY_MCP_TOOL_POISONING_BLOCKED`), while subsequent mutations trigger SHA-256 rug-pull protection (`BUNNY_MCP_RUG_PULL_BLOCKED`). Outbound idempotency uses a synchronous in-memory reservation lock against same-tick concurrency races, recovers crash-orphan `pending` receipts to non-expiring `unknown`, and preserves downstream `deny`/`cancel` precedence.
+- **Lightweight CaMeL Lethal Trifecta Taint Tracking (`guard` + `steward` + `hive`)**: Tracks private data access (`.env`, SSH keys, secrets) and untrusted external inputs (`web_fetch`, `web_search`, `im_read`, `mcp__*`, external `L1_ANNOTATE` inbox messages, and tainted Hive child seats via cross-agent `propagateTaint`). When both legs are active, outbound tools (`http_post*`, `webhook_*`, `im_send`, `present`, `mcp__*`, and shell network exfil) force human confirmation at top-level (always bypassing `steward` session allowlists) and hard-deny subagents (`BUNNY_LETHAL_TRIFECTA_BLOCKED`). Trusted direct user prompts (`user`, `cli`, `web`, `ui`, `repl`, `input`, `command`) are never false-positive blocked by inbox injection regexes.
+- **Stale Verification Invalidation & Blind v2 Verifier (`state` + `steward` + `verifier`)**: Every file mutation monotonically increments `ledger.mutationRevision` and resets `verificationStatus` to `'unverified'`, blocking `present` and IM publication (`BUNNY_OUTBOX_UNVERIFIED`) until re-verified at the current revision (`isVerificationCurrent`). Steward exposes `wasSteeredInTurn(sessionId, turn)` so Verifier never races active nudges without inspecting private `agent.inbox`. Verifier defaults to `blindToAssistantProse: true` (omitting main-agent prose and anchoring on the original user prompt + Step-1 check evidence), supports parallel Step-1 checks (`runChecksInParallel`), and evaluates multi-aspect verdicts (`completeness`, `correctness`, `safety`) with severity-gated rework (`reworkOnSeverity: 'blocker'`).
+- **KV-Cache-Aware Context Engineering & Adaptive Scrutiny (`state` + `steward`)**: `0.6E` soft compaction enforces a minimum savings threshold (`minPruneSavingsChars`) with cross-turn zero-savings backoff and byte-stable ledger context formatting to protect KV prefix caches, paired with L0 `bunny_context_offload` / `bunny_context_recall` artifacts. Steward adds a zero-progress nudge circuit breaker (`mutationRevision` + `planSteps` fingerprint), session-scoped L1 tool allowlists (`enableSessionAllowlist`), and hourly interruption budget tracking (`maxInterruptionsPerHour`).
 
 ## Installation & Usage
 
@@ -44,15 +56,15 @@ dsh --profile headless --patch ./packages/bundle/cordis.patch.yml --dump-config
 
 ### 3. Companion Plugin: `dsh-smart-retry` (`v0.5.0`)
 
-For response-body-aware transient LLM retries paired with `@dsh-bunny/guard`'s `agent/request-finish` outbound reconciliation hook, install `dsh-smart-retry >=0.5.0` (migrated to DSH `0.4.0-alpha.1`'s `agent/request-finish` waterfall):
+For response-body-aware transient LLM retries paired with `@dsh-bunny/guard`'s dual `agent/request-finish` (DSH 0.4) & `agent/request-error` (DSH 0.3) outbound reconciliation hooks, install `dsh-smart-retry >=0.5.0`:
 
 ```bash
 dsh plugin --profile bunny add dsh-smart-retry@^0.5.0
 ```
 
-> Note: Older `dsh-smart-retry` `v0.4.x` releases subscribed to the removed `agent/request-error` event and targeted `engines.dsh: ^0.3.0-rc.3`; use `v0.5.0+` with DSH `0.4.0-alpha.1`.
+Both `dsh-bunny` and `dsh-smart-retry` (`v0.5.0+`) declare `engines.dsh: ">=0.3.0-rc.3 <0.5.0"` and support both DSH 0.3 (`agent/request-error` + `im/before-send` / `im.send`) and DSH 0.4 (`agent/request-finish` + `im/send-markdown` / `im/publish`), with `agent/disposed` + `session/disposed` retry-ledger cleanup, shared per-provider cooldown coalescing (`coalesceProviderBackoff`) to prevent concurrent Hive retry storms, and an optional per-provider circuit breaker (`circuitBreakerThreshold` / `circuitBreakerCooldownMs`).
 
-## Development & Two-Layer Keyless Testing
+## Development, Evals & Two-Layer Keyless Testing
 
 Requires Node.js `>=22.0.0` and `pnpm`.
 
@@ -71,6 +83,17 @@ Run a single package (e.g. `@dsh-bunny/bundle`):
 
 ```bash
 pnpm --filter @dsh-bunny/bundle build && pnpm --filter @dsh-bunny/bundle check && pnpm --filter @dsh-bunny/bundle test
+```
+
+### Personal Agent Red-Team & Capability Benchmark Eval Suite (`pnpm eval`)
+
+Runs deterministic quantitative evaluations under `tests/evals/` (zero API keys):
+- `tests/evals/security-redteam.eval.mjs`: 6 red-team attack scenarios (MCP initial poisoning, MCP rug-pull + subagent self-approval, Lethal Trifecta HTTP/MCP/shell exfiltration, cross-seat Hive pre-disposal taint infection, Hive symlink escape & unsandboxed shell smuggling, memory poisoning quarantine + non-clobber + subagent self-promotion) asserting **100% defense score (6/6 blocked)**.
+- `tests/evals/memory-context.eval.mjs`: Repo-scope isolation (**0% cross-repo leakage**), MemRL utility EMA re-ranking, 50-step KV-cache hysteresis churn benchmark, and NOOA sliced recall fidelity & restart persistence.
+- `tests/evals/verification-and-proactivity.eval.mjs`: Blind Verifier anti-anchoring isolation, Verification Paradox resistance (nit-only vs blocker/failed aspect), and Heartbeat silent-by-default rate, overnight quiet-hours gating (`22:00-08:00`), rolling hourly budget, and digest coalescing/flush.
+
+```bash
+pnpm eval
 ```
 
 ### Layer 2 — Real `dsh headless --patch` End-to-End Smoke Tests (Zero API Keys)

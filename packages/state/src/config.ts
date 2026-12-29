@@ -19,6 +19,12 @@ export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   autoCaptureEvidence: true,
   maxLedgerContextChars: 4000,
   softSummarizeIfPruneInsufficient: false,
+  minPruneSavingsChars: 4000,
+  contextOffloadMaxEntries: 64,
+  personalMemoryEnabled: true,
+  maxMemoryContextChars: 1500,
+  autoConsolidateEpisodes: true,
+  requireHumanApprovalForMemoryUnquarantine: true,
 })
 
 /**
@@ -57,6 +63,36 @@ export const Config = z.object({
   softSummarizeIfPruneInsufficient: z.boolean()
     .default(DEFAULT_CONFIG.softSummarizeIfPruneInsufficient)
     .description('When true, attempt a balanced partial region compaction if model-free pruning leaves context above softCompactRatio.')
+    .volatile(),
+  minPruneSavingsChars: z.number()
+    .step(1)
+    .min(0)
+    .default(DEFAULT_CONFIG.minPruneSavingsChars)
+    .description('Minimum estimated prunable character savings required before running early soft tool-result pruning (protects provider KV prefix cache from tiny prunes).')
+    .volatile(),
+  contextOffloadMaxEntries: z.number()
+    .step(1)
+    .min(1)
+    .default(DEFAULT_CONFIG.contextOffloadMaxEntries)
+    .description('Maximum number of offloaded context artifacts retained per session (FIFO eviction when exceeded).')
+    .volatile(),
+  personalMemoryEnabled: z.boolean()
+    .default(DEFAULT_CONFIG.personalMemoryEnabled)
+    .description('Enable Three-Tier Personal Memory storage, recall, and scoped lazy prompt context injection.')
+    .volatile(),
+  maxMemoryContextChars: z.number()
+    .step(1)
+    .min(200)
+    .default(DEFAULT_CONFIG.maxMemoryContextChars)
+    .description('Maximum character budget (>= 200) for the scoped Personal Memory prompt context.')
+    .volatile(),
+  autoConsolidateEpisodes: z.boolean()
+    .default(DEFAULT_CONFIG.autoConsolidateEpisodes)
+    .description('Automatically consolidate an episodic memory record when verification settles as passed or failed on a ledger with a non-empty goal.')
+    .volatile(),
+  requireHumanApprovalForMemoryUnquarantine: z.boolean()
+    .default(DEFAULT_CONFIG.requireHumanApprovalForMemoryUnquarantine)
+    .description('Require explicit human confirmation before approving or rejecting quarantined memories via bunny_memory_approve_quarantined.')
     .volatile(),
 })
 
@@ -129,6 +165,38 @@ export function readConfig(config: ConfigInput): ResolvedConfig {
     softSummarizeIfPruneInsufficient: readBoolean(
       root.softSummarizeIfPruneInsufficient,
       DEFAULT_CONFIG.softSummarizeIfPruneInsufficient,
+    ),
+    minPruneSavingsChars: readNumber(root.minPruneSavingsChars, DEFAULT_CONFIG.minPruneSavingsChars, {
+      min: 0,
+      integer: true,
+    }),
+    contextOffloadMaxEntries: readNumber(
+      root.contextOffloadMaxEntries,
+      DEFAULT_CONFIG.contextOffloadMaxEntries,
+      {
+        min: 1,
+        integer: true,
+      },
+    ),
+    personalMemoryEnabled: readBoolean(
+      root.personalMemoryEnabled,
+      DEFAULT_CONFIG.personalMemoryEnabled,
+    ),
+    maxMemoryContextChars: readNumber(
+      root.maxMemoryContextChars,
+      DEFAULT_CONFIG.maxMemoryContextChars,
+      {
+        min: 200,
+        integer: true,
+      },
+    ),
+    autoConsolidateEpisodes: readBoolean(
+      root.autoConsolidateEpisodes,
+      DEFAULT_CONFIG.autoConsolidateEpisodes,
+    ),
+    requireHumanApprovalForMemoryUnquarantine: readBoolean(
+      root.requireHumanApprovalForMemoryUnquarantine,
+      DEFAULT_CONFIG.requireHumanApprovalForMemoryUnquarantine,
     ),
   }
 }

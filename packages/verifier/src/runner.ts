@@ -177,6 +177,88 @@ export function extractFinalAssistantText(session: DshSession | undefined): stri
   return ''
 }
 
+const INTERNAL_USER_MESSAGE_SOURCES = new Set<string>([
+  'bunny-verifier',
+  'bunny-steward',
+  'bunny-state',
+  'system',
+  'compaction',
+  'summary',
+])
+
+function extractUserMessagePayload(
+  raw: Record<string, unknown> | undefined,
+): { text: string; sourceKind: string | undefined } | undefined {
+  if (!raw) return undefined
+  const nested = raw.message
+  const candidate = nested !== null && typeof nested === 'object' && !Array.isArray(nested)
+    ? (nested as Record<string, unknown>)
+    : raw
+
+  const content = candidate.content
+  let text = ''
+  if (Array.isArray(content)) {
+    text = extractTextFromBlocks(content as readonly DshContentBlock[])
+  } else if (typeof content === 'string') {
+    text = content.trim()
+  }
+  if (text.length === 0) return undefined
+
+  const source = candidate.source
+  const sourceKind = source !== null && typeof source === 'object'
+    ? (typeof (source as { kind?: unknown }).kind === 'string'
+        ? (source as { kind: string }).kind
+        : undefined)
+    : undefined
+
+  return { text, sourceKind }
+}
+
+/**
+ * Extract the original ground-truth user prompt from a session so blind
+ * verification can anchor against the user's actual request instead of the
+ * Lead agent's self-assertion prose.
+ *
+ * Prefers the earliest non-empty `user/message` whose `source.kind` is not an
+ * internal steering/system source (`bunny-verifier`, `bunny-steward`, etc.),
+ * falling back to the earliest non-empty user message if all are internal.
+ */
+export function extractInitialUserPrompt(session: DshSession | undefined): string {
+  if (!session) return ''
+
+  let fallbackText = ''
+
+  const events = session.ownEvents?.()
+  if (events && events.length > 0) {
+    for (const ev of events) {
+      if (ev?.type !== 'user/message') continue
+      const parsed = extractUserMessagePayload(ev.data)
+      if (!parsed) continue
+      if (fallbackText.length === 0) fallbackText = parsed.text
+      if (!parsed.sourceKind || !INTERNAL_USER_MESSAGE_SOURCES.has(parsed.sourceKind)) {
+        return parsed.text
+      }
+    }
+    if (fallbackText.length > 0) return fallbackText
+  }
+
+  const messages = session.deriveMessages?.()
+  if (messages && messages.length > 0) {
+    for (const msg of messages) {
+      if (msg?.role !== 'user') continue
+      const parsed = extractUserMessagePayload(msg as unknown as Record<string, unknown>)
+      if (!parsed) continue
+      if (fallbackText.length === 0) fallbackText = parsed.text
+      if (!parsed.sourceKind || !INTERNAL_USER_MESSAGE_SOURCES.has(parsed.sourceKind)) {
+        return parsed.text
+      }
+    }
+    if (fallbackText.length > 0) return fallbackText
+  }
+
+  return ''
+}
+
 function buildVerifierAgentOptions(parent: DshAgent, config: ResolvedConfig): DshAgentOptions {
   const parentSelection = parent.model?.current?.()
   const provider = config.verifierProvider ?? parentSelection?.provider ?? parent.options?.provider

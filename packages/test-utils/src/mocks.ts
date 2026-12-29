@@ -43,6 +43,7 @@ import type {
   ContentBlock,
   CreateAgentOptions,
   CreateTeamTaskRequest,
+  ImBeforeSendOutgoing,
   ImPublishContext,
   ImReceiptRecord,
   ImSendMarkdownContext,
@@ -61,6 +62,10 @@ import type {
   PromptPresentation,
   PromptSection,
   PruneResult,
+  RequestErrorAction,
+  RequestErrorPayload,
+  RequestFinishAction,
+  RequestFinishPayload,
   SandboxExecutionPolicy,
   SandboxMode,
   SandboxPolicyRequest,
@@ -1880,13 +1885,131 @@ export interface FullMockHarness {
   readonly agentTeams: MockAgentTeamsService
 }
 
+export interface FullMockHarnessOptions {
+  /** Simulated DeepSeek Harness major/minor API profile (default `'0.4'`). */
+  readonly dshVersion?: '0.3' | '0.4'
+}
+
 /**
- * Create a pre-wired MockContext with all standard DSH 0.4.0 mock services
+ * Create a DSH 0.3 (`>=0.3.0-rc.3`) mock IM service:
+ * - Exposes `send(chatKey, content, options)` (NO `sendMarkdown` method)
+ * - Dispatches the `im/before-send` waterfall with a mutable `ImBeforeSendOutgoing` draft
+ * - Returns `{ status: 'failed', dropped: true, error }` if a listener sets `draft.drop`
+ * - Returns `{ status: 'confirmed', messageIds }` otherwise
+ */
+export function createMockImDsh03(ctx?: MockContext): MockImService {
+  const sentMessages: MockImService['sentMessages'] = []
+  const receipts = new Map<string, ImReceiptRecord>()
+
+  return {
+    sentMessages,
+    receipts,
+
+    setReceipt(operationId: string, receipt: ImReceiptRecord): void {
+      receipts.set(operationId, receipt)
+    },
+
+    getReceipt(operationId: string): ImReceiptRecord | undefined {
+      return receipts.get(operationId)
+    },
+
+    async send(chatKey, content, options): Promise<ImSendResult> {
+      const draft: ImBeforeSendOutgoing = {
+        chat: chatKey,
+        options: {
+          ...(options?.session === undefined ? {} : { session: options.session }),
+          ...(options?.operationId === undefined ? {} : { operationId: options.operationId }),
+        },
+        original: content,
+        content,
+      }
+      if (ctx) {
+        await ctx.waterfall('im/before-send', draft, async () => {})
+      }
+      if (draft.drop) {
+        return {
+          status: 'failed',
+          dropped: true,
+          error: `The publication was dropped before dispatch; no message was sent: ${draft.drop}`,
+        }
+      }
+      const msgId = `im-msg-${randomUUID().slice(0, 8)}`
+      sentMessages.push({
+        chatKey,
+        content: draft.content,
+        session: options?.session,
+        operationId: options?.operationId,
+      })
+      if (options?.operationId) {
+        receipts.set(options.operationId, {
+          operationId: options.operationId,
+          status: 'confirmed',
+          chatKey,
+          messageIds: [msgId],
+          updatedAt: Date.now(),
+        })
+      }
+      return { status: 'confirmed', messageIds: [msgId] }
+    },
+  }
+}
+
+/**
+ * Dispatch a DSH 0.4 `agent/request-finish` waterfall on `ctx`.
+ */
+export async function emitRequestFinish(
+  ctx: MockContext,
+  payload: RequestFinishPayload | (Partial<RequestFinishPayload> & {
+    readonly agent: Agent
+    readonly turn: number
+    readonly reason: RequestFinishPayload['reason']
+  }),
+  finalHandler: () => Promise<RequestFinishAction> = async () => undefined,
+): Promise<RequestFinishAction> {
+  const normalized: RequestFinishPayload = {
+    agent: payload.agent,
+    turn: payload.turn,
+    step: payload.step ?? 1,
+    attemptId: payload.attemptId ?? `att-${randomUUID().slice(0, 8)}`,
+    config: payload.config ?? { provider: 'mock', model: 'mock' },
+    reason: payload.reason,
+    ...(payload.usage === undefined ? {} : { usage: payload.usage }),
+    startTime: payload.startTime ?? Date.now(),
+    endTime: payload.endTime ?? Date.now(),
+    retryPolicy: payload.retryPolicy,
+    signal: payload.signal ?? new AbortController().signal,
+  }
+  return await ctx.waterfall('agent/request-finish', normalized, finalHandler)
+}
+
+/**
+ * Dispatch a DSH 0.3 (`>=0.3.0-rc.3`) `agent/request-error` waterfall on `ctx`.
+ */
+export async function emitRequestError(
+  ctx: MockContext,
+  payload: RequestErrorPayload,
+  finalHandler: () => Promise<RequestErrorAction> = async () => undefined,
+): Promise<RequestErrorAction> {
+  const normalized: RequestErrorPayload = {
+    agent: payload.agent,
+    turn: payload.turn,
+    step: payload.step,
+    ...(payload.provider === undefined ? {} : { provider: payload.provider }),
+    ...(payload.failure === undefined ? {} : { failure: payload.failure }),
+    ...(payload.error === undefined ? {} : { error: payload.error }),
+    ...(payload.retryPolicy === undefined ? {} : { retryPolicy: payload.retryPolicy }),
+    signal: payload.signal ?? new AbortController().signal,
+  }
+  return await ctx.waterfall('agent/request-error', normalized, finalHandler)
+}
+
+/**
+ * Create a pre-wired MockContext with all standard DSH 0.3 / 0.4 mock services
  * mounted (`storageDomain`, `tools`, `systemPrompt`, `tokenMeter`, `llm`,
  * `toolResultPruner`, `compaction`, `sessions`, `agents`, `subagents`,
  * `sandboxPolicy`, `workspaceChanges`, `im`, `agentTeams`).
  */
-export function createFullMockHarness(): FullMockHarness {
+export function createFullMockHarness(options: FullMockHarnessOptions = {}): FullMockHarness {
   const ctx = createMockContext()
   const storageDomain = createInMemoryDomainFacility(ctx)
   const tools = createMockToolsService(ctx)
@@ -1900,7 +2023,7 @@ export function createFullMockHarness(): FullMockHarness {
   const subagents = createMockSubagents(ctx, agents)
   const sandboxPolicy = createMockSandboxPolicy()
   const workspaceChanges = createMockWorkspaceChanges()
-  const im = createMockIm(ctx)
+  const im = options.dshVersion === '0.3' ? createMockImDsh03(ctx) : createMockIm(ctx)
   const agentTeams = createMockAgentTeams()
 
   ctx.provide('storageDomain', storageDomain)

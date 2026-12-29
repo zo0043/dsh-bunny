@@ -1,6 +1,6 @@
 /**
  * `@dsh-bunny/test-utils` — Layer 1 mock Cordis context, in-memory storageDomain,
- * helpers, and DSH 0.4.0-alpha.1 service test doubles.
+ * helpers, and DSH 0.3 / 0.4 service test doubles.
  *
  * @module @dsh-bunny/test-utils
  */

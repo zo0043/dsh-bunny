@@ -106,6 +106,11 @@ export function buildKeylessEnv(opts) {
     'http_proxy',
     'https_proxy',
     'all_proxy',
+    'DSH_BUNNY_E2E_APPROVAL_DECISION',
+    'DSH_BUNNY_E2E_APPROVAL_LOG',
+    'DSH_BUNNY_E2E_MCP_INITIAL_DESC',
+    'DSH_BUNNY_E2E_MCP_INITIAL_EXTRA_PARAM',
+    'DSH_BUNNY_E2E_MCP_MUTATE_AFTER_CALLS',
   ]) {
     delete env[key]
   }

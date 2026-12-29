@@ -10,6 +10,7 @@ import type {
   Config as BunnyVerifierConfig,
   ConfigInput,
   ResolvedConfig,
+  ReworkSeverityThreshold,
   VerifierIsolation,
   VerifierMode,
 } from './types.js'
@@ -28,10 +29,14 @@ export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   verifierModel: undefined,
   checkCommands: Object.freeze([]),
   checkTimeoutMs: 30_000,
+  blindToAssistantProse: true,
+  reworkOnSeverity: 'blocker',
+  runChecksInParallel: false,
 })
 
 const VALID_MODES = new Set<VerifierMode>(['always', 'on-workspace-changes', 'manual'])
 const VALID_ISOLATIONS = new Set<VerifierIsolation>(['ephemeral-agent', 'subagent-caller'])
+const VALID_REWORK_SEVERITIES = new Set<ReworkSeverityThreshold>(['blocker', 'warning'])
 
 /**
  * Schemastery schema for `@dsh-bunny/verifier`.
@@ -78,6 +83,18 @@ export const Config = z.object({
     .min(1000)
     .default(DEFAULT_CONFIG.checkTimeoutMs)
     .description('Timeout in milliseconds for each Step-1 deterministic check command.')
+    .volatile(),
+  blindToAssistantProse: z.boolean()
+    .default(DEFAULT_CONFIG.blindToAssistantProse)
+    .description('Omit the Lead agent\'s last assistant reply prose from the Verifier prompt and anchor on the original user prompt instead to prevent confirmation bias.')
+    .volatile(),
+  reworkOnSeverity: z.union(['blocker', 'warning'] as const)
+    .default(DEFAULT_CONFIG.reworkOnSeverity)
+    .description('Minimum finding severity that triggers silent rework when structured findings are returned.')
+    .volatile(),
+  runChecksInParallel: z.boolean()
+    .default(DEFAULT_CONFIG.runChecksInParallel)
+    .description('Run Step-1 deterministic checkCommands concurrently via Promise.all instead of sequentially.')
     .volatile(),
 })
 
@@ -158,6 +175,13 @@ function readIsolation(raw: unknown): VerifierIsolation {
     : DEFAULT_CONFIG.isolation
 }
 
+function readReworkSeverity(raw: unknown): ReworkSeverityThreshold {
+  const val = unwrapValue<unknown>(raw)
+  return typeof val === 'string' && VALID_REWORK_SEVERITIES.has(val as ReworkSeverityThreshold)
+    ? (val as ReworkSeverityThreshold)
+    : DEFAULT_CONFIG.reworkOnSeverity
+}
+
 /**
  * Resolve a live snapshot of `@dsh-bunny/verifier` configuration.
  *
@@ -189,5 +213,14 @@ export function readConfig(config: ConfigInput): ResolvedConfig {
     checkTimeoutMs: readInteger(root.checkTimeoutMs, DEFAULT_CONFIG.checkTimeoutMs, {
       min: 1000,
     }),
+    blindToAssistantProse: readBoolean(
+      root.blindToAssistantProse,
+      DEFAULT_CONFIG.blindToAssistantProse,
+    ),
+    reworkOnSeverity: readReworkSeverity(root.reworkOnSeverity),
+    runChecksInParallel: readBoolean(
+      root.runChecksInParallel,
+      DEFAULT_CONFIG.runChecksInParallel,
+    ),
   }
 }

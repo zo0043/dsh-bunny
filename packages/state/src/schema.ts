@@ -7,6 +7,8 @@
 
 import { z as zod } from 'zod'
 import type {
+  ContextArtifact,
+  ContextArtifactHandle,
   DshDomainSpec,
   DshDomainTableSpec,
   PlanStepStatus,
@@ -17,8 +19,14 @@ import type {
   WorkLedgerPlanStep,
 } from './types.js'
 
-/** Name of the persisted `storageDomain` owned by `@dsh-bunny/state`. */
+/** Name of the persisted `storageDomain` owned by `@dsh-bunny/state` for Work Ledgers. */
 export const WORK_LEDGER_DOMAIN_NAME = 'bunny_work_ledger'
+
+/** Name of the persisted `storageDomain` owned by `@dsh-bunny/state` for offloaded context artifacts. */
+export const CONTEXT_ARTIFACTS_DOMAIN_NAME = 'bunny_context_artifacts'
+
+/** Default maximum number of artifact index entries rendered in `formatWorkLedgerContext`. */
+export const DEFAULT_MAX_ARTIFACT_INDEX_ENTRIES = 16
 
 /** Zod schema for a single Work Ledger plan step. */
 export const PlanStepStatusSchema = zod.enum(['pending', 'in_progress', 'done', 'blocked'])
@@ -43,6 +51,8 @@ export const WorkLedgerSchema = zod.object({
   evidencePaths: zod.array(zod.string()).default([]),
   verificationStatus: VerificationStatusSchema.default('unverified'),
   verificationDetails: zod.string().optional(),
+  mutationRevision: zod.number().int().nonnegative().default(0),
+  verifiedAtRevision: zod.number().int().min(-1).default(-1),
   notes: zod.string().default(''),
   updatedAt: zod.number(),
 })
@@ -75,6 +85,45 @@ export const BUNNY_WORK_LEDGER_DOMAIN_SPEC: WorkLedgerDomainSpec = {
   },
 }
 
+/** Zod schema validating each persisted offloaded context artifact in `tables.artifacts`. */
+export const ContextArtifactSchema = zod.object({
+  artifactId: zod.string().min(1),
+  sessionId: zod.string().min(1),
+  title: zod.string().min(1),
+  summary: zod.string().default(''),
+  content: zod.string(),
+  charsStored: zod.number().int().nonnegative(),
+  tags: zod.array(zod.string()).default([]),
+  createdAt: zod.number(),
+})
+
+/** Table spec typing for `bunny_context_artifacts.tables.artifacts`. */
+export interface ContextArtifactsDomainSpec extends DshDomainSpec {
+  readonly name: typeof CONTEXT_ARTIFACTS_DOMAIN_NAME
+  readonly version: 1
+  readonly layout: 'per-record'
+  readonly invalidRecords: 'backup-and-skip'
+  readonly tables: {
+    readonly artifacts: DshDomainTableSpec<string, ContextArtifact>
+  }
+}
+
+/**
+ * Separate backward-compatible StorageDomain for model-driven context offload
+ * artifacts (`bunny_context_offload` / `bunny_context_recall`).
+ */
+export const BUNNY_CONTEXT_ARTIFACTS_DOMAIN_SPEC: ContextArtifactsDomainSpec = {
+  name: CONTEXT_ARTIFACTS_DOMAIN_NAME,
+  version: 1,
+  layout: 'per-record',
+  invalidRecords: 'backup-and-skip',
+  tables: {
+    artifacts: {
+      valueSchema: ContextArtifactSchema,
+    },
+  },
+}
+
 /** Create an empty baseline ledger object for a new session. */
 export function createEmptyWorkLedger(now = Date.now()): WorkLedger {
   return {
@@ -84,6 +133,8 @@ export function createEmptyWorkLedger(now = Date.now()): WorkLedger {
     blockers: [],
     evidencePaths: [],
     verificationStatus: 'unverified',
+    mutationRevision: 0,
+    verifiedAtRevision: -1,
     notes: '',
     updatedAt: now,
   }
@@ -197,9 +248,23 @@ export function mergeWorkLedger(
     ? dedupeStrings(patch.replaceEvidencePaths === true ? patch.evidencePaths : [...base.evidencePaths, ...patch.evidencePaths])
     : [...base.evidencePaths]
   const verificationStatus: VerificationStatus = patch.verificationStatus ?? base.verificationStatus
-  const verificationDetails = patch.verificationDetails !== undefined
-    ? patch.verificationDetails.trim()
-    : base.verificationDetails
+  const verificationDetails = patch.clearVerificationDetails === true
+    ? undefined
+    : patch.verificationDetails !== undefined
+      ? patch.verificationDetails.trim()
+      : base.verificationDetails
+  const mutationRevision =
+    patch.mutationRevision !== undefined
+    && Number.isInteger(patch.mutationRevision)
+    && patch.mutationRevision >= 0
+      ? patch.mutationRevision
+      : (Number.isInteger(base.mutationRevision) && base.mutationRevision >= 0 ? base.mutationRevision : 0)
+  const verifiedAtRevision =
+    patch.verifiedAtRevision !== undefined
+    && Number.isInteger(patch.verifiedAtRevision)
+    && patch.verifiedAtRevision >= -1
+      ? patch.verifiedAtRevision
+      : (Number.isInteger(base.verifiedAtRevision) && base.verifiedAtRevision >= -1 ? base.verifiedAtRevision : -1)
   const notes = patch.notes !== undefined ? patch.notes.trim() : base.notes
   const updatedAt = patch.updatedAt !== undefined && Number.isFinite(patch.updatedAt)
     ? patch.updatedAt
@@ -215,6 +280,8 @@ export function mergeWorkLedger(
     ...(verificationDetails !== undefined && verificationDetails.length > 0
       ? { verificationDetails }
       : {}),
+    mutationRevision,
+    verifiedAtRevision,
     notes,
     updatedAt,
   }
@@ -252,11 +319,21 @@ export function truncateSafely(text: string, maxChars: number): string {
 /**
  * Format a deterministic, concise Work Ledger + context pressure snapshot for
  * `systemPrompt.context` and `bunny_ledger_read`.
+ *
+ * Designed for provider KV-cache stability: when the ledger and offloaded
+ * artifacts have not changed and context pressure is below `softCompactRatio`,
+ * fluctuating live token ratios are omitted so the rendered block stays
+ * byte-identical across consecutive steps.
  */
 export function formatWorkLedgerContext(
   ledger: WorkLedger | undefined,
   pressure: PressureSnapshot | undefined,
-  options: { readonly maxChars: number; readonly softCompactRatio?: number },
+  options: {
+    readonly maxChars: number
+    readonly softCompactRatio?: number
+    readonly artifacts?: readonly Pick<ContextArtifactHandle, 'artifactId' | 'title'>[]
+    readonly maxArtifactIndexEntries?: number
+  },
 ): string {
   const lines: string[] = []
   const hasLedgerContent = ledger !== undefined && (
@@ -270,14 +347,16 @@ export function formatWorkLedgerContext(
     || ledger.notes.length > 0
   )
 
+  const artifacts = options.artifacts ?? []
+  const hasArtifacts = artifacts.length > 0
+
   const threshold = options.softCompactRatio ?? 0.6
   const showPressureNotice = pressure !== undefined && (
-    hasLedgerContent
-    || pressure.ratio >= threshold
+    pressure.ratio >= threshold
     || pressure.softPrunedAtStep !== undefined
   )
 
-  if (!hasLedgerContent && !showPressureNotice) {
+  if (!hasLedgerContent && !hasArtifacts && !showPressureNotice) {
     return ''
   }
 
@@ -324,18 +403,43 @@ export function formatWorkLedgerContext(
     }
   }
 
+  if (hasArtifacts) {
+    const maxEntries =
+      options.maxArtifactIndexEntries !== undefined
+      && Number.isInteger(options.maxArtifactIndexEntries)
+      && options.maxArtifactIndexEntries > 0
+        ? options.maxArtifactIndexEntries
+        : DEFAULT_MAX_ARTIFACT_INDEX_ENTRIES
+    const visible = artifacts.length > maxEntries
+      ? artifacts.slice(artifacts.length - maxEntries)
+      : artifacts
+    const hidden = artifacts.length - visible.length
+
+    lines.push('- Offloaded Artifacts (use `bunny_context_recall`):')
+    for (const art of visible) {
+      lines.push(`  - ${art.artifactId}: ${art.title}`)
+    }
+    if (hidden > 0) {
+      lines.push(`  - ... (+${hidden} earlier offloaded artifacts)`)
+    }
+  }
+
   if (showPressureNotice && pressure !== undefined) {
-    const pct = (pressure.ratio * 100).toFixed(1)
     const thresholdPct = (threshold * 100).toFixed(0)
-    const prunedInfo = pressure.softPrunedAtStep !== undefined
-      ? `; soft-pruned at step ${pressure.softPrunedAtStep}`
-      : ''
-    lines.push(
-      `- Context Pressure: ${pct}% (${pressure.totalTokens}/${pressure.effectiveWindow} effective tokens, window ${pressure.contextWindow}, soft threshold ${thresholdPct}%${prunedInfo})`,
-    )
     if (pressure.ratio >= threshold) {
+      const pct = (pressure.ratio * 100).toFixed(1)
+      const prunedInfo = pressure.softPrunedAtStep !== undefined
+        ? `; soft-pruned at step ${pressure.softPrunedAtStep}`
+        : ''
       lines.push(
-        '- Compaction Notice: Context pressure reached the early soft-compaction threshold. Keep critical progress in the Work Ledger via `bunny_ledger_update` and keep tool outputs concise.',
+        `- Context Pressure: ${pct}% (${pressure.totalTokens}/${pressure.effectiveWindow} effective tokens, window ${pressure.contextWindow}, soft threshold ${thresholdPct}%${prunedInfo})`,
+      )
+      lines.push(
+        '- Compaction Notice: Context pressure reached the early soft-compaction threshold. Keep critical progress in the Work Ledger via `bunny_ledger_update`, offload bulky raw text via `bunny_context_offload`, and keep tool outputs concise.',
+      )
+    } else if (pressure.softPrunedAtStep !== undefined) {
+      lines.push(
+        `- Context Pressure: below soft threshold (${thresholdPct}%); soft-pruned at step ${pressure.softPrunedAtStep}`,
       )
     }
   }

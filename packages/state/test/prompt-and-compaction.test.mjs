@@ -294,3 +294,143 @@ test('0.6E compaction handles reservedCompletionTokens, missing contextWindow/pr
 
   await harness.ctx.dispose()
 })
+
+test('P1-3: KV-cache byte-stability below softCompactRatio, minPruneSavingsChars savings gate, and cross-turn zero-savings backoff', async () => {
+  const harness = createFullMockHarness()
+  const minSavings = volatile(4000)
+
+  await apply(harness.ctx, {
+    softCompactRatio: 0.6,
+    softCooldownSteps: 2,
+    minPruneSavingsChars: minSavings,
+  })
+
+  const agent = harness.agents.createMockAgent({ id: 'sess-kv-cache' })
+  const state = harness.ctx.bunnyState
+  harness.llm.setDefaultContextWindow(100_000, 0)
+
+  await state.upsertLedger(agent.session.id, {
+    goal: 'Maintain KV cache prefix stability',
+    planSteps: [{ id: 's1', title: 'Audit compaction', status: 'in_progress', required: true }],
+  })
+
+  // 1. KV-cache byte-stability: across fluctuating ratios below softCompactRatio (0.15 -> 0.34 -> 0.59),
+  //    formatLedgerContext MUST remain byte-identical (no fluctuating live ratio digits)!
+  harness.tokenMeter.setTotalTokens(15_000, agent.session.id)
+  await dispatchPreStep(harness.ctx, agent, { turn: 1, step: 1 })
+  const ctxAt15 = state.formatLedgerContext(agent.session.id)
+  assert.doesNotMatch(ctxAt15, /Context Pressure/)
+
+  harness.tokenMeter.setTotalTokens(34_200, agent.session.id)
+  await dispatchPreStep(harness.ctx, agent, { turn: 1, step: 2 })
+  const ctxAt34 = state.formatLedgerContext(agent.session.id)
+  assert.equal(ctxAt34, ctxAt15, 'ledger context must be byte-identical at 15% vs 34.2%')
+
+  harness.tokenMeter.setTotalTokens(59_400, agent.session.id)
+  await dispatchPreStep(harness.ctx, agent, { turn: 1, step: 3 })
+  const ctxAt59 = state.formatLedgerContext(agent.session.id)
+  assert.equal(ctxAt59, ctxAt15, 'ledger context must be byte-identical at 15% vs 59.4%')
+
+  // 2. minPruneSavingsChars savings gate:
+  //    Append a tool/result of 5000 chars. Mock toolResultPruner (threshold=4000, head=1000, tail=1000)
+  //    would prune it to ~2015 chars -> estimated savings ~2985 chars < minPruneSavingsChars (4000).
+  //    Even though ratio is 0.65 >= 0.60, pruneSession MUST be skipped!
+  agent.session.append('user/message', createUserMessage('inspect logs'))
+  agent.session.append('tool/result', {
+    message: {
+      id: 'tr-small',
+      role: 'tool',
+      toolCallId: 'tc-small',
+      content: [{ type: 'text', text: 'a'.repeat(5000) }],
+      source: { kind: 'tool' },
+    },
+  })
+
+  harness.toolResultPruner.setPruneHandler(() => ({
+    pruned: [{ originalSeq: 2, replacementSeq: 3, callId: 'tc-small', charsBefore: 5000, charsAfter: 2015 }],
+    charsRemoved: 2985,
+  }))
+  harness.tokenMeter.setTotalTokens(65_000, agent.session.id)
+  await dispatchPreStep(harness.ctx, agent, { turn: 1, step: 4 })
+  assert.equal(harness.toolResultPruner.calls.length, 0, 'tiny estimated savings < 4000 must skip pruneSession')
+
+  // Pressure notice IS shown when ratio >= 0.60
+  const ctxAt65 = state.formatLedgerContext(agent.session.id)
+  assert.match(ctxAt65, /Context Pressure: 65\.0%/)
+  assert.match(ctxAt65, /Compaction Notice/)
+
+  // Now append a huge tool/result (10,000 chars -> estimated savings ~7985 >= 4000).
+  // Next pre-step MUST invoke pruneSession!
+  agent.session.append('tool/result', {
+    message: {
+      id: 'tr-huge',
+      role: 'tool',
+      toolCallId: 'tc-huge',
+      content: [{ type: 'text', text: 'b'.repeat(10_000) }],
+      source: { kind: 'tool' },
+    },
+  })
+  harness.toolResultPruner.setPruneHandler((session) => {
+    harness.tokenMeter.setTotalTokens(42_000, session.id)
+    return {
+      pruned: [{ originalSeq: 3, replacementSeq: 4, callId: 'tc-huge', charsBefore: 10_000, charsAfter: 2015 }],
+      charsRemoved: 7985,
+    }
+  })
+
+  await dispatchPreStep(harness.ctx, agent, { turn: 1, step: 5 })
+  assert.equal(harness.toolResultPruner.calls.length, 1, 'estimated savings >= 4000 must trigger pruneSession')
+  assert.equal(state.getPressure(agent.session.id)?.softPrunedAtStep, 5)
+
+  // After pruning lowered ratio below 0.60, subsequent sub-threshold ratio changes (0.42 -> 0.51)
+  // MUST remain byte-identical without fluctuating live percentages!
+  const ctxPostPrune42 = state.formatLedgerContext(agent.session.id)
+  assert.match(ctxPostPrune42, /soft-pruned at step 5/)
+  assert.doesNotMatch(ctxPostPrune42, /42\.0%/)
+
+  harness.tokenMeter.setTotalTokens(51_300, agent.session.id)
+  await dispatchPreStep(harness.ctx, agent, { turn: 1, step: 6 })
+  const ctxPostPrune51 = state.formatLedgerContext(agent.session.id)
+  assert.equal(ctxPostPrune51, ctxPostPrune42, 'post-prune sub-threshold context must stay byte-identical')
+
+  // 3. Cross-turn zero-savings backoff:
+  //    Lower minPruneSavingsChars to 0 so pruneSession runs and returns charsRemoved: 0.
+  minSavings.set(0)
+  harness.toolResultPruner.setPruneHandler(() => ({ pruned: [], charsRemoved: 0 }))
+  harness.tokenMeter.setTotalTokens(68_000, agent.session.id)
+
+  // Turn 1, step 8 (cooldown expired: 8 - 5 = 3 >= 2) -> runs and gets charsRemoved === 0
+  await dispatchPreStep(harness.ctx, agent, { turn: 1, step: 8 })
+  assert.equal(harness.toolResultPruner.calls.length, 2)
+
+  // Turn 1, step 12 (cooldown expired again, same surface length) -> MUST back off!
+  await dispatchPreStep(harness.ctx, agent, { turn: 1, step: 12 })
+  assert.equal(harness.toolResultPruner.calls.length, 2, 'zero-savings backoff must hold within turn')
+
+  // Turn 2, step 1 (NEW TURN, same surface length!) -> MUST STILL back off across turns!
+  await dispatchPreStep(harness.ctx, agent, { turn: 2, step: 1 })
+  assert.equal(harness.toolResultPruner.calls.length, 2, 'zero-savings backoff must persist across new turns')
+
+  // Append a new surface node so surface.nodes.length > zeroSavingsSurfaceLength -> backoff lifts!
+  agent.session.append('tool/result', {
+    message: {
+      id: 'tr-new',
+      role: 'tool',
+      toolCallId: 'tc-new',
+      content: [{ type: 'text', text: 'c'.repeat(9000) }],
+      source: { kind: 'tool' },
+    },
+  })
+  harness.toolResultPruner.setPruneHandler((session) => {
+    harness.tokenMeter.setTotalTokens(45_000, session.id)
+    return {
+      pruned: [{ originalSeq: 4, replacementSeq: 5, callId: 'tc-new', charsBefore: 9000, charsAfter: 2015 }],
+      charsRemoved: 6985,
+    }
+  })
+
+  await dispatchPreStep(harness.ctx, agent, { turn: 2, step: 2 })
+  assert.equal(harness.toolResultPruner.calls.length, 3, 'backoff must lift once new surface nodes arrive')
+
+  await harness.ctx.dispose()
+})

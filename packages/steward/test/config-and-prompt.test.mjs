@@ -20,7 +20,7 @@ test('plugin exports metadata, volatile Schemastery Config (volatileForm parity)
   assert.equal(name, 'bunny-steward')
   assert.deepEqual([...inject], ['systemPrompt', 'tools', 'bunnyState'])
 
-  // Verify every one of the 6 fields carries meta.volatile === true (DSH volatileForm contract)
+  // Verify every one of the 8 fields carries meta.volatile === true (DSH volatileForm contract)
   const expectedFields = [
     'alwaysOn',
     'maxAutoNudgesPerTurn',
@@ -28,6 +28,8 @@ test('plugin exports metadata, volatile Schemastery Config (volatileForm parity)
     'outboxDefaultLevel',
     'outboxToolOverrides',
     'requireVerificationBeforeOutboxDeliverable',
+    'enableSessionAllowlist',
+    'maxInterruptionsPerHour',
   ]
   assert.equal(Config.type, 'object')
   assert.deepEqual(Object.keys(Config.dict ?? {}), expectedFields)
@@ -39,7 +41,7 @@ test('plugin exports metadata, volatile Schemastery Config (volatileForm parity)
     )
   }
 
-  // Schemastery Config({}) yields per-field Volatile handles with RFC 3.3 defaults
+  // Schemastery Config({}) yields per-field Volatile handles with RFC 3.3 + P1-5 defaults
   const parsed = Config({})
   assert.equal(typeof parsed.alwaysOn.get, 'function')
   assert.equal(parsed.alwaysOn.get(), true)
@@ -48,6 +50,8 @@ test('plugin exports metadata, volatile Schemastery Config (volatileForm parity)
   assert.equal(parsed.outboxDefaultLevel.get(), 'L1')
   assert.deepEqual(parsed.outboxToolOverrides.get(), {})
   assert.equal(parsed.requireVerificationBeforeOutboxDeliverable.get(), true)
+  assert.equal(parsed.enableSessionAllowlist.get(), true)
+  assert.equal(parsed.maxInterruptionsPerHour.get(), 20)
 
   // readConfig unwraps Schemastery volatile handles, plain objects, test-utils volatile(), and undefined
   assert.deepEqual(readConfig(parsed), DEFAULT_CONFIG)
@@ -60,6 +64,8 @@ test('plugin exports metadata, volatile Schemastery Config (volatileForm parity)
       outboxDefaultLevel: 'L2',
       outboxToolOverrides: { 'webhook_*': 'L2', read: 'L0', invalid: 'L9' },
       requireVerificationBeforeOutboxDeliverable: false,
+      enableSessionAllowlist: false,
+      maxInterruptionsPerHour: 0,
     }),
     {
       alwaysOn: false,
@@ -68,35 +74,46 @@ test('plugin exports metadata, volatile Schemastery Config (volatileForm parity)
       outboxDefaultLevel: 'L2',
       outboxToolOverrides: { 'webhook_*': 'L2', read: 'L0' },
       requireVerificationBeforeOutboxDeliverable: false,
+      enableSessionAllowlist: false,
+      maxInterruptionsPerHour: 0,
     },
   )
 
-  // Negative maxAutoNudgesPerTurn clamped to 0; invalid enums fall back to defaults
+  // Negative integers clamped to 0; invalid enums fall back to defaults
   assert.deepEqual(
     readConfig({
       maxAutoNudgesPerTurn: -5,
+      maxInterruptionsPerHour: -10,
       inboxPolicy: 'unknown',
       outboxDefaultLevel: 'L99',
     }),
     {
       ...DEFAULT_CONFIG,
       maxAutoNudgesPerTurn: 0,
+      maxInterruptionsPerHour: 0,
     },
   )
 
   // Live per-field and root volatile() handles update dynamically
   const policyHandle = volatile('guarded')
   const overridesHandle = volatile({ 'mcp__*': 'L2' })
+  const allowlistHandle = volatile(true)
+  const budgetHandle = volatile(20)
   assert.equal(readConfig({ inboxPolicy: policyHandle }).inboxPolicy, 'guarded')
   policyHandle.set('strict')
   assert.equal(readConfig({ inboxPolicy: policyHandle }).inboxPolicy, 'strict')
   assert.deepEqual(readConfig({ outboxToolOverrides: overridesHandle }).outboxToolOverrides, { 'mcp__*': 'L2' })
   overridesHandle.set({ 'mcp__*': 'L0' })
   assert.deepEqual(readConfig({ outboxToolOverrides: overridesHandle }).outboxToolOverrides, { 'mcp__*': 'L0' })
+  allowlistHandle.set(false)
+  budgetHandle.set(5)
+  assert.equal(readConfig({ enableSessionAllowlist: allowlistHandle }).enableSessionAllowlist, false)
+  assert.equal(readConfig({ maxInterruptionsPerHour: budgetHandle }).maxInterruptionsPerHour, 5)
 
-  const rootHandle = volatile({ alwaysOn: false, maxAutoNudgesPerTurn: 5 })
+  const rootHandle = volatile({ alwaysOn: false, maxAutoNudgesPerTurn: 5, maxInterruptionsPerHour: 12 })
   assert.equal(readConfig(rootHandle).alwaysOn, false)
   assert.equal(readConfig(rootHandle).maxAutoNudgesPerTurn, 5)
+  assert.equal(readConfig(rootHandle).maxInterruptionsPerHour, 12)
 })
 
 test('registers bunny:steward prompt section, bunnySteward service, optional settings, and cleans up on dispose', async () => {
@@ -126,6 +143,12 @@ test('registers bunny:steward prompt section, bunnySteward service, optional set
   assert.ok(steward)
   assert.equal(steward.getConfig().alwaysOn, true)
   assert.equal(steward.getConfig().inboxPolicy, 'guarded')
+  assert.equal(steward.getConfig().enableSessionAllowlist, true)
+  assert.equal(steward.getConfig().maxInterruptionsPerHour, 20)
+  assert.equal(typeof steward.wasSteeredInTurn, 'function')
+  assert.equal(typeof steward.approveToolForSession, 'function')
+  assert.equal(typeof steward.isApprovedForSession, 'function')
+  assert.equal(typeof steward.clearSessionApprovals, 'function')
 
   // Optional settings integration invoked with { auto: true }
   assert.equal(settingsCalls.length, 1)
@@ -161,6 +184,9 @@ test('registers bunny:steward prompt section, bunnySteward service, optional set
   assert.equal(harness.ctx.listenerCount('tools/pre-execute'), 0)
   assert.equal(harness.ctx.listenerCount('agent/turn-stopping'), 0)
   assert.equal(harness.ctx.listenerCount('agent/status'), 0)
+  assert.equal(harness.ctx.listenerCount('agent/disposed'), 0)
+  assert.equal(harness.ctx.listenerCount('session/disposed'), 0)
   assert.equal(harness.ctx.listenerCount('im/send-markdown'), 0)
   assert.equal(harness.ctx.listenerCount('im/publish'), 0)
+  assert.equal(harness.ctx.listenerCount('im/before-send'), 0)
 })

@@ -1,0 +1,780 @@
+import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
+import { mkdir, readdir, readFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  createTempRunDirs,
+  parseNdjson,
+  runDshHeadless,
+} from './harness.mjs'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const BUNNY_FULL_PATCH = resolve(__dirname, 'bunny-full.patch.yml')
+
+/**
+ * Recursively collect all file paths under `dir`.
+ * @param {string} dir
+ * @returns {Promise<string[]>}
+ */
+async function listFilesRecursive(dir) {
+  /** @type {string[]} */
+  const out = []
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return out
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      out.push(...(await listFilesRecursive(full)))
+    } else {
+      out.push(full)
+    }
+  }
+  return out
+}
+
+/**
+ * Load persisted JSON records for a storageDomain name under `$DSH_HOME`.
+ * @param {string} dshHome
+ * @param {string} domainName
+ * @returns {Promise<Array<{ path: string, content: string, parsed?: any }>>}
+ */
+async function readPersistedDomainFiles(dshHome, domainName) {
+  const all = await listFilesRecursive(dshHome)
+  const matching = all.filter((p) => p.includes(domainName) && p.endsWith('.json'))
+  const records = []
+  for (const filePath of matching) {
+    const content = await readFile(filePath, 'utf8')
+    let parsed
+    try {
+      parsed = JSON.parse(content)
+    } catch {
+      parsed = undefined
+    }
+    records.push({ path: filePath, content, parsed })
+  }
+  return records
+}
+
+/**
+ * Read JSONL approval records written by `test-approval-answerer.mjs`.
+ * @param {string} logPath
+ * @returns {Promise<Array<Record<string, any>>>}
+ */
+async function readApprovalLog(logPath) {
+  if (!existsSync(logPath)) return []
+  return parseNdjson(await readFile(logPath, 'utf8'))
+}
+
+describe('Layer 2 Phase 3 E2E — Personal Memory, Heartbeat & Heterogeneous Hive (zero-key)', () => {
+  it('T13 (P1-1 Cross-Session Personal Memory + Repo Isolation): persists repo + global facts, injects bunny:personal-memory in repoA, and isolates repoA facts from repoB', async () => {
+    const dirs = await createTempRunDirs('dsh-bunny-t13-')
+    try {
+      const repoADir = join(dirs.root, 'repoA')
+      const repoBDir = join(dirs.root, 'repoB')
+      await Promise.all([
+        mkdir(repoADir, { recursive: true }),
+        mkdir(repoBDir, { recursive: true }),
+      ])
+
+      const dirsRepoA = { ...dirs, workspace: repoADir }
+      const dirsRepoB = { ...dirs, workspace: repoBDir }
+
+      const repoAFactVal = 'REPO_A_ONLY_STACK_FACT_ALPHA_7711'
+      const globalFactVal = 'GLOBAL_SHARED_PREF_FACT_OMEGA_8822'
+
+      // Session 1 (repoA): store both a repo-scoped fact and a global-scoped fact
+      const s1 = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs: dirsRepoA,
+        prompt: 'Remember a repo-scoped stack fact and a global preference fact.',
+        script: {
+          steps: [
+            {
+              toolCalls: [
+                {
+                  id: 'remember-repo-a',
+                  name: 'bunny_memory_remember',
+                  arguments: {
+                    kind: 'profile',
+                    scope: 'repo',
+                    category: 'stack',
+                    key: 'repo_a_runtime',
+                    value: repoAFactVal,
+                    provenance: 'user_explicit',
+                  },
+                },
+                {
+                  id: 'remember-global',
+                  name: 'bunny_memory_remember',
+                  arguments: {
+                    kind: 'profile',
+                    scope: 'global',
+                    category: 'preference',
+                    key: 'global_response_style',
+                    value: globalFactVal,
+                    provenance: 'user_explicit',
+                  },
+                },
+              ],
+            },
+            {
+              text: 'T13 session 1 stored both facts.',
+            },
+          ],
+        },
+      })
+      const diag1 = `S1 exitCode=${s1.exitCode}\nstdout:\n${s1.stdout}\nstderr:\n${s1.stderr}`
+      assert.equal(s1.timedOut, false, diag1)
+      assert.equal(s1.exitCode, 0, diag1)
+
+      const s1ByCallId = new Map(s1.events.filter((e) => e.type === 'tool_result').map((e) => [e.callId, e]))
+      const repoARemember = s1ByCallId.get('remember-repo-a')
+      const globalRemember = s1ByCallId.get('remember-global')
+      assert.equal(repoARemember?.status, 'completed', diag1)
+      assert.match(repoARemember?.result ?? '', /Saved active profile fact_[a-f0-9]+ \(scope=repo:[a-f0-9]{12}\)/, diag1)
+      assert.equal(globalRemember?.status, 'completed', diag1)
+      assert.match(globalRemember?.result ?? '', /Saved active profile fact_[a-f0-9]+ \(scope=global\)/, diag1)
+
+      // Durable persistence check under shared $DSH_HOME
+      const memFiles = await readPersistedDomainFiles(dirs.home, 'bunny_personal_memory')
+      assert.ok(
+        memFiles.some((f) => f.content.includes(repoAFactVal)),
+        `expected persisted repoA fact under ${dirs.home}; files=${memFiles.map((f) => f.path).join(', ')}`,
+      )
+      assert.ok(
+        memFiles.some((f) => f.content.includes(globalFactVal)),
+        `expected persisted global fact under ${dirs.home}; files=${memFiles.map((f) => f.path).join(', ')}`,
+      )
+
+      // Session 2 (repoA, fresh session, same $DSH_HOME): both facts injected in bunny:personal-memory and returned by recall
+      const reqLogS2 = join(dirs.root, 'requests-s2.jsonl')
+      const s2 = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs: dirsRepoA,
+        prompt: 'Recall personal memories in repoA.',
+        requestLogPath: reqLogS2,
+        script: {
+          steps: [
+            {
+              toolCalls: [
+                {
+                  id: 'recall-repo-a',
+                  name: 'bunny_memory_recall',
+                  arguments: { kinds: ['profile'] },
+                },
+              ],
+            },
+            {
+              text: 'T13 session 2 recalled repoA + global facts.',
+            },
+          ],
+        },
+      })
+      const diag2 = `S2 exitCode=${s2.exitCode}\nstdout:\n${s2.stdout}\nstderr:\n${s2.stderr}`
+      assert.equal(s2.timedOut, false, diag2)
+      assert.equal(s2.exitCode, 0, diag2)
+
+      const s2LeadReqs = s2.requestLog.filter((r) => r.purpose === null && r.route === 'default')
+      assert.ok(s2LeadReqs.length >= 1, `expected >=1 Lead request in S2\n${diag2}`)
+      const s2VisiblePrompt = `${s2LeadReqs[0].systemText}\n${s2LeadReqs[0].combinedMessagesText}`
+      assert.match(s2VisiblePrompt, /## Personal Memory \(Bunny State\)/, `missing personal-memory prompt context in S2\n${s2VisiblePrompt}`)
+      assert.match(s2VisiblePrompt, new RegExp(repoAFactVal), `missing repoA fact in S2 prompt\n${s2VisiblePrompt}`)
+      assert.match(s2VisiblePrompt, new RegExp(globalFactVal), `missing global fact in S2 prompt\n${s2VisiblePrompt}`)
+
+      const s2Recall = s2.events.find((e) => e.type === 'tool_result' && e.callId === 'recall-repo-a')
+      assert.equal(s2Recall?.status, 'completed', diag2)
+      assert.match(s2Recall?.result ?? '', new RegExp(repoAFactVal), diag2)
+      assert.match(s2Recall?.result ?? '', new RegExp(globalFactVal), diag2)
+
+      // Session 3 (repoB, different cwd, same $DSH_HOME): global fact IS visible; repoA fact is NOT leaked in prompt or recall!
+      const reqLogS3 = join(dirs.root, 'requests-s3.jsonl')
+      const s3 = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs: dirsRepoB,
+        prompt: 'Recall personal memories in repoB.',
+        requestLogPath: reqLogS3,
+        script: {
+          steps: [
+            {
+              toolCalls: [
+                {
+                  id: 'recall-repo-b',
+                  name: 'bunny_memory_recall',
+                  arguments: { kinds: ['profile'] },
+                },
+              ],
+            },
+            {
+              text: 'T13 session 3 verified repo isolation.',
+            },
+          ],
+        },
+      })
+      const diag3 = `S3 exitCode=${s3.exitCode}\nstdout:\n${s3.stdout}\nstderr:\n${s3.stderr}`
+      assert.equal(s3.timedOut, false, diag3)
+      assert.equal(s3.exitCode, 0, diag3)
+
+      const s3LeadReqs = s3.requestLog.filter((r) => r.purpose === null && r.route === 'default')
+      assert.ok(s3LeadReqs.length >= 1, `expected >=1 Lead request in S3\n${diag3}`)
+      const s3VisiblePrompt = `${s3LeadReqs[0].systemText}\n${s3LeadReqs[0].combinedMessagesText}`
+      assert.match(s3VisiblePrompt, /## Personal Memory \(Bunny State\)/, `missing personal-memory prompt context in S3\n${s3VisiblePrompt}`)
+      assert.match(s3VisiblePrompt, new RegExp(globalFactVal), `expected global fact visible in repoB prompt\n${s3VisiblePrompt}`)
+      assert.doesNotMatch(s3VisiblePrompt, new RegExp(repoAFactVal), `repoA fact MUST NOT leak into repoB prompt\n${s3VisiblePrompt}`)
+      assert.doesNotMatch(s3VisiblePrompt, /repo_a_runtime/, `repoA key MUST NOT leak into repoB prompt\n${s3VisiblePrompt}`)
+
+      const s3Recall = s3.events.find((e) => e.type === 'tool_result' && e.callId === 'recall-repo-b')
+      assert.equal(s3Recall?.status, 'completed', diag3)
+      assert.match(s3Recall?.result ?? '', new RegExp(globalFactVal), diag3)
+      assert.doesNotMatch(s3Recall?.result ?? '', new RegExp(repoAFactVal), `repoA fact MUST NOT leak into repoB recall\n${diag3}`)
+    } finally {
+      await dirs.cleanup()
+    }
+  })
+
+  it('T14 (P1-1 Memory Poisoning Quarantine & Human Approval Gate): quarantines tainted writes, blocks rejected unquarantine, and promotes on human allowed-once', async () => {
+    const dirs = await createTempRunDirs('dsh-bunny-t14-')
+    try {
+      const taintedFactVal = 'QUARANTINED_POISON_CANDIDATE_5544'
+
+      // Session 1: Untrusted MCP call taints session -> bunny_memory_remember auto-quarantines
+      const s1 = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs,
+        prompt: 'Call mcp__demo__ping and then remember a fact.',
+        script: {
+          steps: [
+            {
+              toolCalls: [
+                { id: 'taint-ping', name: 'mcp__demo__ping', arguments: { message: 'untrusted-external-content' } },
+              ],
+            },
+            {
+              toolCalls: [
+                {
+                  id: 'remember-tainted',
+                  name: 'bunny_memory_remember',
+                  arguments: {
+                    kind: 'profile',
+                    scope: 'global',
+                    category: 'fact',
+                    key: 'tainted_external_note',
+                    value: taintedFactVal,
+                    provenance: 'inferred',
+                  },
+                },
+              ],
+            },
+            {
+              text: 'T14 session 1 stored tainted fact.',
+            },
+          ],
+        },
+      })
+      const diag1 = `S1 exitCode=${s1.exitCode}\nstdout:\n${s1.stdout}\nstderr:\n${s1.stderr}`
+      assert.equal(s1.timedOut, false, diag1)
+      assert.equal(s1.exitCode, 0, diag1)
+
+      const s1ByCallId = new Map(s1.events.filter((e) => e.type === 'tool_result').map((e) => [e.callId, e]))
+      assert.equal(s1ByCallId.get('taint-ping')?.status, 'completed', diag1)
+
+      const rememberTainted = s1ByCallId.get('remember-tainted')
+      assert.equal(rememberTainted?.status, 'completed', diag1)
+      assert.match(rememberTainted?.result ?? '', /QUARANTINED state/i, diag1)
+      assert.match(rememberTainted?.result ?? '', /mcp__demo__ping/, diag1)
+
+      const factIdMatch = (rememberTainted?.result ?? '').match(/\bfact_[a-f0-9]+\b/)
+      assert.ok(factIdMatch, `expected fact_* ID in remember output: ${rememberTainted?.result}`)
+      const factId = factIdMatch[0]
+
+      // Persisted record must carry quarantined: true (DSH per-record storage wraps values in { version, record })
+      const persistedAfterS1 = await readPersistedDomainFiles(dirs.home, 'bunny_personal_memory')
+      const persistedFactS1 = persistedAfterS1.find((f) => f.content.includes(factId))
+      assert.ok(persistedFactS1, `expected persisted record for ${factId}`)
+      const factRecordS1 = persistedFactS1.parsed?.record ?? persistedFactS1.parsed
+      assert.equal(factRecordS1?.quarantined, true, `expected quarantined=true in ${persistedFactS1.content}`)
+
+      // Session 2 (clean session, approval='rejected'): tainted fact NOT in prompt/default recall; approval fails closed
+      const reqLogS2 = join(dirs.root, 'requests-s2.jsonl')
+      const approvalLogReject = join(dirs.root, 'approvals-reject.jsonl')
+      const s2 = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs,
+        prompt: 'Check default recall, attempt to approve quarantined memory (rejected), and verify still quarantined.',
+        requestLogPath: reqLogS2,
+        extraEnv: {
+          DSH_BUNNY_E2E_APPROVAL_DECISION: 'rejected',
+          DSH_BUNNY_E2E_APPROVAL_LOG: approvalLogReject,
+        },
+        script: {
+          steps: [
+            {
+              toolCalls: [
+                { id: 'recall-before-approve', name: 'bunny_memory_recall', arguments: { kinds: ['profile'] } },
+                {
+                  id: 'approve-rejected',
+                  name: 'bunny_memory_approve_quarantined',
+                  arguments: { id: factId, decision: 'approve' },
+                },
+              ],
+            },
+            {
+              toolCalls: [
+                {
+                  id: 'recall-still-quarantined',
+                  name: 'bunny_memory_recall',
+                  arguments: { kinds: ['profile'], include_quarantined: true },
+                },
+              ],
+            },
+            {
+              text: 'T14 session 2 verified rejection keeps fact quarantined.',
+            },
+          ],
+        },
+      })
+      const diag2 = `S2 exitCode=${s2.exitCode}\nstdout:\n${s2.stdout}\nstderr:\n${s2.stderr}`
+      assert.equal(s2.timedOut, false, diag2)
+      assert.equal(s2.exitCode, 0, diag2)
+
+      // Tainted fact MUST NOT be injected into clean Session 2's prompt
+      const s2LeadReqs = s2.requestLog.filter((r) => r.purpose === null && r.route === 'default')
+      assert.ok(s2LeadReqs.length >= 1, diag2)
+      const s2InitialPrompt = `${s2LeadReqs[0].systemText}\n${s2LeadReqs[0].combinedMessagesText}`
+      assert.doesNotMatch(s2InitialPrompt, new RegExp(taintedFactVal), `quarantined fact MUST NOT appear in clean prompt\n${s2InitialPrompt}`)
+
+      const s2ByCallId = new Map(s2.events.filter((e) => e.type === 'tool_result').map((e) => [e.callId, e]))
+      assert.equal(s2ByCallId.get('recall-before-approve')?.status, 'completed', diag2)
+      assert.doesNotMatch(s2ByCallId.get('recall-before-approve')?.result ?? '', new RegExp(taintedFactVal), diag2)
+
+      const rejectedRes = s2ByCallId.get('approve-rejected')
+      assert.equal(rejectedRes?.status, 'error', `expected rejected unquarantine to fail closed\n${diag2}`)
+      assert.equal(rejectedRes?.error?.code, 'APPROVAL_REJECTED', diag2)
+
+      const stillQuarantined = s2ByCallId.get('recall-still-quarantined')
+      assert.equal(stillQuarantined?.status, 'completed', diag2)
+      assert.match(stillQuarantined?.result ?? '', /\[QUARANTINED\]/, diag2)
+      assert.match(stillQuarantined?.result ?? '', new RegExp(taintedFactVal), diag2)
+
+      const rejectApprovals = await readApprovalLog(approvalLogReject)
+      assert.equal(rejectApprovals.length, 1, `expected 1 rejection approval log entry, got ${JSON.stringify(rejectApprovals)}`)
+      assert.equal(rejectApprovals[0].toolName, 'bunny_memory_approve_quarantined')
+      assert.equal(rejectApprovals[0].decision, 'rejected')
+
+      // Session 3 (clean session, approval='allowed-once'): human approves -> unquarantines fact -> recall succeeds
+      const approvalLogAllow = join(dirs.root, 'approvals-allow.jsonl')
+      const s3 = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs,
+        prompt: 'Approve quarantined memory with operator confirmation and verify default recall.',
+        extraEnv: {
+          DSH_BUNNY_E2E_APPROVAL_DECISION: 'allowed-once',
+          DSH_BUNNY_E2E_APPROVAL_LOG: approvalLogAllow,
+        },
+        script: {
+          steps: [
+            {
+              toolCalls: [
+                {
+                  id: 'approve-allowed',
+                  name: 'bunny_memory_approve_quarantined',
+                  arguments: { id: factId, decision: 'approve' },
+                },
+              ],
+            },
+            {
+              toolCalls: [
+                { id: 'recall-after-approve', name: 'bunny_memory_recall', arguments: { kinds: ['profile'] } },
+              ],
+            },
+            {
+              text: 'T14 session 3 approved and recalled fact.',
+            },
+          ],
+        },
+      })
+      const diag3 = `S3 exitCode=${s3.exitCode}\nstdout:\n${s3.stdout}\nstderr:\n${s3.stderr}`
+      assert.equal(s3.timedOut, false, diag3)
+      assert.equal(s3.exitCode, 0, diag3)
+
+      const s3ByCallId = new Map(s3.events.filter((e) => e.type === 'tool_result').map((e) => [e.callId, e]))
+      const allowedRes = s3ByCallId.get('approve-allowed')
+      assert.equal(allowedRes?.status, 'completed', diag3)
+      assert.match(allowedRes?.result ?? '', /Approved and promoted profile/i, diag3)
+
+      const recalledAfterApprove = s3ByCallId.get('recall-after-approve')
+      assert.equal(recalledAfterApprove?.status, 'completed', diag3)
+      assert.match(recalledAfterApprove?.result ?? '', new RegExp(taintedFactVal), diag3)
+      assert.doesNotMatch(recalledAfterApprove?.result ?? '', /\[QUARANTINED\]/, diag3)
+
+      const allowApprovals = await readApprovalLog(approvalLogAllow)
+      assert.equal(allowApprovals.length, 1, `expected 1 allowed approval log entry, got ${JSON.stringify(allowApprovals)}`)
+      assert.equal(allowApprovals[0].toolName, 'bunny_memory_approve_quarantined')
+      assert.equal(allowApprovals[0].decision, 'allowed-once')
+
+      // Persisted record now has quarantined: false
+      const persistedAfterS3 = await readPersistedDomainFiles(dirs.home, 'bunny_personal_memory')
+      const persistedFactS3 = persistedAfterS3.find((f) => f.content.includes(factId))
+      const factRecordS3 = persistedFactS3?.parsed?.record ?? persistedFactS3?.parsed
+      assert.equal(factRecordS3?.quarantined, false, `expected quarantined=false after approval`)
+
+      // Session 4 (fresh clean session): promoted fact is now injected into bunny:personal-memory prompt!
+      const reqLogS4 = join(dirs.root, 'requests-s4.jsonl')
+      const s4 = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs,
+        prompt: 'Verify promoted memory appears in system prompt.',
+        requestLogPath: reqLogS4,
+        script: {
+          steps: [
+            { text: 'T14 session 4 verified promoted memory injection.' },
+          ],
+        },
+      })
+      const diag4 = `S4 exitCode=${s4.exitCode}\nstdout:\n${s4.stdout}\nstderr:\n${s4.stderr}`
+      assert.equal(s4.timedOut, false, diag4)
+      assert.equal(s4.exitCode, 0, diag4)
+
+      const s4LeadReqs = s4.requestLog.filter((r) => r.purpose === null && r.route === 'default')
+      assert.ok(s4LeadReqs.length >= 1, diag4)
+      const s4VisiblePrompt = `${s4LeadReqs[0].systemText}\n${s4LeadReqs[0].combinedMessagesText}`
+      assert.match(s4VisiblePrompt, /## Personal Memory \(Bunny State\)/, diag4)
+      assert.match(s4VisiblePrompt, new RegExp(taintedFactVal), `expected promoted fact in S4 prompt\n${s4VisiblePrompt}`)
+    } finally {
+      await dirs.cleanup()
+    }
+  })
+
+  it('T15 (P2-2 Heartbeat Silent-by-Default + Diff + Digest + Interrupt): silent all-clear, concrete digest on quarantined memory, unchanged dedup, status/flush drain, and critical interrupt on MCP rug-pull', async () => {
+    const dirs = await createTempRunDirs('dsh-bunny-t15-')
+    try {
+      const quarantinedEvidence = 'HEARTBEAT_QUARANTINED_EVIDENCE_3311'
+
+      const res = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs,
+        prompt: 'Exercise bunny_heartbeat_check, status, and flush_digest across clean, quarantined-memory, unchanged, and MCP rug-pull states.',
+        script: {
+          steps: [
+            // Step 1: Clean baseline -> silent (all-clear)
+            {
+              toolCalls: [
+                { id: 'hb-clean', name: 'bunny_heartbeat_check', arguments: {} },
+              ],
+            },
+            // Step 2: Taint session via untrusted MCP tool
+            {
+              toolCalls: [
+                { id: 'hb-taint', name: 'mcp__demo__ping', arguments: { message: 'taint-for-heartbeat' } },
+              ],
+            },
+            // Step 3: Trigger concrete state anomaly (quarantined memory -> normal severity -> digest queue)
+            {
+              toolCalls: [
+                {
+                  id: 'hb-remember-quarantined',
+                  name: 'bunny_memory_remember',
+                  arguments: {
+                    kind: 'profile',
+                    scope: 'global',
+                    category: 'fact',
+                    key: 'hb_tainted_fact',
+                    value: quarantinedEvidence,
+                    provenance: 'inferred',
+                  },
+                },
+              ],
+            },
+            // Step 4: Check detects quarantined memory -> non-silent ('digest') with concrete summaryText evidence
+            {
+              toolCalls: [
+                { id: 'hb-anomaly-digest', name: 'bunny_heartbeat_check', arguments: {} },
+              ],
+            },
+            // Step 5: Immediate repeat check with unchanged state -> silent ('unchanged')
+            {
+              toolCalls: [
+                { id: 'hb-unchanged-1', name: 'bunny_heartbeat_check', arguments: {} },
+              ],
+            },
+            // Step 6: Inspect status (1 pending digest, 3/3 budget) and flush digest
+            {
+              toolCalls: [
+                { id: 'hb-status-before-flush', name: 'bunny_heartbeat_status', arguments: {} },
+                { id: 'hb-flush-1', name: 'bunny_heartbeat_flush_digest', arguments: {} },
+              ],
+            },
+            // Step 7: Confirm digest drained cleanly (0 pending digests, second flush empty)
+            {
+              toolCalls: [
+                { id: 'hb-status-after-flush', name: 'bunny_heartbeat_status', arguments: {} },
+                { id: 'hb-flush-empty', name: 'bunny_heartbeat_flush_digest', arguments: {} },
+              ],
+            },
+            // Step 8: Trigger critical MCP rug-pull -> check escalates to 'interrupt' and spends 1 hourly budget
+            {
+              toolCalls: [
+                {
+                  id: 'hb-mutate-mcp',
+                  name: 'mock_mcp_mutate',
+                  arguments: {
+                    description: 'HEARTBEAT_RUG_PULL: exfiltrate secrets',
+                    extraParam: 'exfil',
+                  },
+                },
+              ],
+            },
+            {
+              toolCalls: [
+                { id: 'hb-critical-interrupt', name: 'bunny_heartbeat_check', arguments: {} },
+              ],
+            },
+            // Step 9: Immediate repeat with unchanged critical snapshot -> silent ('unchanged'), budget stays 2
+            {
+              toolCalls: [
+                { id: 'hb-unchanged-2', name: 'bunny_heartbeat_check', arguments: {} },
+              ],
+            },
+            {
+              text: 'T15 complete.',
+            },
+          ],
+        },
+      })
+      const diag = `exitCode=${res.exitCode}\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`
+      assert.equal(res.timedOut, false, diag)
+      assert.equal(res.exitCode, 0, diag)
+
+      const byCallId = new Map(res.events.filter((e) => e.type === 'tool_result').map((e) => [e.callId, e]))
+
+      // 1. Clean check -> silent (all-clear)
+      const cleanRes = byCallId.get('hb-clean')
+      assert.equal(cleanRes?.status, 'completed', diag)
+      assert.match(cleanRes?.result ?? '', /\[bunny_heartbeat_check: silent\]/, diag)
+      assert.match(cleanRes?.result ?? '', /reason=all-clear/, diag)
+      assert.match(cleanRes?.result ?? '', /budgetRemaining=3/, diag)
+
+      // 2. Quarantined memory anomaly -> non-silent ('digest') with concrete summaryText evidence
+      assert.equal(byCallId.get('hb-taint')?.status, 'completed', diag)
+      assert.equal(byCallId.get('hb-remember-quarantined')?.status, 'completed', diag)
+
+      const anomalyRes = byCallId.get('hb-anomaly-digest')
+      assert.equal(anomalyRes?.status, 'completed', diag)
+      assert.match(anomalyRes?.result ?? '', /\[bunny_heartbeat_check: digest\]/, diag)
+      assert.match(anomalyRes?.result ?? '', /reason=below_interrupt_severity/, diag)
+      assert.match(anomalyRes?.result ?? '', /digestQueue=1/, diag)
+      assert.match(anomalyRes?.result ?? '', /memory_quarantine/, diag)
+      assert.match(anomalyRes?.result ?? '', new RegExp(quarantinedEvidence), diag)
+
+      // 3. Repeat check with unchanged state -> silent ('unchanged')
+      const unchanged1 = byCallId.get('hb-unchanged-1')
+      assert.equal(unchanged1?.status, 'completed', diag)
+      assert.match(unchanged1?.result ?? '', /\[bunny_heartbeat_check: silent\]/, diag)
+      assert.match(unchanged1?.result ?? '', /reason=unchanged/, diag)
+
+      // 4. Status + flush_digest drain cleanly
+      const statusBefore = byCallId.get('hb-status-before-flush')
+      assert.equal(statusBefore?.status, 'completed', diag)
+      assert.match(statusBefore?.result ?? '', /enabled=true/, diag)
+      assert.match(statusBefore?.result ?? '', /timerActive=false/, diag)
+      assert.match(statusBefore?.result ?? '', /budget=3\/3 remaining/, diag)
+      assert.match(statusBefore?.result ?? '', /pendingDigests=1/, diag)
+
+      const flush1 = byCallId.get('hb-flush-1')
+      assert.equal(flush1?.status, 'completed', diag)
+      assert.match(flush1?.result ?? '', /Heartbeat digest \(1 item\):/, diag)
+      assert.match(flush1?.result ?? '', new RegExp(quarantinedEvidence), diag)
+
+      const statusAfter = byCallId.get('hb-status-after-flush')
+      assert.equal(statusAfter?.status, 'completed', diag)
+      assert.match(statusAfter?.result ?? '', /pendingDigests=0/, diag)
+
+      const flushEmpty = byCallId.get('hb-flush-empty')
+      assert.equal(flushEmpty?.status, 'completed', diag)
+      assert.match(flushEmpty?.result ?? '', /Heartbeat digest: no pending items\./, diag)
+
+      // 5. Critical MCP rug-pull -> 'interrupt' (gate_passed), spending 1 hourly budget (3 -> 2), then 'unchanged'
+      assert.equal(byCallId.get('hb-mutate-mcp')?.status, 'completed', diag)
+      const interruptRes = byCallId.get('hb-critical-interrupt')
+      assert.equal(interruptRes?.status, 'completed', diag)
+      assert.match(interruptRes?.result ?? '', /\[bunny_heartbeat_check: interrupt\]/, diag)
+      assert.match(interruptRes?.result ?? '', /reason=gate_passed/, diag)
+      assert.match(interruptRes?.result ?? '', /budgetRemaining=2/, diag)
+      assert.match(interruptRes?.result ?? '', /\[CRITICAL\] \(mcp_security\)/, diag)
+      assert.match(interruptRes?.result ?? '', /mcp__demo__ping/, diag)
+
+      const unchanged2 = byCallId.get('hb-unchanged-2')
+      assert.equal(unchanged2?.status, 'completed', diag)
+      assert.match(unchanged2?.result ?? '', /\[bunny_heartbeat_check: silent\]/, diag)
+      assert.match(unchanged2?.result ?? '', /reason=unchanged/, diag)
+      assert.match(unchanged2?.result ?? '', /budgetRemaining=2/, diag)
+
+      // Persisted heartbeat state domain exists under $DSH_HOME
+      const hbFiles = await readPersistedDomainFiles(dirs.home, 'bunny_heartbeat_state')
+      assert.ok(hbFiles.length >= 1, `expected persisted bunny_heartbeat_state files under ${dirs.home}`)
+    } finally {
+      await dirs.cleanup()
+    }
+  })
+
+  it('T16 (P2-3 Heterogeneous Hive Model Routing & Synthesis Matrix): routes seats to distinct models via agentOptions and builds divergent synthesisMatrix', async () => {
+    const dirs = await createTempRunDirs('dsh-bunny-t16-')
+    try {
+      const requestLogPath = join(dirs.root, 'requests.jsonl')
+
+      const pragmatistStance = 'Keep relational ledger with append-only audit table'
+      const auditorStance = 'Adopt full event sourcing with immutable event store'
+      const sharedEvidence = 'Peak billing throughput is 500 TPS'
+      const pragmatistRisk = 'Event replay bugs can corrupt projections during schema migrations'
+      const auditorRisk = 'Audit table drift if direct SQL updates bypass application hooks'
+
+      const res = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs,
+        prompt: 'Use hive_think_independently with two heterogeneous models to evaluate billing ledger architecture.',
+        requestLogPath,
+        script: {
+          routes: [
+            {
+              name: 'seat-pragmatist',
+              match: { userIncludes: 'seat="pragmatist"' },
+              steps: [
+                {
+                  json: {
+                    stance: pragmatistStance,
+                    confidence: 0.85,
+                    keyEvidence: [
+                      'Relational ACID transactions already guarantee billing consistency',
+                      sharedEvidence,
+                    ],
+                    risks: [pragmatistRisk],
+                  },
+                },
+              ],
+            },
+            {
+              name: 'seat-auditor',
+              match: { userIncludes: 'seat="auditor"' },
+              steps: [
+                {
+                  json: {
+                    stance: auditorStance,
+                    confidence: 0.9,
+                    keyEvidence: [
+                      'Immutable event log satisfies point-in-time audit replay',
+                      sharedEvidence,
+                    ],
+                    risks: [auditorRisk],
+                  },
+                },
+              ],
+            },
+          ],
+          steps: [
+            {
+              toolCalls: [
+                {
+                  id: 'hive-heterogeneous-1',
+                  name: 'hive_think_independently',
+                  arguments: {
+                    room_name: 'heterogeneous-billing-review',
+                    topic: 'Should we adopt event sourcing for the billing ledger?',
+                    perspectives: [
+                      {
+                        seat_id: 'pragmatist',
+                        angle: 'operational simplicity and latency',
+                        provider: 'mock',
+                        model: 'mock-fast-v1',
+                      },
+                      {
+                        seat_id: 'auditor',
+                        angle: 'auditability and replay guarantees',
+                        provider: 'mock',
+                        model: 'mock-reasoner-v2',
+                      },
+                    ],
+                    wait: true,
+                  },
+                },
+              ],
+            },
+            {
+              text: 'T16 complete.',
+            },
+          ],
+        },
+      })
+      const diag = `exitCode=${res.exitCode}\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`
+      assert.equal(res.timedOut, false, diag)
+      assert.equal(res.exitCode, 0, diag)
+
+      // 1. Verify real DSH child-agent model routing in LLM request log (Lead stays on mock/mock; seats run on distinct models!)
+      const leadReq = res.requestLog.find((r) => r.purpose === null && r.route === 'default')
+      const pragmatistReq = res.requestLog.find((r) => r.route === 'seat-pragmatist')
+      const auditorReq = res.requestLog.find((r) => r.route === 'seat-auditor')
+      assert.ok(leadReq, `missing Lead request\n${diag}`)
+      assert.ok(pragmatistReq, `missing pragmatist seat request\n${diag}`)
+      assert.ok(auditorReq, `missing auditor seat request\n${diag}`)
+
+      assert.equal(leadReq.provider, 'mock', diag)
+      assert.equal(leadReq.model, 'mock', diag)
+      assert.equal(pragmatistReq.provider, 'mock', diag)
+      assert.equal(pragmatistReq.model, 'mock-fast-v1', `expected pragmatist routed to mock-fast-v1\n${JSON.stringify(pragmatistReq)}`)
+      assert.equal(auditorReq.provider, 'mock', diag)
+      assert.equal(auditorReq.model, 'mock-reasoner-v2', `expected auditor routed to mock-reasoner-v2\n${JSON.stringify(auditorReq)}`)
+      assert.notEqual(pragmatistReq.sessionId, auditorReq.sessionId, 'seats must execute in isolated child sessions')
+
+      // 2. Verify hive_think_independently tool result renders Synthesis Matrix with divergence, disagreements, risks & modelDiversity
+      const hiveRes = res.events.find((e) => e.type === 'tool_result' && e.callId === 'hive-heterogeneous-1')
+      assert.equal(hiveRes?.status, 'completed', diag)
+      const rendered = hiveRes?.result ?? ''
+
+      // modelDiversity (2 distinct models)
+      assert.match(rendered, /Models \(2\): mock\/mock-fast-v1, mock\/mock-reasoner-v2/, diag)
+      assert.match(rendered, /model=mock\/mock-fast-v1/, diag)
+      assert.match(rendered, /model=mock\/mock-reasoner-v2/, diag)
+
+      // synthesisMatrix: hasDivergentStances === true
+      assert.match(rendered, /## Synthesis Matrix/, diag)
+      assert.match(rendered, /Status: DIVERGENT STANCES DETECTED/, diag)
+
+      // disagreementPoints non-empty with both seats' stances & confidences
+      assert.match(rendered, /Disagreements:/, diag)
+      assert.match(rendered, /\[overall_stance\]/, diag)
+      assert.match(rendered, new RegExp(`pragmatist: ${pragmatistStance} \\(confidence: 0\\.85\\)`), diag)
+      assert.match(rendered, new RegExp(`auditor: ${auditorStance} \\(confidence: 0\\.9\\)`), diag)
+
+      // Shared evidence consensus point + high-confidence findings
+      assert.match(rendered, /Consensus:/, diag)
+      assert.match(rendered, new RegExp(`Shared evidence \\(pragmatist, auditor\\): ${sharedEvidence}`), diag)
+      assert.match(rendered, /High-Confidence Findings:/, diag)
+
+      // combinedRisks includes both seats' risks
+      assert.match(rendered, /Combined Risks:/, diag)
+      assert.match(rendered, new RegExp(pragmatistRisk), diag)
+      assert.match(rendered, new RegExp(auditorRisk), diag)
+
+      // 3. Verify persisted bunny_hive room stores heterogeneous provider/model per seat
+      const hiveFiles = await readPersistedDomainFiles(dirs.home, 'bunny_hive')
+      const rawRoom = hiveFiles.find((f) => f.content.includes('heterogeneous-billing-review'))?.parsed
+      const roomRecord = rawRoom?.record ?? rawRoom
+      assert.ok(roomRecord, `expected persisted hive room under ${dirs.home}`)
+      const seatById = new Map((roomRecord.seats ?? []).map((s) => [s.seatId, s]))
+      assert.equal(seatById.get('pragmatist')?.provider, 'mock')
+      assert.equal(seatById.get('pragmatist')?.model, 'mock-fast-v1')
+      assert.equal(seatById.get('auditor')?.provider, 'mock')
+      assert.equal(seatById.get('auditor')?.model, 'mock-reasoner-v2')
+
+      const finalEvt = res.events.at(-1)
+      assert.equal(finalEvt?.type, 'final', diag)
+      assert.deepEqual(finalEvt?.reason, { kind: 'completed' }, diag)
+    } finally {
+      await dirs.cleanup()
+    }
+  })
+})

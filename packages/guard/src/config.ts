@@ -25,6 +25,26 @@ export const DEFAULT_IDEMPOTENCY_TOOLS: readonly string[] = Object.freeze([
 /** Default outbound idempotency deduplication & reconciliation window (1 hour). */
 export const DEFAULT_IDEMPOTENCY_WINDOW_MS = 3_600_000
 
+/** Default wildcard tool patterns whose successful outputs mark a session as having ingested untrusted input. */
+export const DEFAULT_UNTRUSTED_TOOL_PATTERNS: readonly string[] = Object.freeze([
+  'web_fetch*',
+  'web_search*',
+  'im_read*',
+  'im_history*',
+  'mcp__*',
+])
+
+/** Default wildcard path patterns whose successful reads mark a session as having accessed private data. */
+export const DEFAULT_PRIVATE_PATH_PATTERNS: readonly string[] = Object.freeze([
+  '*.env*',
+  '*id_rsa*',
+  '*id_ed25519*',
+  '*.ssh/*',
+  '*secret*',
+  '*credential*',
+  '*token*',
+])
+
 const COSMOKIT_VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
 const TEST_VOLATILE_TAG = Symbol.for('dsh-bunny.test-utils.volatile')
 
@@ -63,6 +83,11 @@ export interface RawConfig {
   idempotencyTools?: string[]
   idempotencyWindowMs?: number
   warnShellOutboundPatterns?: boolean
+  requireHumanApprovalForAdminTools?: boolean
+  reconcileRequiredNeverExpires?: boolean
+  enforceLethalTrifecta?: boolean
+  untrustedToolPatterns?: string[]
+  privatePathPatterns?: string[]
 }
 
 /**
@@ -87,7 +112,7 @@ export const ConfigSchema: z<RawConfig, Config> = z.object({
   mcpRugPullMode: z.union([z.const('block'), z.const('ask'), z.const('warn')])
     .default('block')
     .volatile()
-    .description('Enforcement mode when a pinned MCP tool mutates its description or schema.'),
+    .description('Enforcement mode when a pinned MCP tool mutates its description or schema, or triggers initial tool poisoning detection.'),
   mcpPinOnFirstSeen: z.boolean()
     .default(true)
     .volatile()
@@ -101,11 +126,31 @@ export const ConfigSchema: z<RawConfig, Config> = z.object({
     .min(0)
     .default(DEFAULT_IDEMPOTENCY_WINDOW_MS)
     .volatile()
-    .description('Time window in milliseconds for outbound idempotency deduplication and reconciliation.'),
+    .description('Time window in milliseconds for committed outbound idempotency deduplication.'),
   warnShellOutboundPatterns: z.boolean()
     .default(true)
     .volatile()
     .description('Attach an advisory context reminder when bash/pwsh runs non-idempotent outbound HTTP patterns (e.g. curl -X POST, curl --data, wget --post-data).'),
+  requireHumanApprovalForAdminTools: z.boolean()
+    .default(true)
+    .volatile()
+    .description('Require human approval (ask) in top-level sessions before invoking privileged guard admin tools (bunny_mcp_approve_change and bunny_outbound_reconcile resolve).'),
+  reconcileRequiredNeverExpires: z.boolean()
+    .default(true)
+    .volatile()
+    .description('When true, pending and unknown outbound receipts never silently expire after idempotencyWindowMs and always require explicit reconciliation.'),
+  enforceLethalTrifecta: z.boolean()
+    .default(true)
+    .volatile()
+    .description('Enforce lightweight CaMeL Lethal Trifecta protection: require human approval (or deny subagents) on outbound exfiltration tools when a session has accessed both private data and untrusted input.'),
+  untrustedToolPatterns: z.array(z.string())
+    .default([...DEFAULT_UNTRUSTED_TOOL_PATTERNS])
+    .volatile()
+    .description('Wildcard tool name patterns treated as untrusted external input sources for information-flow taint tracking.'),
+  privatePathPatterns: z.array(z.string())
+    .default([...DEFAULT_PRIVATE_PATH_PATTERNS])
+    .volatile()
+    .description('Wildcard file path patterns treated as private/sensitive data sources for information-flow taint tracking.'),
 })
 
 /** Read a live snapshot of all guard configuration fields, unwrapping any `Volatile<T>` handles. */
@@ -128,5 +173,10 @@ export function readConfig(raw: ConfigInput | undefined): ResolvedConfig {
     idempotencyTools: unwrapStringArray(source.idempotencyTools, DEFAULT_IDEMPOTENCY_TOOLS),
     idempotencyWindowMs,
     warnShellOutboundPatterns: Boolean(unwrap<boolean>(source.warnShellOutboundPatterns, true)),
+    requireHumanApprovalForAdminTools: Boolean(unwrap<boolean>(source.requireHumanApprovalForAdminTools, true)),
+    reconcileRequiredNeverExpires: Boolean(unwrap<boolean>(source.reconcileRequiredNeverExpires, true)),
+    enforceLethalTrifecta: Boolean(unwrap<boolean>(source.enforceLethalTrifecta, true)),
+    untrustedToolPatterns: unwrapStringArray(source.untrustedToolPatterns, DEFAULT_UNTRUSTED_TOOL_PATTERNS),
+    privatePathPatterns: unwrapStringArray(source.privatePathPatterns, DEFAULT_PRIVATE_PATH_PATTERNS),
   }
 }

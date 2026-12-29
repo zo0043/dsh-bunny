@@ -22,16 +22,17 @@ const EXPECTED_PLUGIN_ORDER = [
   { id: 'bunny-steward', pkg: '@dsh-bunny/steward' },
   { id: 'bunny-verifier', pkg: '@dsh-bunny/verifier' },
   { id: 'bunny-hive', pkg: '@dsh-bunny/hive' },
+  { id: 'bunny-heartbeat', pkg: '@dsh-bunny/heartbeat' },
 ]
 
-test('@dsh-bunny/bundle package.json complies with DSH 0.4.0-alpha.1 DshPackageManifest', () => {
+test('@dsh-bunny/bundle package.json complies with DSH 0.3 + 0.4 dual-compatibility DshPackageManifest', () => {
   assert.equal(name, 'bunny-bundle')
   assert.equal(BUNDLE_NAME, '@dsh-bunny/bundle')
 
   const manifest = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
   assert.equal(manifest.name, '@dsh-bunny/bundle')
   assert.equal(manifest.type, 'module')
-  assert.equal(manifest.engines?.dsh, '>=0.4.0-alpha.1 <0.5.0')
+  assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.3 <0.5.0')
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
 
   // Exports include '.', './package.json', './cordis.patch.yml'
@@ -44,18 +45,89 @@ test('@dsh-bunny/bundle package.json complies with DSH 0.4.0-alpha.1 DshPackageM
   assert.ok(manifest.files.includes('dist'))
   assert.ok(manifest.files.includes('cordis.patch.yml'))
 
-  // Dependencies list all 5 @dsh-bunny plugin packages
+  // Dependencies list all 6 @dsh-bunny plugin packages
   for (const { pkg } of EXPECTED_PLUGIN_ORDER) {
     assert.ok(manifest.dependencies?.[pkg], `missing dependency ${pkg} in bundle package.json`)
   }
 })
 
-test('cordis.patch.yml mounts all 5 plugins in dependency order and every config validates against its real Schemastery Config', async () => {
+test('all 7 publishable @dsh-bunny/* manifests pass real DSH evaluatePluginCompatibility for 0.3 (>=0.3.0-rc.3) & 0.4 (<0.5.0) and reject out-of-range versions', async () => {
+  const { evaluatePluginCompatibility } = await import(
+    '/home/antigravity/deepseek-harness/packages/boot/app-boot/src/plugin-compatibility.ts'
+  )
+  assert.equal(typeof evaluatePluginCompatibility, 'function')
+
+  const packagesRoot = resolve(bundleRoot, '..')
+  const publishableDirs = ['state', 'guard', 'steward', 'verifier', 'hive', 'heartbeat', 'bundle']
+  const mustPassVersions = [
+    '0.3.0-rc.3',
+    '0.3.0-rc.4',
+    '0.3.0-rc.5',
+    '0.3.0',
+    '0.4.0-alpha.1',
+    '0.4.0-alpha.3',
+    '0.4.0-rc.1',
+    '0.4.0',
+  ]
+  const mustRejectVersions = [
+    '0.2.3-alpha.4',
+    '0.3.0-rc.2',
+    '0.5.0',
+    '0.5.1',
+    '1.0.0',
+  ]
+
+  for (const dir of publishableDirs) {
+    const manifestPath = resolve(packagesRoot, dir, 'package.json')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    assert.equal(
+      manifest.engines?.dsh,
+      '>=0.3.0-rc.3 <0.5.0',
+      `${manifest.name} must declare engines.dsh ">=0.3.0-rc.3 <0.5.0"`,
+    )
+
+    // Verify shared peerDependencies / dependencies cover both DSH 0.3 and 0.4
+    if (dir !== 'bundle') {
+      assert.equal(
+        manifest.peerDependencies?.['@deepseek-ai/cordis'],
+        '^4.2.0',
+        `${manifest.name} peerDependencies[@deepseek-ai/cordis] must cover 4.2.1+`,
+      )
+      assert.equal(
+        manifest.dependencies?.['@deepseek-ai/schemastery'],
+        '^3.20.1',
+        `${manifest.name} dependencies[@deepseek-ai/schemastery] must cover 3.20.1+`,
+      )
+      if (manifest.dependencies?.zod !== undefined) {
+        assert.equal(manifest.dependencies.zod, '^4.0.0', `${manifest.name} zod range must cover 4.6.6+`)
+      }
+    }
+
+    for (const version of mustPassVersions) {
+      const issue = evaluatePluginCompatibility(manifest, {}, version)
+      assert.equal(
+        issue,
+        undefined,
+        `expected ${manifest.name} to be compatible with DSH ${version}, got ${JSON.stringify(issue)}`,
+      )
+    }
+
+    for (const version of mustRejectVersions) {
+      const issue = evaluatePluginCompatibility(manifest, {}, version)
+      assert.ok(issue, `expected ${manifest.name} to be rejected on DSH ${version}`)
+      assert.equal(issue.runtimeVersion, version)
+      assert.equal(issue.requirements['engines.dsh'], '>=0.3.0-rc.3 <0.5.0')
+      assert.equal(issue.exempted, false)
+    }
+  }
+})
+
+test('cordis.patch.yml mounts all 6 plugins in dependency order and every config validates against its real Schemastery Config', async () => {
   const loaded = loadBundlePatch()
   assert.equal(loaded.path, PATCH_PATH)
   assert.equal(loaded.operations.length, 1)
-  assert.equal(loaded.plugins.length, 5)
-  assert.equal(BUNDLE_PLUGINS.length, 5)
+  assert.equal(loaded.plugins.length, 6)
+  assert.equal(BUNDLE_PLUGINS.length, 6)
 
   assert.deepEqual(
     loaded.plugins.map(p => ({ id: p.id, pkg: p.name })),
@@ -66,16 +138,60 @@ test('cordis.patch.yml mounts all 5 plugins in dependency order and every config
     EXPECTED_PLUGIN_ORDER,
   )
 
+  // Verify BUNDLE_PLUGINS defaults stay strictly aligned with cordis.patch.yml
+  for (let i = 0; i < loaded.plugins.length; i += 1) {
+    assert.deepEqual(loaded.plugins[i].config, BUNDLE_PLUGINS[i].config)
+  }
+
   // Validate every entry resolves to its real workspace package and its config passes Schemastery Config()
+  const expectedNewFieldsByPlugin = {
+    '@dsh-bunny/state': [
+      'minPruneSavingsChars',
+      'contextOffloadMaxEntries',
+      'personalMemoryEnabled',
+      'maxMemoryContextChars',
+      'autoConsolidateEpisodes',
+      'requireHumanApprovalForMemoryUnquarantine',
+    ],
+    '@dsh-bunny/guard': ['requireHumanApprovalForAdminTools', 'reconcileRequiredNeverExpires', 'enforceLethalTrifecta'],
+    '@dsh-bunny/steward': ['enableSessionAllowlist', 'maxInterruptionsPerHour'],
+    '@dsh-bunny/verifier': ['blindToAssistantProse', 'reworkOnSeverity', 'runChecksInParallel'],
+    '@dsh-bunny/hive': ['maxSeatsPerRoom', 'enforceSeatWriteScope'],
+    '@dsh-bunny/heartbeat': [
+      'enabled',
+      'intervalMs',
+      'maxInterruptionsPerHour',
+      'quietHours',
+      'allowCriticalDuringQuietHours',
+      'deliverToIm',
+    ],
+  }
+
   for (const entry of loaded.plugins) {
     const mod = await import(entry.name)
     assert.equal(mod.name, entry.id, `plugin ${entry.name} exported name "${mod.name}" != patch id "${entry.id}"`)
     assert.equal(typeof mod.apply, 'function', `plugin ${entry.name} missing apply()`)
     assert.equal(typeof mod.Config, 'function', `plugin ${entry.name} missing Schemastery Config`)
 
+    // Every live-editable Config field must declare `.volatile()` for DSH volatileForm(Config)
+    const schemaDict = mod.Config.dict ?? {}
+    assert.ok(Object.keys(schemaDict).length > 0, `expected non-empty Config.dict for ${entry.name}`)
+    for (const [fieldName, fieldSchema] of Object.entries(schemaDict)) {
+      assert.equal(
+        fieldSchema?.meta?.volatile,
+        true,
+        `expected ${entry.name} Config.dict.${fieldName}.meta.volatile === true`,
+      )
+    }
+
     // Invoke real Schemastery validation on the patch config
     const parsed = mod.Config(entry.config ?? {})
     assert.ok(parsed && typeof parsed === 'object', `Config() failed for ${entry.name}`)
+
+    // Confirm Phase 1 + Phase 2 + Phase 3 upgraded fields exist on the parsed Config
+    for (const fieldName of expectedNewFieldsByPlugin[entry.name] ?? []) {
+      assert.ok(fieldName in parsed, `expected upgraded field "${fieldName}" on ${entry.name} Config`)
+    }
 
     // Confirm every configured key in cordis.patch.yml matches the parsed volatile value
     for (const [k, expectedVal] of Object.entries(entry.config ?? {})) {

@@ -41,6 +41,18 @@ export interface OutboxClassification {
   readonly isDeliverable: boolean
 }
 
+/** Optional call-context metadata used when classifying Outbox tools. */
+export interface OutboxClassifyOptions {
+  readonly args?: unknown
+  readonly isSubagent?: boolean
+}
+
+/** Structural subset of `@dsh-bunny/guard`'s `BunnyGuardService` used for cross-plugin taint coordination. */
+export interface BunnyGuardLike {
+  markUntrustedInput?(sessionId: string, source: string): void
+  isLethalTrifectaActive?(sessionId: string): boolean
+}
+
 /** Per-agent turn auto-nudge state tracked by the Always-On Steward. */
 export interface StewardTurnState {
   readonly nudgesUsed: number
@@ -51,7 +63,7 @@ export interface StewardTurnState {
 // Config Types
 // ---------------------------------------------------------------------------
 
-/** Live-editable Cordis plugin config schema shape (all 6 fields `.volatile()`). */
+/** Live-editable Cordis plugin config schema shape (all 8 fields `.volatile()`). */
 export interface Config {
   alwaysOn: Volatile<boolean>
   maxAutoNudgesPerTurn: Volatile<number>
@@ -59,6 +71,8 @@ export interface Config {
   outboxDefaultLevel: Volatile<OutboxLevel>
   outboxToolOverrides: Volatile<Record<string, OutboxLevel>>
   requireVerificationBeforeOutboxDeliverable: Volatile<boolean>
+  enableSessionAllowlist: Volatile<boolean>
+  maxInterruptionsPerHour: Volatile<number>
 }
 
 /** Resolved plain-value snapshot of `@dsh-bunny/steward` config. */
@@ -69,6 +83,8 @@ export interface ResolvedConfig {
   readonly outboxDefaultLevel: OutboxLevel
   readonly outboxToolOverrides: Readonly<Record<string, OutboxLevel>>
   readonly requireVerificationBeforeOutboxDeliverable: boolean
+  readonly enableSessionAllowlist: boolean
+  readonly maxInterruptionsPerHour: number
 }
 
 /** Value that may be wrapped in a Cordis `Volatile<T>` handle or supplied directly. */
@@ -88,6 +104,8 @@ export type ConfigInput =
     readonly outboxDefaultLevel?: MaybeVolatile<OutboxLevel>
     readonly outboxToolOverrides?: MaybeVolatile<Record<string, OutboxLevel>>
     readonly requireVerificationBeforeOutboxDeliverable?: MaybeVolatile<boolean>
+    readonly enableSessionAllowlist?: MaybeVolatile<boolean>
+    readonly maxInterruptionsPerHour?: MaybeVolatile<number>
   }
   | undefined
 
@@ -97,7 +115,8 @@ export type ConfigInput =
 
 /**
  * Public Cordis service exposed as `ctx.bunnySteward` for diagnostics,
- * verifier coordination (strict lock during rework windows), and testing.
+ * verifier coordination (strict lock during rework windows and turn-steer sync),
+ * adaptive scrutiny session allowlists, and testing.
  */
 export interface BunnyStewardService {
   /** Read a live resolved snapshot of the plugin configuration. */
@@ -105,13 +124,25 @@ export interface BunnyStewardService {
   /** Classify a proposed `agent/pre-step` message batch under the current inbox policy. */
   classifyInbox(messages: readonly DshUserMessage[], sessionId?: string): InboxClassification
   /** Classify a tool name (or IM publish channel) into L0/L1/L2 under current outbox rules. */
-  classifyOutboxTool(toolName: string): OutboxClassification
+  classifyOutboxTool(toolName: string, options?: OutboxClassifyOptions): OutboxClassification
   /** Read the current turn auto-nudge counter and last nudged step IDs for a session/agent. */
   getTurnState(agentId: string): StewardTurnState
+  /**
+   * Return `true` if Always-On Steward synchronously steered `sessionId`
+   * during the latest `agent/turn-stopping` check for `turn`.
+   * Cleared on `agent/status` `'idle'`, `agent/disposed`, and `session/disposed`.
+   */
+  wasSteeredInTurn(sessionId: string, turn: number): boolean
   /** Explicitly enter or exit a strict inbox lock window (e.g. during silent rework). */
   setStrictLock(sessionId: string, locked: boolean): void
   /** Check whether a session is currently in a strict lock or failed-verification rework window. */
   isStrictLocked(sessionId: string): boolean
+  /** Approve a tool name or `*`-glob pattern for the lifetime of `sessionId` (L1 allowlist). */
+  approveToolForSession(sessionId: string, toolPattern: string): void
+  /** Check whether `toolName` matches any session-scoped approval recorded for `sessionId`. */
+  isApprovedForSession(sessionId: string, toolName: string): boolean
+  /** Clear all session-scoped tool approvals recorded for `sessionId`. */
+  clearSessionApprovals(sessionId: string): void
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -164,8 +195,14 @@ export interface DshSession {
 
 export type DshAgentStatus = 'idle' | 'running'
 
+export interface DshAgentOptions {
+  readonly subagentDepth?: number
+  readonly [key: string]: unknown
+}
+
 export interface DshAgent {
   readonly id: string
+  readonly options?: DshAgentOptions
   readonly session: DshSession
   readonly status?: DshAgentStatus
   steer(message: DshUserMessage): void
@@ -283,6 +320,20 @@ export interface DshImPublishContext {
   readonly operationId?: string
   readonly options?: DshImSendOptions
   readonly final?: boolean
+}
+
+/**
+ * Structural shape for DSH 0.3 (`>=0.3.0-rc.3`) `im/before-send` mutable outgoing draft.
+ */
+export interface DshImBeforeSendOutgoing {
+  readonly chat?: string
+  readonly chatKey?: string
+  readonly original?: unknown
+  content: unknown
+  readonly session?: string
+  readonly operationId?: string
+  readonly options?: DshImSendOptions
+  drop?: string
 }
 
 export interface DshImSendResult {

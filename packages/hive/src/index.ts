@@ -12,19 +12,27 @@ import { ConfigSchema, readConfig } from './config.js'
 import { bunnyHiveDomainSpec, type BunnyHiveDomain } from './domain.js'
 import {
   BUILTIN_DELEGATION_TOOLS,
+  SHELL_EXECUTION_TOOLS,
   extractOutputText,
   extractTargetPaths,
   findOverlappingWriteScopes,
   isFileModifyingTool,
   isPathWithinScope,
+  isShellExecutionTool,
   matchesAnyToolPattern,
   normalizeAbsolutePath,
+  parseThinkStructuredOutput,
+  resolveRealPathWithFallback,
   sanitizeIndependentThinkAllowlist,
   sanitizeSplitWorkAllowlist,
   sanitizeSubagentName,
   toWorkspaceRelativeScopes,
   truncateArgumentsPreview,
 } from './scope-utils.js'
+import {
+  buildThinkSynthesisMatrix,
+  collectDistinctModels,
+} from './synthesis.js'
 import {
   createHiveRoomStatusTool,
   createHiveSeatApproveTool,
@@ -33,8 +41,10 @@ import {
 } from './tools.js'
 import type {
   AgentLike,
+  AgentOptionsLike,
   AgentRegistryLike,
   ApprovalDecision,
+  ApprovalServiceLike,
   ApprovalTicket,
   ApprovalTicketStatus,
   BunnyHiveService,
@@ -42,6 +52,7 @@ import type {
   HiveContextLike,
   HiveRoomMode,
   HiveRoomRecord,
+  HostApprovalPolicy,
   ImServiceLike,
   PreToolDecision,
   ResolvedConfig,
@@ -61,6 +72,7 @@ import type {
   ThinkIndependentlyRequest,
   ThinkIndependentlyResponse,
   ThinkPerspectiveResult,
+  ThinkSynthesisMeta,
   ToolExecution,
 } from './types.js'
 
@@ -95,6 +107,28 @@ function mapStopReasonToSeatStatus(stopReason: string): SeatStatus {
   return 'error'
 }
 
+function getLeadEffectiveApprovalPolicy(
+  approval: ApprovalServiceLike,
+  session: SessionLike,
+): HostApprovalPolicy {
+  if (typeof approval.effectivePolicy === 'function') {
+    try {
+      return approval.effectivePolicy(session)
+    } catch {
+      // Fall through to public overrideOf / config lookup
+    }
+  }
+  if (typeof approval.overrideOf === 'function') {
+    try {
+      const override = approval.overrideOf(session)
+      if (override !== undefined) return override
+    } catch {
+      // Fall through to default config policy
+    }
+  }
+  return approval.config?.policy ?? 'ask'
+}
+
 function buildSplitWorkPrompt(
   roomName: string,
   seatId: string,
@@ -102,6 +136,7 @@ function buildSplitWorkPrompt(
   writeScopes: readonly string[],
   allowedTools: readonly string[] | undefined,
   approvalRequiredTools: readonly string[],
+  allowUnsandboxedShell = false,
 ): string {
   const lines: string[] = [
     `[Hive split-work room="${roomName}" seat="${seatId}"]`,
@@ -109,6 +144,9 @@ function buildSplitWorkPrompt(
   ]
   if (writeScopes.length > 0) {
     lines.push(`Authorized write_scopes (writes outside these paths are blocked): ${writeScopes.join(', ')}`)
+    if (allowUnsandboxedShell) {
+      lines.push('Shell execution tools are enabled for this write-scoped seat and require Lead/human approval on every invocation.')
+    }
   }
   if (allowedTools !== undefined) {
     lines.push(`Allowed tools for this seat: ${allowedTools.join(', ')}`)
@@ -130,12 +168,36 @@ function buildThinkIndependentlyPrompt(
     `[Hive think-independently room="${roomName}" seat="${seatId}" angle="${angle}"]`,
     `Topic: ${topic}`,
     `Assigned Perspective / Angle: ${angle}`,
-    'Instructions: Analyze the topic independently from your assigned angle using read-only tools only. Do not modify files, do not assume or coordinate with other seats, and present your concise independent conclusion and supporting evidence.',
+    'Instructions: Analyze the topic independently from your assigned angle using read-only tools only. Do not modify files, do not assume or coordinate with other seats, and present your concise independent conclusion and supporting evidence (optionally including a JSON block `{ "stance": "...", "confidence": 0.0-1.0, "keyEvidence": [...], "risks": [...] }` for structured synthesis).',
   ]
   if (extraPrompt && extraPrompt.trim().length > 0) {
     lines.push(`Additional perspective guidance: ${extraPrompt.trim()}`)
   }
   return lines.join('\n\n')
+}
+
+function normalizeOptionalRouteValue(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+/**
+ * Build a fresh DSH `SubagentActivationSpec.agentOptions` override object when a seat
+ * declares `provider` and/or `model`. Returns `undefined` when neither is specified so
+ * the child inherits the Lead's current model route untouched (never mutating parent options).
+ */
+function buildSeatAgentOptions(
+  provider: string | undefined,
+  model: string | undefined,
+): AgentOptionsLike | undefined {
+  const cleanProvider = normalizeOptionalRouteValue(provider)
+  const cleanModel = normalizeOptionalRouteValue(model)
+  if (cleanProvider === undefined && cleanModel === undefined) return undefined
+  return {
+    ...(cleanProvider === undefined ? {} : { provider: cleanProvider }),
+    ...(cleanModel === undefined ? {} : { model: cleanModel }),
+  }
 }
 
 function buildLeadApprovalSteerText(ticket: ApprovalTicket, roomName: string): string {
@@ -179,6 +241,46 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
   const restrictedSessions = new WeakSet<SessionLike>()
   /** Track sessions that have already received sandbox writable roots (idempotent across agent/created, subagent/start, session/created). */
   const rootedSessions = new WeakSet<SessionLike>()
+  /** Refcount of active synchronous `wait: true` calls per Lead session (breaks P0-2 approval relay deadlock). */
+  const blockingWaitLeads = new Map<string, number>()
+  /**
+   * Cache of child seat taint captured BEFORE `guard` clears `taintBySession` on `agent/disposed` /
+   * `session/disposed` (in real DSH 0.4, `SubagentManager` disposes child handles before resolving `activation.result`).
+   */
+  const cachedChildTaint = new Map<string, { readonly tainted: true; readonly taintSources: readonly string[] }>()
+
+  const snapshotAndPropagateChildTaint = (
+    childSessionId: string,
+    leadSessionId: string,
+    roomName: string,
+    seatId: string,
+  ): void => {
+    const taint = ctx.bunnyGuard.getTaintState?.(childSessionId)
+    if (!taint || (!taint.hasUntrustedInput && !taint.hasPrivateData)) {
+      return
+    }
+    ctx.bunnyGuard.propagateTaint?.(childSessionId, leadSessionId, `hive:${roomName}:${seatId}`)
+    const existing = cachedChildTaint.get(childSessionId)
+    const taintSources = [...new Set([
+      ...(existing?.taintSources ?? []),
+      ...taint.untrustedSources,
+      ...taint.privateSources,
+    ])]
+    cachedChildTaint.set(childSessionId, { tainted: true, taintSources })
+  }
+
+  const incrementBlockingWait = (leadSessionId: string): void => {
+    blockingWaitLeads.set(leadSessionId, (blockingWaitLeads.get(leadSessionId) ?? 0) + 1)
+  }
+
+  const decrementBlockingWait = (leadSessionId: string): void => {
+    const next = (blockingWaitLeads.get(leadSessionId) ?? 0) - 1
+    if (next <= 0) {
+      blockingWaitLeads.delete(leadSessionId)
+    } else {
+      blockingWaitLeads.set(leadSessionId, next)
+    }
+  }
 
   const getCfg = (): ResolvedConfig => readConfig(config)
 
@@ -213,6 +315,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
 
   ctx.effect(() => () => {
     closed = true
+    cachedChildTaint.clear()
     for (const [ticketId, entry] of [...pendingApprovals.entries()]) {
       pendingApprovals.delete(ticketId)
       entry.cleanup()
@@ -300,6 +403,10 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
 
     try {
       const restrictable = getRestrictableToolNames(agent)
+      const blockShellForScopedSeat = binding.mode === 'split-work'
+        && binding.seat.writeScopes.length > 0
+        && binding.seat.allowUnsandboxedShell !== true
+
       if (binding.mode === 'think-independently') {
         const allow = binding.seat.allowedTools ?? sanitizeIndependentThinkAllowlist(
           getCfg().independentThinkToolAllowlist,
@@ -309,10 +416,14 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
         scopedTools.restrict({ allow: effectiveAllow })
       } else if (binding.seat.allowedTools !== undefined) {
         const allow = sanitizeSplitWorkAllowlist(binding.seat.allowedTools, ctx.bunnyGuard)
+          .filter(toolName => !(blockShellForScopedSeat && isShellExecutionTool(toolName)))
         const effectiveAllow = allow.filter(toolName => toolName !== 'run_code' && restrictable.has(toolName))
         scopedTools.restrict({ allow: effectiveAllow })
       } else {
-        const effectiveDeny = BUILTIN_DELEGATION_TOOLS.filter(toolName => toolName !== 'run_code')
+        const denyList = blockShellForScopedSeat
+          ? [...BUILTIN_DELEGATION_TOOLS, ...SHELL_EXECUTION_TOOLS]
+          : [...BUILTIN_DELEGATION_TOOLS]
+        const effectiveDeny = [...new Set(denyList)].filter(toolName => toolName !== 'run_code')
         scopedTools.restrict({ deny: effectiveDeny })
       }
     } catch (err) {
@@ -403,25 +514,34 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
     registerSeatWritableRoots(session, binding)
   })
 
-  // Clean up runtime writable root grants when child agents/sessions dispose.
+  // Capture and propagate child seat taint BEFORE bunnyGuard clears it on disposal (real DSH 0.4
+  // SubagentManager disposes child handles before resolving `activation.result`), then clean up roots.
   ctx.on('agent/disposed', (payload: { agent?: AgentLike } | AgentLike) => {
     const agent = payload && 'agent' in payload && payload.agent ? payload.agent : (payload as AgentLike | undefined)
     const id = agent?.session?.id ?? agent?.id
     if (id) {
+      const binding = findSeatBinding(id)
+      if (binding !== undefined) {
+        snapshotAndPropagateChildTaint(id, binding.leadSessionId, binding.roomName, binding.seat.seatId)
+      }
       disposeSessionWritableRoots(id)
       leadAgentBySessionId.delete(id)
     }
-  })
+  }, { prepend: true })
 
   ctx.on('session/disposed', (payload: SessionLike | { session?: SessionLike }) => {
     const session = payload && 'session' in payload && payload.session
       ? payload.session
       : (payload as SessionLike | undefined)
     if (session?.id) {
+      const binding = findSeatBinding(session.id)
+      if (binding !== undefined) {
+        snapshotAndPropagateChildTaint(session.id, binding.leadSessionId, binding.roomName, binding.seat.seatId)
+      }
       disposeSessionWritableRoots(session.id)
       leadAgentBySessionId.delete(session.id)
     }
-  })
+  }, { prepend: true })
 
   // -------------------------------------------------------------------------
   // Write-Scope Enforcement Helper (Shared by Pre-Execute & BunnyGuard Hook)
@@ -433,14 +553,30 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
     cfg: ResolvedConfig,
   ): { readonly reason: string; readonly code: 'BUNNY_SEAT_WRITE_SCOPE_DENIED' } | undefined => {
     if (!cfg.enforceSeatWriteScope) return undefined
-    if (!isFileModifyingTool(exec.name)) return undefined
 
     if (binding.mode === 'think-independently') {
+      if (isFileModifyingTool(exec.name) || isShellExecutionTool(exec.name)) {
+        return {
+          reason: `Hive think-independently seat "${binding.seat.seatId}" in room "${binding.roomId}" is strictly read-only and cannot invoke tool "${exec.name}".`,
+          code: 'BUNNY_SEAT_WRITE_SCOPE_DENIED',
+        }
+      }
+      return undefined
+    }
+
+    // Hard-deny shell execution tools on write-scoped split-work seats unless allow_unsandboxed_shell is explicitly granted.
+    if (
+      binding.seat.writeScopes.length > 0
+      && binding.seat.allowUnsandboxedShell !== true
+      && isShellExecutionTool(exec.name)
+    ) {
       return {
-        reason: `Hive think-independently seat "${binding.seat.seatId}" in room "${binding.roomId}" is strictly read-only and cannot invoke file-modifying tool "${exec.name}".`,
+        reason: `Hive split-work seat "${binding.seat.seatId}" in room "${binding.roomId}" has write_scopes [${binding.seat.writeScopes.join(', ')}] and cannot invoke shell tool "${exec.name}" unless allow_unsandboxed_shell is explicitly enabled.`,
         code: 'BUNNY_SEAT_WRITE_SCOPE_DENIED',
       }
     }
+
+    if (!isFileModifyingTool(exec.name)) return undefined
 
     if (binding.seat.writeScopes.length === 0) {
       return undefined
@@ -448,6 +584,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
 
     const baseCwd = safeResolveCwd(exec.agent, ctx)
     const rawTargets = extractTargetPaths(exec.name, exec.arguments)
+    const resolvedScopes = binding.seat.writeScopes.map(scope => resolveRealPathWithFallback(scope))
     for (const rawTarget of rawTargets) {
       if (rawTarget.includes('\0')) {
         return {
@@ -455,8 +592,9 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
           code: 'BUNNY_SEAT_WRITE_SCOPE_DENIED',
         }
       }
-      const resolvedTarget = normalizeAbsolutePath(rawTarget, baseCwd)
-      const allowed = binding.seat.writeScopes.some(scope => isPathWithinScope(resolvedTarget, scope))
+      const normalizedTarget = normalizeAbsolutePath(rawTarget, baseCwd)
+      const resolvedTarget = resolveRealPathWithFallback(normalizedTarget)
+      const allowed = resolvedScopes.some(scope => isPathWithinScope(resolvedTarget, scope))
       if (!allowed) {
         return {
           reason: `Hive seat "${binding.seat.seatId}" in room "${binding.roomId}" cannot modify "${resolvedTarget}" via "${exec.name}": path is outside authorized write_scopes [${binding.seat.writeScopes.join(', ')}].`,
@@ -571,21 +709,159 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
 
     if (cfg.escalateChildApprovalsToIm) {
       const im = ctx.get<ImServiceLike>('im')
-      if (im && typeof im.sendMarkdown === 'function') {
+      if (im && (typeof im.sendMarkdown === 'function' || typeof im.send === 'function')) {
         try {
-          await im.sendMarkdown(
-            binding.leadSessionId,
-            noticeText,
-            {
-              session: binding.leadSessionId,
-              operationId: `hive-approval:${ticket.ticketId}`,
-            },
-          )
+          const sendOptions = {
+            session: binding.leadSessionId,
+            operationId: `hive-approval:${ticket.ticketId}`,
+          }
+          if (typeof im.sendMarkdown === 'function') {
+            await im.sendMarkdown(binding.leadSessionId, noticeText, sendOptions)
+          } else {
+            await im.send!(binding.leadSessionId, noticeText, sendOptions)
+          }
         } catch (err) {
           logger.warn('bunny-hive: IM approval escalation failed for ticket %s: %s', ticket.ticketId, String(err))
         }
       }
     }
+  }
+
+  const tryLeadNativeApproval = async (
+    ticket: ApprovalTicket,
+    exec: Readonly<ToolExecution>,
+    binding: SeatBinding,
+    timeoutMs: number,
+  ): Promise<ApprovalOutcome | undefined> => {
+    if ((blockingWaitLeads.get(binding.leadSessionId) ?? 0) <= 0) {
+      return undefined
+    }
+
+    const leadAgent = ctx.get<AgentRegistryLike>('agents')?.get(binding.leadSessionId)
+      ?? leadAgentBySessionId.get(binding.leadSessionId)
+    if (!leadAgent) {
+      return undefined
+    }
+
+    const approval = ctx.get<ApprovalServiceLike>('approval')
+    if (!approval || typeof approval.request !== 'function') {
+      return undefined
+    }
+
+    if (getLeadEffectiveApprovalPolicy(approval, leadAgent.session) === 'never') {
+      return undefined
+    }
+
+    const reasonSuffix = ticket.requestReason ? ` — ${ticket.requestReason}` : ''
+    const enReason = `[Hive Seat "${binding.seat.seatId}" in room "${binding.roomName}"] requests approval to call "${exec.name}" (args: ${ticket.argumentsPreview})${reasonSuffix}`
+    const zhReason = `[Hive 子席位 "${binding.seat.seatId}" · 房间 "${binding.roomName}"] 请求审批调用工具 "${exec.name}" (参数: ${ticket.argumentsPreview})${reasonSuffix}`
+
+    const relayAc = new AbortController()
+    let timedOut = false
+    const onExecAbort = (): void => {
+      relayAc.abort()
+    }
+    exec.signal.addEventListener('abort', onExecAbort, { once: true })
+    const timer = setTimeout(() => {
+      timedOut = true
+      relayAc.abort()
+    }, timeoutMs)
+
+    let rawOutcome: string | undefined
+    let approvalThrew = false
+
+    try {
+      const requestPromise = Promise.resolve().then(() =>
+        approval.request({
+          agent: leadAgent,
+          toolName: exec.name,
+          callId: exec.callId,
+          reason: enReason,
+          displayReason: {
+            en: enReason,
+            zh: zhReason,
+          },
+          signal: relayAc.signal,
+        }),
+      )
+
+      rawOutcome = await new Promise<string>((resolve, reject) => {
+        const onRelayAbort = (): void => {
+          resolve('cancelled')
+        }
+        if (relayAc.signal.aborted) {
+          resolve('cancelled')
+          return
+        }
+        relayAc.signal.addEventListener('abort', onRelayAbort, { once: true })
+        requestPromise.then(
+          (value) => {
+            relayAc.signal.removeEventListener('abort', onRelayAbort)
+            resolve(value)
+          },
+          (err) => {
+            relayAc.signal.removeEventListener('abort', onRelayAbort)
+            reject(err)
+          },
+        )
+      })
+    } catch (err) {
+      approvalThrew = true
+      logger.warn(
+        'bunny-hive: Lead native approval.request failed for ticket %s (falling back to async relay): %s',
+        ticket.ticketId,
+        String(err),
+      )
+    } finally {
+      clearTimeout(timer)
+      exec.signal.removeEventListener('abort', onExecAbort)
+    }
+
+    if (timedOut) {
+      const reason = `Child approval ticket "${ticket.ticketId}" timed out after ${timeoutMs}ms waiting for Lead human approval.`
+      await updateTicketStatus(binding.roomId, ticket.ticketId, 'timed_out', reason).catch(() => undefined)
+      return { approved: false, status: 'timed_out', reason }
+    }
+
+    if (exec.signal.aborted) {
+      const reason = `Child approval ticket "${ticket.ticketId}" cancelled: execution signal aborted.`
+      await updateTicketStatus(binding.roomId, ticket.ticketId, 'cancelled', reason).catch(() => undefined)
+      return { approved: false, status: 'cancelled', reason }
+    }
+
+    if (approvalThrew) {
+      return undefined
+    }
+
+    if (rawOutcome === 'allowed-once' || rawOutcome === 'allowed-session') {
+      const reason = `Approved via Lead native human approval (${rawOutcome}).`
+      await updateTicketStatus(binding.roomId, ticket.ticketId, 'approved', reason).catch(() => undefined)
+      return { approved: true, status: 'approved', reason }
+    }
+
+    if (rawOutcome === 'rejected') {
+      const reason = `Denied via Lead native human approval for seat "${binding.seat.seatId}" calling "${exec.name}".`
+      await updateTicketStatus(binding.roomId, ticket.ticketId, 'denied', reason).catch(() => undefined)
+      return { approved: false, status: 'denied', reason }
+    }
+
+    if (rawOutcome === 'cancelled') {
+      const reason = `Child approval ticket "${ticket.ticketId}" cancelled in Lead native human approval.`
+      await updateTicketStatus(binding.roomId, ticket.ticketId, 'cancelled', reason).catch(() => undefined)
+      return { approved: false, status: 'cancelled', reason }
+    }
+
+    if (rawOutcome === 'unavailable') {
+      logger.debug(
+        'bunny-hive: Lead native approval answerer unavailable for ticket %s; falling back to async steer/IM relay',
+        ticket.ticketId,
+      )
+      return undefined
+    }
+
+    const reason = `Denied via Lead native human approval (unexpected outcome "${String(rawOutcome)}").`
+    await updateTicketStatus(binding.roomId, ticket.ticketId, 'denied', reason).catch(() => undefined)
+    return { approved: false, status: 'denied', reason }
   }
 
   const runUnifiedApprovalRelay = async (
@@ -622,10 +898,17 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
       }
     }
 
-    // Persist pending ticket BEFORE notifying Lead/IM so hive_seat_approve/hive_room_status see it immediately.
+    // Persist pending ticket BEFORE notifying Lead/IM or prompting native Lead approval UI.
     await persistApprovalTicket(binding.roomId, ticket)
 
     const timeoutMs = cfg.approvalRelayTimeoutMs
+
+    // P0-2: When Lead is synchronously blocked in `wait: true`, escalate directly to Lead's
+    // native DSH human approval UI so the call resolves without deadlocking on `leadAgent.steer()`.
+    const nativeOutcome = await tryLeadNativeApproval(ticket, exec, binding, timeoutMs)
+    if (nativeOutcome !== undefined) {
+      return nativeOutcome
+    }
 
     const outcome = await new Promise<ApprovalOutcome>((resolve) => {
       let settled = false
@@ -686,7 +969,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
 
     const cfg = getCfg()
 
-    // 1. Hard write-scope enforcement (blocks out-of-scope & traversal paths before approval relay).
+    // 1. Hard write-scope enforcement (blocks out-of-scope, symlink escapes, traversal paths, and unsandboxed shell before approval relay).
     const writeViolation = evaluateWriteScopePolicy(exec, binding, cfg)
     if (writeViolation !== undefined) {
       return {
@@ -699,12 +982,21 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
       }
     }
 
-    // 2. Explicit approval-required tools for this seat -> suspend via unified approval relay (NEVER return 'ask').
-    const requiresSeatApproval = binding.seat.approvalRequiredTools.length > 0
-      && matchesAnyToolPattern(exec.name, binding.seat.approvalRequiredTools)
+    // 2. Explicit approval-required tools (and unsandboxed shell on write-scoped seats) -> suspend via unified approval relay (NEVER return 'ask').
+    const requiresUnsandboxedShellApproval = binding.mode === 'split-work'
+      && binding.seat.writeScopes.length > 0
+      && binding.seat.allowUnsandboxedShell === true
+      && isShellExecutionTool(exec.name)
+
+    const requiresSeatApproval = requiresUnsandboxedShellApproval
+      || (binding.seat.approvalRequiredTools.length > 0
+        && matchesAnyToolPattern(exec.name, binding.seat.approvalRequiredTools))
 
     if (requiresSeatApproval) {
-      const outcome = await runUnifiedApprovalRelay(exec, binding, cfg)
+      const shellApprovalReason = requiresUnsandboxedShellApproval
+        ? `Shell tool "${exec.name}" invoked on write-scoped seat "${binding.seat.seatId}" (allow_unsandboxed_shell=true)`
+        : undefined
+      const outcome = await runUnifiedApprovalRelay(exec, binding, cfg, shellApprovalReason)
       if (!outcome.approved) {
         return {
           kind: 'deny',
@@ -746,6 +1038,25 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
 
     return downstream
   }, { prepend: true })
+
+  // -------------------------------------------------------------------------
+  // Cross-Agent Taint Propagation Helper (P1-2: Can CaMeLs Talk?)
+  // -------------------------------------------------------------------------
+
+  const collectAndPropagateChildTaint = (
+    childSessionId: string,
+    leadSessionId: string,
+    roomName: string,
+    seatId: string,
+  ): { readonly tainted?: true; readonly taintSources?: readonly string[] } => {
+    snapshotAndPropagateChildTaint(childSessionId, leadSessionId, roomName, seatId)
+    const cached = cachedChildTaint.get(childSessionId)
+    if (cached === undefined) {
+      return {}
+    }
+    cachedChildTaint.delete(childSessionId)
+    return cached
+  }
 
   // -------------------------------------------------------------------------
   // Optional Agent Teams Task Sync Helper
@@ -952,18 +1263,29 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
         }
         seenSeatIds.add(seatId)
 
-        const writeScopes = [...new Set((seat.write_scopes ?? []).map(p => normalizeAbsolutePath(p, baseCwd)))]
+        const writeScopes = [...new Set(
+          (seat.write_scopes ?? []).map(p => resolveRealPathWithFallback(normalizeAbsolutePath(p, baseCwd))),
+        )]
+        const allowUnsandboxedShell = seat.allow_unsandboxed_shell === true
+        const blockShell = writeScopes.length > 0 && !allowUnsandboxedShell
         const allowedTools = seat.allowed_tools !== undefined
           ? sanitizeSplitWorkAllowlist(seat.allowed_tools, ctx.bunnyGuard)
+            .filter(toolName => !(blockShell && isShellExecutionTool(toolName)))
           : undefined
         const approvalRequiredTools = [...new Set((seat.approval_required_tools ?? []).map(t => t.trim()).filter(Boolean))]
+
+        const provider = normalizeOptionalRouteValue(seat.provider)
+        const model = normalizeOptionalRouteValue(seat.model)
 
         return {
           seatId,
           prompt: seat.prompt,
+          ...(provider === undefined ? {} : { provider }),
+          ...(model === undefined ? {} : { model }),
           writeScopes,
           allowedTools,
           approvalRequiredTools,
+          allowUnsandboxedShell,
         }
       })
 
@@ -1018,9 +1340,12 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
           childSessionId,
           subagentName,
           prompt: item.prompt,
+          ...(item.provider === undefined ? {} : { provider: item.provider }),
+          ...(item.model === undefined ? {} : { model: item.model }),
           ...(item.allowedTools === undefined ? {} : { allowedTools: item.allowedTools }),
           writeScopes: item.writeScopes,
           approvalRequiredTools: item.approvalRequiredTools,
+          allowUnsandboxedShell: item.allowUnsandboxedShell,
           ...(teamTask === undefined ? {} : { teamTaskId: teamTask.id, teamTaskRevision: teamTask.revision }),
           status: 'running',
         }
@@ -1050,141 +1375,172 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
       }
       await roomsTable.put(roomId, roomRecord)
 
-      const activations: Array<{ seat: SeatSpec; activation?: SubagentActivationLike; spawnError?: string }> =
-        await Promise.all(
-          seats.map(async (seat) => {
-            try {
-              const activation = await ctx.subagents.startActivation({
-                provider: 'spawn',
-                label: `[${roomName}] ${seat.seatId}`,
-                name: seat.subagentName,
-                childId: seat.childSessionId,
-                prompt: [{
-                  type: 'text',
-                  text: buildSplitWorkPrompt(
+      const wait = request.wait !== false
+      if (wait) {
+        incrementBlockingWait(leadAgent.session.id)
+      }
+
+      try {
+        const activations: Array<{ seat: SeatSpec; activation?: SubagentActivationLike; spawnError?: string }> =
+          await Promise.all(
+            seats.map(async (seat) => {
+              try {
+                const seatAgentOptions = buildSeatAgentOptions(seat.provider, seat.model)
+                const activation = await ctx.subagents.startActivation({
+                  provider: 'spawn',
+                  label: `[${roomName}] ${seat.seatId}`,
+                  name: seat.subagentName,
+                  childId: seat.childSessionId,
+                  prompt: [{
+                    type: 'text',
+                    text: buildSplitWorkPrompt(
+                      roomName,
+                      seat.seatId,
+                      seat.prompt,
+                      seat.writeScopes,
+                      seat.allowedTools,
+                      seat.approvalRequiredTools,
+                      seat.allowUnsandboxedShell === true,
+                    ),
+                  }],
+                  parent: leadAgent,
+                  signal,
+                  delivery: 'caller',
+                  ...(seatAgentOptions === undefined ? {} : { agentOptions: seatAgentOptions }),
+                })
+
+                // Re-index if provider allocated a different childId than requested.
+                if (activation.childId !== seat.childSessionId) {
+                  seatBySessionId.delete(seat.childSessionId)
+                  const reboundSeat: SeatSpec = { ...seat, childSessionId: activation.childId }
+                  const binding: SeatBinding = {
+                    roomId,
                     roomName,
-                    seat.seatId,
-                    seat.prompt,
-                    seat.writeScopes,
-                    seat.allowedTools,
-                    seat.approvalRequiredTools,
-                  ),
-                }],
-                parent: leadAgent,
-                signal,
-                delivery: 'caller',
-              })
-
-              // Re-index if provider allocated a different childId than requested.
-              if (activation.childId !== seat.childSessionId) {
-                seatBySessionId.delete(seat.childSessionId)
-                const reboundSeat: SeatSpec = { ...seat, childSessionId: activation.childId }
-                const binding: SeatBinding = {
-                  roomId,
-                  roomName,
-                  leadSessionId: leadAgent.session.id,
-                  mode: 'split-work',
-                  seat: reboundSeat,
+                    leadSessionId: leadAgent.session.id,
+                    mode: 'split-work',
+                    seat: reboundSeat,
+                  }
+                  seatBySessionId.set(activation.childId, binding)
+                  await updateSeatInRoom(roomId, seat.seatId, { childSessionId: activation.childId })
+                  const childAgent = ctx.get<AgentRegistryLike>('agents')?.get(activation.childId)
+                  if (childAgent) bindSeatToAgent(childAgent, binding)
+                  return { seat: reboundSeat, activation }
                 }
-                seatBySessionId.set(activation.childId, binding)
-                await updateSeatInRoom(roomId, seat.seatId, { childSessionId: activation.childId })
-                const childAgent = ctx.get<AgentRegistryLike>('agents')?.get(activation.childId)
-                if (childAgent) bindSeatToAgent(childAgent, binding)
-                return { seat: reboundSeat, activation }
+
+                return { seat, activation }
+              } catch (err) {
+                const message = err instanceof Error ? err.message : String(err)
+                await updateSeatInRoom(roomId, seat.seatId, {
+                  status: 'error',
+                  stopReason: 'error',
+                  diagnostic: message,
+                }).catch(() => undefined)
+                return { seat: { ...seat, status: 'error' as const, stopReason: 'error', diagnostic: message }, spawnError: message }
               }
+            }),
+          )
 
-              return { seat, activation }
-            } catch (err) {
-              const message = err instanceof Error ? err.message : String(err)
-              await updateSeatInRoom(roomId, seat.seatId, {
-                status: 'error',
-                stopReason: 'error',
-                diagnostic: message,
-              }).catch(() => undefined)
-              return { seat: { ...seat, status: 'error' as const, stopReason: 'error', diagnostic: message }, spawnError: message }
+        const settlePromises = activations.map(async ({ seat, activation, spawnError }): Promise<SplitWorkSeatResult> => {
+          if (!activation) {
+            return {
+              seatId: seat.seatId,
+              childSessionId: seat.childSessionId,
+              subagentName: seat.subagentName,
+              ...(seat.provider === undefined ? {} : { provider: seat.provider }),
+              ...(seat.model === undefined ? {} : { model: seat.model }),
+              status: 'error',
+              writeScopes: seat.writeScopes,
+              ...(seat.allowedTools === undefined ? {} : { allowedTools: seat.allowedTools }),
+              ...(seat.allowUnsandboxedShell ? { allowUnsandboxedShell: true } : {}),
+              ...(seat.teamTaskId === undefined ? {} : { teamTaskId: seat.teamTaskId }),
+              stopReason: 'error',
+              ...(spawnError === undefined ? {} : { diagnostic: spawnError }),
             }
-          }),
-        )
+          }
 
-      const settlePromises = activations.map(async ({ seat, activation, spawnError }): Promise<SplitWorkSeatResult> => {
-        if (!activation) {
+          let subResult: SubagentResultLike
+          try {
+            subResult = await activation.result
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err)
+            subResult = { output: [], stopReason: 'error', diagnostic: message }
+          }
+
+          const status = mapStopReasonToSeatStatus(subResult.stopReason)
+          const outputText = extractOutputText(subResult.output)
+          const taintInfo = collectAndPropagateChildTaint(
+            seat.childSessionId,
+            leadAgent.session.id,
+            roomName,
+            seat.seatId,
+          )
+
+          await updateSeatInRoom(roomId, seat.seatId, {
+            status,
+            stopReason: subResult.stopReason,
+            outputText,
+            ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
+            ...(taintInfo.tainted ? { tainted: true, taintSources: taintInfo.taintSources } : {}),
+          }).catch(() => undefined)
+
+          if (status === 'completed') {
+            await completeTeamTaskBestEffort(leadAgent, seat)
+          }
+
           return {
             seatId: seat.seatId,
             childSessionId: seat.childSessionId,
             subagentName: seat.subagentName,
-            status: 'error',
+            ...(seat.provider === undefined ? {} : { provider: seat.provider }),
+            ...(seat.model === undefined ? {} : { model: seat.model }),
+            status,
             writeScopes: seat.writeScopes,
             ...(seat.allowedTools === undefined ? {} : { allowedTools: seat.allowedTools }),
+            ...(seat.allowUnsandboxedShell ? { allowUnsandboxedShell: true } : {}),
             ...(seat.teamTaskId === undefined ? {} : { teamTaskId: seat.teamTaskId }),
-            stopReason: 'error',
-            ...(spawnError === undefined ? {} : { diagnostic: spawnError }),
+            stopReason: subResult.stopReason,
+            outputText,
+            ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
+            ...(taintInfo.tainted ? { tainted: true, taintSources: taintInfo.taintSources } : {}),
+          }
+        })
+
+        if (!wait) {
+          // Let background settlement update roomsTable without unhandled rejection.
+          void Promise.all(settlePromises).catch(() => undefined)
+          return {
+            roomId,
+            roomName,
+            mode: 'split-work',
+            waited: false,
+            seats: activations.map(({ seat, spawnError }) => ({
+              seatId: seat.seatId,
+              childSessionId: seat.childSessionId,
+              subagentName: seat.subagentName,
+              ...(seat.provider === undefined ? {} : { provider: seat.provider }),
+              ...(seat.model === undefined ? {} : { model: seat.model }),
+              status: spawnError ? 'error' : 'running',
+              writeScopes: seat.writeScopes,
+              ...(seat.allowedTools === undefined ? {} : { allowedTools: seat.allowedTools }),
+              ...(seat.allowUnsandboxedShell ? { allowUnsandboxedShell: true } : {}),
+              ...(seat.teamTaskId === undefined ? {} : { teamTaskId: seat.teamTaskId }),
+              ...(spawnError === undefined ? {} : { stopReason: 'error', diagnostic: spawnError }),
+            })),
           }
         }
 
-        let subResult: SubagentResultLike
-        try {
-          subResult = await activation.result
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err)
-          subResult = { output: [], stopReason: 'error', diagnostic: message }
-        }
-
-        const status = mapStopReasonToSeatStatus(subResult.stopReason)
-        const outputText = extractOutputText(subResult.output)
-        await updateSeatInRoom(roomId, seat.seatId, {
-          status,
-          stopReason: subResult.stopReason,
-          outputText,
-          ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
-        }).catch(() => undefined)
-
-        if (status === 'completed') {
-          await completeTeamTaskBestEffort(leadAgent, seat)
-        }
-
-        return {
-          seatId: seat.seatId,
-          childSessionId: seat.childSessionId,
-          subagentName: seat.subagentName,
-          status,
-          writeScopes: seat.writeScopes,
-          ...(seat.allowedTools === undefined ? {} : { allowedTools: seat.allowedTools }),
-          ...(seat.teamTaskId === undefined ? {} : { teamTaskId: seat.teamTaskId }),
-          stopReason: subResult.stopReason,
-          outputText,
-          ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
-        }
-      })
-
-      const wait = request.wait !== false
-      if (!wait) {
-        // Let background settlement update roomsTable without unhandled rejection.
-        void Promise.all(settlePromises).catch(() => undefined)
+        const settledSeats = await Promise.all(settlePromises)
         return {
           roomId,
           roomName,
           mode: 'split-work',
-          waited: false,
-          seats: activations.map(({ seat, spawnError }) => ({
-            seatId: seat.seatId,
-            childSessionId: seat.childSessionId,
-            subagentName: seat.subagentName,
-            status: spawnError ? 'error' : 'running',
-            writeScopes: seat.writeScopes,
-            ...(seat.allowedTools === undefined ? {} : { allowedTools: seat.allowedTools }),
-            ...(seat.teamTaskId === undefined ? {} : { teamTaskId: seat.teamTaskId }),
-            ...(spawnError === undefined ? {} : { stopReason: 'error', diagnostic: spawnError }),
-          })),
+          waited: true,
+          seats: settledSeats,
         }
-      }
-
-      const settledSeats = await Promise.all(settlePromises)
-      return {
-        roomId,
-        roomName,
-        mode: 'split-work',
-        waited: true,
-        seats: settledSeats,
+      } finally {
+        if (wait) {
+          decrementBlockingWait(leadAgent.session.id)
+        }
       }
     },
 
@@ -1240,6 +1596,8 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
       const seats: SeatSpec[] = request.perspectives.map((p, idx) => {
         const seatId = p.seat_id.trim()
         const angle = p.angle.trim()
+        const provider = normalizeOptionalRouteValue(p.provider)
+        const model = normalizeOptionalRouteValue(p.model)
         const childSessionId = randomUUID()
         const subagentName = sanitizeSubagentName(roomTag, seatId, idx)
         const promptText = buildThinkIndependentlyPrompt(roomName, topic, seatId, angle, p.prompt)
@@ -1249,9 +1607,12 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
           subagentName,
           prompt: promptText,
           angle,
+          ...(provider === undefined ? {} : { provider }),
+          ...(model === undefined ? {} : { model }),
           allowedTools: safeToolAllowlist,
           writeScopes: [],
           approvalRequiredTools: [],
+          allowUnsandboxedShell: false,
           status: 'running',
         }
       })
@@ -1279,122 +1640,170 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
       }
       await roomsTable.put(roomId, roomRecord)
 
-      const activations = await Promise.all(
-        seats.map(async (seat) => {
-          try {
-            const activation = await ctx.subagents.startActivation({
-              provider: 'spawn',
-              label: `[${roomName}] ${seat.seatId}`,
-              name: seat.subagentName,
-              childId: seat.childSessionId,
-              prompt: [{ type: 'text', text: seat.prompt }],
-              parent: leadAgent,
-              signal,
-              delivery: 'caller',
-            })
+      const wait = request.wait !== false
+      if (wait) {
+        incrementBlockingWait(leadAgent.session.id)
+      }
 
-            if (activation.childId !== seat.childSessionId) {
-              seatBySessionId.delete(seat.childSessionId)
-              const reboundSeat: SeatSpec = { ...seat, childSessionId: activation.childId }
-              const binding: SeatBinding = {
-                roomId,
-                roomName,
-                leadSessionId: leadAgent.session.id,
-                mode: 'think-independently',
-                seat: reboundSeat,
+      try {
+        const activations = await Promise.all(
+          seats.map(async (seat) => {
+            try {
+              const seatAgentOptions = buildSeatAgentOptions(seat.provider, seat.model)
+              const activation = await ctx.subagents.startActivation({
+                provider: 'spawn',
+                label: `[${roomName}] ${seat.seatId}`,
+                name: seat.subagentName,
+                childId: seat.childSessionId,
+                prompt: [{ type: 'text', text: seat.prompt }],
+                parent: leadAgent,
+                signal,
+                delivery: 'caller',
+                ...(seatAgentOptions === undefined ? {} : { agentOptions: seatAgentOptions }),
+              })
+
+              if (activation.childId !== seat.childSessionId) {
+                seatBySessionId.delete(seat.childSessionId)
+                const reboundSeat: SeatSpec = { ...seat, childSessionId: activation.childId }
+                const binding: SeatBinding = {
+                  roomId,
+                  roomName,
+                  leadSessionId: leadAgent.session.id,
+                  mode: 'think-independently',
+                  seat: reboundSeat,
+                }
+                seatBySessionId.set(activation.childId, binding)
+                await updateSeatInRoom(roomId, seat.seatId, { childSessionId: activation.childId })
+                const childAgent = ctx.get<AgentRegistryLike>('agents')?.get(activation.childId)
+                if (childAgent) bindSeatToAgent(childAgent, binding)
+                return { seat: reboundSeat, activation }
               }
-              seatBySessionId.set(activation.childId, binding)
-              await updateSeatInRoom(roomId, seat.seatId, { childSessionId: activation.childId })
-              const childAgent = ctx.get<AgentRegistryLike>('agents')?.get(activation.childId)
-              if (childAgent) bindSeatToAgent(childAgent, binding)
-              return { seat: reboundSeat, activation }
-            }
 
-            return { seat, activation }
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err)
-            await updateSeatInRoom(roomId, seat.seatId, {
+              return { seat, activation }
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err)
+              await updateSeatInRoom(roomId, seat.seatId, {
+                status: 'error',
+                stopReason: 'error',
+                diagnostic: message,
+              }).catch(() => undefined)
+              return { seat: { ...seat, status: 'error' as const, stopReason: 'error', diagnostic: message }, spawnError: message }
+            }
+          }),
+        )
+
+        const settlePromises = activations.map(async ({ seat, activation, spawnError }): Promise<ThinkPerspectiveResult> => {
+          if (!activation) {
+            return {
+              seatId: seat.seatId,
+              angle: seat.angle ?? '',
+              childSessionId: seat.childSessionId,
+              subagentName: seat.subagentName,
+              ...(seat.provider === undefined ? {} : { provider: seat.provider }),
+              ...(seat.model === undefined ? {} : { model: seat.model }),
               status: 'error',
               stopReason: 'error',
-              diagnostic: message,
-            }).catch(() => undefined)
-            return { seat: { ...seat, status: 'error' as const, stopReason: 'error', diagnostic: message }, spawnError: message }
+              ...(spawnError === undefined ? {} : { diagnostic: spawnError }),
+            }
           }
-        }),
-      )
 
-      const settlePromises = activations.map(async ({ seat, activation, spawnError }): Promise<ThinkPerspectiveResult> => {
-        if (!activation) {
+          let subResult: SubagentResultLike
+          try {
+            subResult = await activation.result
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err)
+            subResult = { output: [], stopReason: 'error', diagnostic: message }
+          }
+
+          const status = mapStopReasonToSeatStatus(subResult.stopReason)
+          const conclusion = extractOutputText(subResult.output)
+          const structured = parseThinkStructuredOutput(conclusion)
+          const taintInfo = collectAndPropagateChildTaint(
+            seat.childSessionId,
+            leadAgent.session.id,
+            roomName,
+            seat.seatId,
+          )
+
+          await updateSeatInRoom(roomId, seat.seatId, {
+            status,
+            stopReason: subResult.stopReason,
+            outputText: conclusion,
+            ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
+            ...(taintInfo.tainted ? { tainted: true, taintSources: taintInfo.taintSources } : {}),
+          }).catch(() => undefined)
+
           return {
             seatId: seat.seatId,
             angle: seat.angle ?? '',
             childSessionId: seat.childSessionId,
             subagentName: seat.subagentName,
-            status: 'error',
-            stopReason: 'error',
-            ...(spawnError === undefined ? {} : { diagnostic: spawnError }),
+            ...(seat.provider === undefined ? {} : { provider: seat.provider }),
+            ...(seat.model === undefined ? {} : { model: seat.model }),
+            status,
+            stopReason: subResult.stopReason,
+            conclusion,
+            ...(structured === undefined ? {} : { structured }),
+            ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
+            ...(taintInfo.tainted ? { tainted: true, taintSources: taintInfo.taintSources } : {}),
+          }
+        })
+
+        if (!wait) {
+          void Promise.all(settlePromises).catch(() => undefined)
+          const perspectives: ThinkPerspectiveResult[] = activations.map(({ seat, spawnError }) => ({
+            seatId: seat.seatId,
+            angle: seat.angle ?? '',
+            childSessionId: seat.childSessionId,
+            subagentName: seat.subagentName,
+            ...(seat.provider === undefined ? {} : { provider: seat.provider }),
+            ...(seat.model === undefined ? {} : { model: seat.model }),
+            status: spawnError ? 'error' : 'running',
+            ...(spawnError === undefined ? {} : { stopReason: 'error', diagnostic: spawnError }),
+          }))
+          const synthesisMeta: ThinkSynthesisMeta = {
+            totalSeats: perspectives.length,
+            completedSeats: 0,
+            taintedSeats: 0,
+            distinctModels: collectDistinctModels(perspectives),
+          }
+          const synthesisMatrix = buildThinkSynthesisMatrix(perspectives)
+          return {
+            roomId,
+            roomName,
+            topic,
+            mode: 'think-independently',
+            waited: false,
+            toolAllowlist: safeToolAllowlist,
+            perspectives,
+            synthesisMeta,
+            synthesisMatrix,
           }
         }
 
-        let subResult: SubagentResultLike
-        try {
-          subResult = await activation.result
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err)
-          subResult = { output: [], stopReason: 'error', diagnostic: message }
+        const settled = await Promise.all(settlePromises)
+        const synthesisMeta: ThinkSynthesisMeta = {
+          totalSeats: settled.length,
+          completedSeats: settled.filter(p => p.status === 'completed').length,
+          taintedSeats: settled.filter(p => p.tainted === true).length,
+          distinctModels: collectDistinctModels(settled),
         }
-
-        const status = mapStopReasonToSeatStatus(subResult.stopReason)
-        const conclusion = extractOutputText(subResult.output)
-        await updateSeatInRoom(roomId, seat.seatId, {
-          status,
-          stopReason: subResult.stopReason,
-          outputText: conclusion,
-          ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
-        }).catch(() => undefined)
-
-        return {
-          seatId: seat.seatId,
-          angle: seat.angle ?? '',
-          childSessionId: seat.childSessionId,
-          subagentName: seat.subagentName,
-          status,
-          stopReason: subResult.stopReason,
-          conclusion,
-          ...(subResult.diagnostic === undefined ? {} : { diagnostic: subResult.diagnostic }),
-        }
-      })
-
-      const wait = request.wait !== false
-      if (!wait) {
-        void Promise.all(settlePromises).catch(() => undefined)
+        const synthesisMatrix = buildThinkSynthesisMatrix(settled)
         return {
           roomId,
           roomName,
           topic,
           mode: 'think-independently',
-          waited: false,
+          waited: true,
           toolAllowlist: safeToolAllowlist,
-          perspectives: activations.map(({ seat, spawnError }) => ({
-            seatId: seat.seatId,
-            angle: seat.angle ?? '',
-            childSessionId: seat.childSessionId,
-            subagentName: seat.subagentName,
-            status: spawnError ? 'error' : 'running',
-            ...(spawnError === undefined ? {} : { stopReason: 'error', diagnostic: spawnError }),
-          })),
+          perspectives: settled,
+          synthesisMeta,
+          synthesisMatrix,
         }
-      }
-
-      const settled = await Promise.all(settlePromises)
-      return {
-        roomId,
-        roomName,
-        topic,
-        mode: 'think-independently',
-        waited: true,
-        toolAllowlist: safeToolAllowlist,
-        perspectives: settled,
+      } finally {
+        if (wait) {
+          decrementBlockingWait(leadAgent.session.id)
+        }
       }
     },
   }
@@ -1424,15 +1833,19 @@ export {
 } from './domain.js'
 export {
   BUILTIN_DELEGATION_TOOLS,
+  SHELL_EXECUTION_TOOLS,
   doPathsOverlap,
   extractOutputText,
   extractTargetPaths,
   findOverlappingWriteScopes,
   isFileModifyingTool,
   isPathWithinScope,
+  isShellExecutionTool,
   matchesAnyToolPattern,
   matchesToolPattern,
   normalizeAbsolutePath,
+  parseThinkStructuredOutput,
+  resolveRealPathWithFallback,
   sanitizeIndependentThinkAllowlist,
   sanitizeSplitWorkAllowlist,
   sanitizeSubagentName,
@@ -1440,6 +1853,13 @@ export {
   truncateArgumentsPreview,
   type WriteScopeConflict,
 } from './scope-utils.js'
+export {
+  buildThinkSynthesisMatrix,
+  collectDistinctModels,
+  formatSeatModelId,
+  isHighConfidence,
+  normalizeStanceKey,
+} from './synthesis.js'
 export {
   createHiveRoomStatusTool,
   createHiveSeatApproveTool,

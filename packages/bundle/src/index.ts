@@ -1,6 +1,6 @@
 /**
  * `@dsh-bunny/bundle` — Aggregated DeepSeek Harness bundle metadata and
- * `cordis.patch.yml` loader mounting all five `@dsh-bunny/*` plugins in
+ * `cordis.patch.yml` loader mounting all six `@dsh-bunny/*` plugins in
  * dependency order.
  *
  * @module @dsh-bunny/bundle
@@ -86,6 +86,18 @@ export const BUNDLE_PLUGINS: readonly BundlePluginEntry[] = Object.freeze([
     config: Object.freeze({
       maxSeatsPerRoom: 6,
       enforceSeatWriteScope: true,
+    }),
+  }),
+  Object.freeze({
+    id: 'bunny-heartbeat',
+    name: '@dsh-bunny/heartbeat',
+    service: 'bunnyHeartbeat',
+    config: Object.freeze({
+      enabled: true,
+      intervalMs: 0,
+      maxInterruptionsPerHour: 3,
+      allowCriticalDuringQuietHours: true,
+      deliverToIm: false,
     }),
   }),
 ])

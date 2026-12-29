@@ -40,6 +40,7 @@ function serializeFingerprint(rec: McpFingerprintRecord): JsonObject {
     ...(rec.previousParametersHash === undefined ? {} : { previousParametersHash: rec.previousParametersHash }),
     ...(rec.previousOutputSchemaHash === undefined ? {} : { previousOutputSchemaHash: rec.previousOutputSchemaHash }),
     ...(rec.changedFields === undefined ? {} : { changedFields: [...rec.changedFields] }),
+    ...(rec.poisoningIndicators === undefined ? {} : { poisoningIndicators: [...rec.poisoningIndicators] }),
   }
 }
 
@@ -63,7 +64,7 @@ function serializeReceipt(rec: OutboundReceiptRecord): JsonObject {
 export function createMcpTrustDiffTool(service: BunnyGuardService): ToolDefinitionLike {
   return {
     name: 'bunny_mcp_trust_diff',
-    description: 'Inspect MCP tools whose description, parameters, or output schema changed since pinning (rug-pull diff), or inspect a specific tracked MCP tool.',
+    description: 'Inspect MCP tools whose description, parameters, or output schema changed since pinning (rug-pull diff) or triggered initial tool-poisoning detection (suspect), or inspect a specific tracked MCP tool.',
     host: 'independent',
     isConcurrencySafe: () => true,
     parameters: {
@@ -71,11 +72,11 @@ export function createMcpTrustDiffTool(service: BunnyGuardService): ToolDefiniti
       properties: {
         toolName: {
           type: 'string',
-          description: 'Optional MCP tool name (e.g. mcp__server__tool) to inspect specifically. Omit to list all changed MCP tools.',
+          description: 'Optional MCP tool name (e.g. mcp__server__tool) to inspect specifically. Omit to list all changed or suspect MCP tools.',
         },
         includeAll: {
           type: 'boolean',
-          description: 'When true and toolName is omitted, return all tracked MCP fingerprints instead of only changed ones.',
+          description: 'When true and toolName is omitted, return all tracked MCP fingerprints instead of only changed/suspect ones.',
         },
       },
       additionalProperties: false,
@@ -121,7 +122,7 @@ export function createMcpTrustDiffTool(service: BunnyGuardService): ToolDefiniti
 export function createMcpApproveChangeTool(service: BunnyGuardService): ToolDefinitionLike {
   return {
     name: 'bunny_mcp_approve_change',
-    description: 'Approve a mutated MCP tool definition after inspecting its diff via bunny_mcp_trust_diff, updating its trusted baseline to approved.',
+    description: 'Request human-approved promotion of a changed or suspect MCP tool definition to approved after inspecting its diff via bunny_mcp_trust_diff. Requires explicit human operator confirmation in top-level sessions and is forbidden for subagents.',
     host: 'independent',
     parameters: {
       type: 'object',

@@ -23,3 +23,11 @@
       config:
         maxSeatsPerRoom: 6
         enforceSeatWriteScope: true
+    - id: bunny-heartbeat
+      name: '@dsh-bunny/heartbeat'
+      config:
+        enabled: true
+        intervalMs: 0
+        maxInterruptionsPerHour: 3
+        allowCriticalDuringQuietHours: true
+        deliverToIm: false

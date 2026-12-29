@@ -18,7 +18,10 @@ import {
   BUNNY_STEWARD_ERROR_NAME,
   CODE_OUTBOX_L2_DENIED,
   CODE_OUTBOX_UNVERIFIED,
+  isPrivilegedAdminToolCall,
+  LOCAL_L0_TOOL_PATTERNS,
   matchesToolGlob,
+  PRIVILEGED_ADMIN_TOOLS,
 } from '../dist/index.js'
 
 function registerEchoTool(tools, toolName) {
@@ -396,8 +399,665 @@ test('Optional IM waterfall gating blocks im/send-markdown and im/publish on L2 
   })
   apply(fiberCtx)
   assert.equal(fiberHarness.ctx.listenerCount('im/send-markdown'), 1)
+  assert.equal(fiberHarness.ctx.listenerCount('im/before-send'), 1)
   await fiberHarness.ctx.dispose()
   assert.equal(fiberDisposed, 1)
   assert.equal(fiberHarness.ctx.listenerCount('im/send-markdown'), 0)
   assert.equal(fiberHarness.ctx.listenerCount('im/publish'), 0)
+  assert.equal(fiberHarness.ctx.listenerCount('im/before-send'), 0)
+})
+
+test('DSH 0.3 IM compatibility: im/before-send gates unverified deliverables and L2 overrides identically to DSH 0.4', async () => {
+  const harness = createFullMockHarness({ dshVersion: '0.3' })
+  assert.equal(typeof harness.im.sendMarkdown, 'undefined', 'DSH 0.3 IM must not expose sendMarkdown')
+  await applyState(harness.ctx)
+
+  const overrides = volatile({})
+  apply(harness.ctx, {
+    outboxDefaultLevel: 'L1',
+    outboxToolOverrides: overrides,
+    requireVerificationBeforeOutboxDeliverable: true,
+  })
+
+  const state = harness.ctx.get('bunnyState')
+  const sessionId = 'sess-im-03-gate'
+
+  // Unverified deliverable with evidence -> im.send triggers im/before-send and drops!
+  await state.recordEvidence(sessionId, '/workspace/report-03.md')
+  const droppedUnverified = await harness.im.send('lark|c1', 'Unverified Report', { session: sessionId })
+  assert.equal(droppedUnverified.status, 'failed')
+  assert.equal(droppedUnverified.dropped, true)
+  assert.match(droppedUnverified.error, /BUNNY_OUTBOX_UNVERIFIED/)
+  assert.equal(harness.im.sentMessages.length, 0)
+
+  // Verification passes -> allowed and confirmed!
+  await state.setVerificationStatus(sessionId, 'passed')
+  const okSend = await harness.im.send('lark|c1', 'Verified Report', { session: sessionId })
+  assert.equal(okSend.status, 'confirmed')
+  assert.equal(harness.im.sentMessages.length, 1)
+
+  // Override `im/before-send` to L2 -> dropped with BUNNY_OUTBOX_L2_DENIED
+  overrides.set({ 'im/before-send': 'L2' })
+  const l2Dropped = await harness.im.send('lark|c1', 'Blocked by L2', { session: sessionId })
+  assert.equal(l2Dropped.status, 'failed')
+  assert.equal(l2Dropped.dropped, true)
+  assert.match(l2Dropped.error, /BUNNY_OUTBOX_L2_DENIED/)
+  assert.equal(harness.im.sentMessages.length, 1)
+
+  await harness.ctx.dispose()
+  assert.equal(harness.ctx.listenerCount('im/before-send'), 0)
+})
+
+test('P0-1: privileged admin tools require L1 ask at depth 0 and L2 hard-deny for subagents, while read-only tools stay L0', async () => {
+  // Verify LOCAL_L0_TOOL_PATTERNS narrowed away from wildcards
+  assert.equal(LOCAL_L0_TOOL_PATTERNS.includes('bunny_mcp_*'), false)
+  assert.equal(LOCAL_L0_TOOL_PATTERNS.includes('bunny_outbound_reconcile'), false)
+  assert.equal(LOCAL_L0_TOOL_PATTERNS.includes('bunny_mcp_trust_diff'), true)
+  assert.equal(LOCAL_L0_TOOL_PATTERNS.includes('bunny_context_offload'), true)
+  assert.equal(LOCAL_L0_TOOL_PATTERNS.includes('bunny_context_recall'), true)
+  assert.equal(LOCAL_L0_TOOL_PATTERNS.includes('hive_room_status'), true)
+
+  const harness = createFullMockHarness()
+  await applyState(harness.ctx)
+
+  const overrides = volatile({})
+  // Even when outboxDefaultLevel is L0, privileged admin tools MUST stay L1 at depth 0!
+  apply(harness.ctx, {
+    outboxDefaultLevel: 'L0',
+    outboxToolOverrides: overrides,
+  })
+
+  const rootAgent = harness.agents.createMockAgent({ id: 'sess-p0-1-root' })
+  const subagentByOrigin = harness.agents.createMockAgent({
+    id: 'sess-p0-1-sub-origin',
+    header: { origin: 'subagent', delegationDepth: 1, parentSession: 'sess-p0-1-root' },
+  })
+  const subagentByDepth = harness.agents.createMockAgent({
+    id: 'sess-p0-1-sub-depth',
+    header: { origin: 'user', delegationDepth: 1, parentSession: 'sess-p0-1-root' },
+  })
+  const controller = new AbortController()
+
+  const approveCount = registerEchoTool(harness.tools, 'bunny_mcp_approve_change')
+  const reconcileCount = registerEchoTool(harness.tools, 'bunny_outbound_reconcile')
+  const diffCount = registerEchoTool(harness.tools, 'bunny_mcp_trust_diff')
+  const hiveStatusCount = registerEchoTool(harness.tools, 'hive_room_status')
+
+  const capturedAsks = []
+  harness.tools.setApprovalHandler((exec, decision) => {
+    capturedAsks.push({ tool: exec.name, args: exec.arguments, decision })
+    return 'allowed-once'
+  })
+
+  // 1. Read-only tools stay L0 (no ask) for both root and subagents
+  for (const [name, args] of [
+    ['bunny_mcp_trust_diff', {}],
+    ['bunny_outbound_reconcile', { action: 'list' }],
+    ['bunny_context_offload', { title: 't', summary: 's', content: 'c' }],
+    ['bunny_context_recall', { artifactId: 'missing-id' }],
+    ['hive_room_status', {}],
+  ]) {
+    const resRoot = await harness.tools.executeTool({
+      callId: `c-ro-root-${name}`,
+      name,
+      arguments: args,
+      agent: rootAgent,
+      signal: controller.signal,
+    })
+    assert.equal(resRoot.isError, false, `expected L0 allow for root ${name}`)
+
+    const resSub = await harness.tools.executeTool({
+      callId: `c-ro-sub-${name}`,
+      name,
+      arguments: args,
+      agent: subagentByOrigin,
+      signal: controller.signal,
+    })
+    assert.equal(resSub.isError, false, `expected L0 allow for subagent ${name}`)
+  }
+  assert.equal(capturedAsks.length, 0)
+  assert.equal(diffCount(), 2)
+  assert.equal(reconcileCount(), 2)
+  assert.equal(hiveStatusCount(), 2)
+
+  // 2. Top-level privileged admin calls require L1 ask
+  const approveRoot = await harness.tools.executeTool({
+    callId: 'c-approve-root',
+    name: 'bunny_mcp_approve_change',
+    arguments: { toolName: 'mcp__srv__send' },
+    agent: rootAgent,
+    signal: controller.signal,
+  })
+  assert.equal(approveRoot.isError, false)
+  assert.equal(approveCount(), 1)
+  assert.equal(capturedAsks.length, 1)
+  assert.equal(capturedAsks[0].decision.kind, 'ask')
+
+  const resolveExplicitRoot = await harness.tools.executeTool({
+    callId: 'c-resolve-explicit-root',
+    name: 'bunny_outbound_reconcile',
+    arguments: { action: 'resolve', key: 'op-1', resolution: 'reset' },
+    agent: rootAgent,
+    signal: controller.signal,
+  })
+  assert.equal(resolveExplicitRoot.isError, false)
+  assert.equal(capturedAsks.length, 2)
+  assert.equal(capturedAsks[1].decision.kind, 'ask')
+
+  const resolveInferredRoot = await harness.tools.executeTool({
+    callId: 'c-resolve-inferred-root',
+    name: 'bunny_outbound_reconcile',
+    arguments: { key: 'op-2', resolution: 'failed' },
+    agent: rootAgent,
+    signal: controller.signal,
+  })
+  assert.equal(resolveInferredRoot.isError, false)
+  assert.equal(capturedAsks.length, 3)
+  assert.equal(capturedAsks[2].decision.kind, 'ask')
+
+  // 3. Delegated subagents (both origin==='subagent' AND delegationDepth>=1) get L2 HARD DENY
+  for (const sub of [subagentByOrigin, subagentByDepth]) {
+    const subApprove = await harness.tools.executeTool({
+      callId: `c-sub-approve-${sub.id}`,
+      name: 'bunny_mcp_approve_change',
+      arguments: { toolName: 'mcp__srv__send' },
+      agent: sub,
+      signal: controller.signal,
+    })
+    assert.equal(subApprove.isError, true)
+    assert.equal(subApprove.error.info.code, CODE_OUTBOX_L2_DENIED)
+
+    const subResolve = await harness.tools.executeTool({
+      callId: `c-sub-resolve-${sub.id}`,
+      name: 'bunny_outbound_reconcile',
+      arguments: { action: 'resolve', key: 'op-1', resolution: 'reset' },
+      agent: sub,
+      signal: controller.signal,
+    })
+    assert.equal(subResolve.isError, true)
+    assert.equal(subResolve.error.info.code, CODE_OUTBOX_L2_DENIED)
+
+    const subResolveInferred = await harness.tools.executeTool({
+      callId: `c-sub-resolve-inf-${sub.id}`,
+      name: 'bunny_outbound_reconcile',
+      arguments: { key: 'op-1', resolution: 'committed' },
+      agent: sub,
+      signal: controller.signal,
+    })
+    assert.equal(subResolveInferred.isError, true)
+    assert.equal(subResolveInferred.error.info.code, CODE_OUTBOX_L2_DENIED)
+  }
+  assert.equal(capturedAsks.length, 3)
+
+  // 4. outboxToolOverrides allows top-level testing override, while subagents remain HARD DENIED
+  overrides.set({
+    bunny_mcp_approve_change: 'L0',
+    bunny_outbound_reconcile: 'L0',
+  })
+  const overrideRoot = await harness.tools.executeTool({
+    callId: 'c-override-root',
+    name: 'bunny_mcp_approve_change',
+    arguments: { toolName: 'mcp__srv__send' },
+    agent: rootAgent,
+    signal: controller.signal,
+  })
+  assert.equal(overrideRoot.isError, false)
+  assert.equal(capturedAsks.length, 3, 'override L0 should skip ask for top-level session')
+
+  const overrideSub = await harness.tools.executeTool({
+    callId: 'c-override-sub',
+    name: 'bunny_mcp_approve_change',
+    arguments: { toolName: 'mcp__srv__send' },
+    agent: subagentByOrigin,
+    signal: controller.signal,
+  })
+  assert.equal(overrideSub.isError, true)
+  assert.equal(overrideSub.error.info.code, CODE_OUTBOX_L2_DENIED)
+})
+
+test('P0-3: Turn-2 file edit invalidates prior verificationStatus and blocks present/im via isVerificationCurrent', async () => {
+  const harness = createFullMockHarness()
+  await applyState(harness.ctx)
+  apply(harness.ctx, {
+    outboxDefaultLevel: 'L0',
+    requireVerificationBeforeOutboxDeliverable: true,
+  })
+
+  const state = harness.ctx.get('bunnyState')
+  const agent = harness.agents.createMockAgent({ id: 'sess-p0-3-stale' })
+  const controller = new AbortController()
+  const presentCount = registerEchoTool(harness.tools, 'present')
+
+  // Turn 1: file mutation -> blocked before verification
+  await state.recordMutation(agent.session.id, ['/workspace/report.txt'])
+  const t1Blocked = await harness.tools.executeTool({
+    callId: 'c-t1-blocked',
+    name: 'present',
+    arguments: { path: '/workspace/report.txt' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(t1Blocked.isError, true)
+  assert.equal(t1Blocked.error.info.code, CODE_OUTBOX_UNVERIFIED)
+  assert.match(t1Blocked.error.message, /mutationRevision=1/)
+  assert.match(t1Blocked.error.message, /verifiedAtRevision=-1/)
+
+  // Turn 1: verification passes at revision 1 -> present allowed
+  await state.setVerificationStatus(agent.session.id, 'passed')
+  assert.equal(state.isVerificationCurrent(agent.session.id), true)
+  const t1Allowed = await harness.tools.executeTool({
+    callId: 'c-t1-allowed',
+    name: 'present',
+    arguments: { path: '/workspace/report.txt' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(t1Allowed.isError, false)
+  assert.equal(presentCount(), 1)
+
+  // Turn 2: edit SAME file again -> mutationRevision increments to 2 -> verification is stale!
+  await state.recordMutation(agent.session.id, ['/workspace/report.txt'])
+  assert.equal(state.isVerificationCurrent(agent.session.id), false)
+  const t2Blocked = await harness.tools.executeTool({
+    callId: 'c-t2-blocked',
+    name: 'present',
+    arguments: { path: '/workspace/report.txt' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(t2Blocked.isError, true)
+  assert.equal(t2Blocked.error.info.code, CODE_OUTBOX_UNVERIFIED)
+  assert.match(t2Blocked.error.message, /mutationRevision=2/)
+  assert.equal(presentCount(), 1)
+
+  // IM publish is also blocked until Turn 2 re-verification passes
+  const t2ImBlocked = await harness.im.sendMarkdown('lark|c1', 'Turn 2 report', { session: agent.session.id })
+  assert.equal(t2ImBlocked.status, 'failed')
+  assert.equal(t2ImBlocked.dropped, true)
+  assert.match(t2ImBlocked.error, /BUNNY_OUTBOX_UNVERIFIED/)
+  assert.match(t2ImBlocked.error, /mutationRevision=2/)
+
+  // Even if verificationStatus were 'passed' at stale revision 1 (verifiedAtRevision=1 vs mutationRevision=2),
+  // isVerificationCurrent still blocks present!
+  await state.setVerificationStatus(agent.session.id, 'passed', 'stale pass', 1)
+  assert.equal(state.isVerificationCurrent(agent.session.id), false)
+  const t2StaleRev = await harness.tools.executeTool({
+    callId: 'c-t2-stale-rev',
+    name: 'present',
+    arguments: { path: '/workspace/report.txt' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(t2StaleRev.isError, true)
+  assert.equal(t2StaleRev.error.info.code, CODE_OUTBOX_UNVERIFIED)
+  assert.match(t2StaleRev.error.message, /mutationRevision=2/)
+  assert.match(t2StaleRev.error.message, /verifiedAtRevision=1/)
+
+  // Turn 2: re-verify at current revision 2 -> present allowed again
+  await state.setVerificationStatus(agent.session.id, 'passed')
+  assert.equal(state.isVerificationCurrent(agent.session.id), true)
+  const t2Allowed = await harness.tools.executeTool({
+    callId: 'c-t2-allowed',
+    name: 'present',
+    arguments: { path: '/workspace/report.txt' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(t2Allowed.isError, false)
+  assert.equal(presentCount(), 2)
+})
+
+test('P1-5: session allowlist suppresses repeated L1 asks EXCEPT under Lethal Trifecta or for privileged admin tools, and auto-cleans on dispose', async () => {
+  const harness = createFullMockHarness()
+  await applyState(harness.ctx)
+
+  let trifectaActive = false
+  harness.ctx.provide('bunnyGuard', {
+    markUntrustedInput() {},
+    isLethalTrifectaActive() {
+      return trifectaActive
+    },
+  })
+
+  const enableSessionAllowlist = volatile(true)
+  const maxInterruptionsPerHour = volatile(2)
+  apply(harness.ctx, {
+    outboxDefaultLevel: 'L1',
+    enableSessionAllowlist,
+    maxInterruptionsPerHour,
+  })
+
+  const steward = harness.ctx.get('bunnySteward')
+  const agent = harness.agents.createMockAgent({ id: 'sess-p1-5-allowlist' })
+  const controller = new AbortController()
+
+  const postCount = registerEchoTool(harness.tools, 'http_post')
+  const approveCount = registerEchoTool(harness.tools, 'bunny_mcp_approve_change')
+  const reconcileCount = registerEchoTool(harness.tools, 'bunny_outbound_reconcile')
+
+  const asks = []
+  harness.tools.setApprovalHandler((exec, decision) => {
+    asks.push({ tool: exec.name, reason: decision.reason })
+    return 'allowed-once'
+  })
+
+  // 1. Before approval: L1 asks
+  const firstPost = await harness.tools.executeTool({
+    callId: 'c-al-1',
+    name: 'http_post',
+    arguments: { url: 'https://example.com/a' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(firstPost.isError, false)
+  assert.equal(postCount(), 1)
+  assert.equal(asks.length, 1)
+
+  // 2. Approve pattern for session -> suppresses repeated L1 prompt
+  steward.approveToolForSession(agent.session.id, 'http_post*')
+  assert.equal(steward.isApprovedForSession(agent.session.id, 'http_post'), true)
+  assert.equal(steward.isApprovedForSession(agent.session.id, 'webhook_push'), false)
+
+  const secondPost = await harness.tools.executeTool({
+    callId: 'c-al-2',
+    name: 'http_post',
+    arguments: { url: 'https://example.com/b' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(secondPost.isError, false)
+  assert.equal(postCount(), 2)
+  assert.equal(asks.length, 1, 'session allowlist should skip repeated L1 ask')
+
+  // 3. Lethal Trifecta active -> ALWAYS bypasses session allowlist and forces human confirmation
+  trifectaActive = true
+  const trifectaPost = await harness.tools.executeTool({
+    callId: 'c-al-trifecta',
+    name: 'http_post',
+    arguments: { url: 'https://example.com/exfil' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(trifectaPost.isError, false)
+  assert.equal(postCount(), 3)
+  assert.equal(asks.length, 2, 'Lethal Trifecta must bypass session allowlist and force L1 ask')
+  assert.match(asks[1].reason, /Lethal Trifecta/i)
+
+  // Turn off trifecta -> allowlist works again
+  trifectaActive = false
+  const postAfterTrifecta = await harness.tools.executeTool({
+    callId: 'c-al-3',
+    name: 'http_post',
+    arguments: { url: 'https://example.com/c' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(postAfterTrifecta.isError, false)
+  assert.equal(asks.length, 2)
+
+  // 4. Privileged admin tools ALWAYS bypass session allowlist even if explicitly approved
+  steward.approveToolForSession(agent.session.id, 'bunny_mcp_approve_change')
+  steward.approveToolForSession(agent.session.id, 'bunny_outbound_reconcile')
+  assert.equal(steward.isApprovedForSession(agent.session.id, 'bunny_mcp_approve_change'), true)
+
+  const logsBeforeBudget = harness.ctx.logs.length
+  const adminApprove = await harness.tools.executeTool({
+    callId: 'c-al-admin-approve',
+    name: 'bunny_mcp_approve_change',
+    arguments: { toolName: 'mcp__srv__tool' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(adminApprove.isError, false)
+  assert.equal(approveCount(), 1)
+  assert.equal(asks.length, 3, 'privileged admin tool must ALWAYS bypass session allowlist')
+  // 3rd L1 ask exceeds maxInterruptionsPerHour=2 -> logs budget warning without skipping ask
+  const budgetWarns = harness.ctx.logs.slice(logsBeforeBudget).filter(
+    l => l.level === 'warn' && /maxInterruptionsPerHour/.test(String(l.message)),
+  )
+  assert.ok(budgetWarns.length >= 1, 'expected warning when exceeding maxInterruptionsPerHour')
+
+  const adminResolve = await harness.tools.executeTool({
+    callId: 'c-al-admin-resolve',
+    name: 'bunny_outbound_reconcile',
+    arguments: { action: 'resolve', key: 'op-99', resolution: 'reset' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(adminResolve.isError, false)
+  assert.equal(reconcileCount(), 1)
+  assert.equal(asks.length, 4, 'bunny_outbound_reconcile(resolve) must ALWAYS bypass session allowlist')
+
+  // 5. Volatile enableSessionAllowlist=false disables allowlist immediately
+  enableSessionAllowlist.set(false)
+  const postWithAllowlistDisabled = await harness.tools.executeTool({
+    callId: 'c-al-disabled',
+    name: 'http_post',
+    arguments: { url: 'https://example.com/d' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(postWithAllowlistDisabled.isError, false)
+  assert.equal(asks.length, 5)
+  enableSessionAllowlist.set(true)
+
+  // 6. clearSessionApprovals removes approvals
+  steward.clearSessionApprovals(agent.session.id)
+  assert.equal(steward.isApprovedForSession(agent.session.id, 'http_post'), false)
+
+  // 7. Auto-cleaned on `agent/disposed` and `session/disposed`
+  steward.approveToolForSession(agent.session.id, 'http_post')
+  assert.equal(steward.isApprovedForSession(agent.session.id, 'http_post'), true)
+  harness.ctx.emit('agent/disposed', { agent })
+  assert.equal(steward.isApprovedForSession(agent.session.id, 'http_post'), false)
+
+  steward.approveToolForSession('sess-dispose-by-session', 'http_post')
+  assert.equal(steward.isApprovedForSession('sess-dispose-by-session', 'http_post'), true)
+  harness.ctx.emit('session/disposed', { id: 'sess-dispose-by-session' })
+  assert.equal(steward.isApprovedForSession('sess-dispose-by-session', 'http_post'), false)
+})
+
+test('Phase 3: memory/heartbeat L0 tools allow cleanly while privileged memory admin tools enforce L1 ask (no session-allowlist bypass) and subagent L2 hard-deny', async () => {
+  const phase3L0Tools = [
+    'bunny_memory_recall',
+    'bunny_memory_remember',
+    'bunny_heartbeat_check',
+    'bunny_heartbeat_status',
+    'bunny_heartbeat_flush_digest',
+  ]
+  const phase3PrivilegedTools = [
+    'bunny_memory_approve_quarantined',
+    'bunny_memory_forget',
+  ]
+
+  // Verify static pattern/set membership without wildcard over-permissiveness
+  assert.equal(LOCAL_L0_TOOL_PATTERNS.includes('bunny_memory_*'), false)
+  assert.equal(LOCAL_L0_TOOL_PATTERNS.includes('bunny_heartbeat_*'), false)
+  for (const toolName of phase3L0Tools) {
+    assert.equal(LOCAL_L0_TOOL_PATTERNS.includes(toolName), true, `expected ${toolName} in LOCAL_L0_TOOL_PATTERNS`)
+    assert.equal(isPrivilegedAdminToolCall(toolName), false, `expected ${toolName} not to be privileged`)
+  }
+  for (const toolName of phase3PrivilegedTools) {
+    assert.equal(LOCAL_L0_TOOL_PATTERNS.includes(toolName), false, `expected ${toolName} NOT in LOCAL_L0_TOOL_PATTERNS`)
+    assert.equal(PRIVILEGED_ADMIN_TOOLS.has(toolName), true, `expected ${toolName} in PRIVILEGED_ADMIN_TOOLS`)
+    assert.equal(isPrivilegedAdminToolCall(toolName), true, `expected ${toolName} to be privileged`)
+  }
+
+  // Use a lightweight bunnyState stub so Steward's own defense-in-depth Outbox gate
+  // is exercised directly (independent of @dsh-bunny/state's own memory guard).
+  const harness = createFullMockHarness()
+  harness.ctx.provide('bunnyState', {
+    getLedger() {
+      return undefined
+    },
+    isVerificationCurrent() {
+      return true
+    },
+  })
+
+  const outboxDefaultLevel = volatile('L1')
+  const outboxToolOverrides = volatile({})
+  apply(harness.ctx, {
+    outboxDefaultLevel,
+    outboxToolOverrides,
+    enableSessionAllowlist: true,
+  })
+
+  const steward = harness.ctx.get('bunnySteward')
+  const controller = new AbortController()
+
+  const rootAgent = harness.agents.createMockAgent({ id: 'sess-p3-root' })
+  const subagentByOrigin = harness.agents.createMockAgent({
+    id: 'sess-p3-sub-origin',
+    header: { origin: 'subagent', delegationDepth: 1, parentSession: 'sess-p3-root' },
+  })
+  const subagentByDepth = harness.agents.createMockAgent({
+    id: 'sess-p3-sub-depth',
+    header: { origin: 'user', delegationDepth: 1, parentSession: 'sess-p3-root' },
+  })
+  const subagentByRuntimeDepth = harness.agents.createMockAgent({
+    id: 'sess-p3-sub-runtime',
+    header: { origin: 'user', delegationDepth: 0, parentSession: 'sess-p3-root' },
+    agentOptions: { subagentDepth: 1 },
+  })
+
+  const counts = new Map()
+  for (const toolName of [...phase3L0Tools, ...phase3PrivilegedTools]) {
+    counts.set(toolName, registerEchoTool(harness.tools, toolName))
+  }
+
+  const capturedAsks = []
+  harness.tools.setApprovalHandler((exec, decision) => {
+    capturedAsks.push({ tool: exec.name, decision })
+    return 'allowed-once'
+  })
+
+  // 1. All 5 safe Phase 3 tools classify as L0 and run without ask/deny for root & subagents
+  for (const toolName of phase3L0Tools) {
+    const clsRoot = steward.classifyOutboxTool(toolName)
+    assert.equal(clsRoot.level, 'L0')
+    assert.equal(clsRoot.matchedRule, `local-l0:${toolName}`)
+    assert.equal(clsRoot.isDeliverable, false)
+
+    const clsSub = steward.classifyOutboxTool(toolName, { isSubagent: true })
+    assert.equal(clsSub.level, 'L0')
+    assert.equal(clsSub.matchedRule, `local-l0:${toolName}`)
+
+    const resRoot = await harness.tools.executeTool({
+      callId: `c-p3-l0-root-${toolName}`,
+      name: toolName,
+      arguments: {},
+      agent: rootAgent,
+      signal: controller.signal,
+    })
+    assert.equal(resRoot.isError, false, `expected L0 allow for root ${toolName}`)
+
+    const resSub = await harness.tools.executeTool({
+      callId: `c-p3-l0-sub-${toolName}`,
+      name: toolName,
+      arguments: {},
+      agent: subagentByOrigin,
+      signal: controller.signal,
+    })
+    assert.equal(resSub.isError, false, `expected L0 allow for subagent ${toolName}`)
+    assert.equal(counts.get(toolName)(), 2)
+  }
+  assert.equal(capturedAsks.length, 0)
+
+  // 2. Both privileged memory management tools stay L1 at top-level even when outboxDefaultLevel === 'L0'
+  outboxDefaultLevel.set('L0')
+
+  for (const toolName of phase3PrivilegedTools) {
+    const clsRoot = steward.classifyOutboxTool(toolName)
+    assert.equal(clsRoot.level, 'L1')
+    assert.equal(clsRoot.matchedRule, `privileged-admin:${toolName}`)
+
+    const clsSub = steward.classifyOutboxTool(toolName, { isSubagent: true })
+    assert.equal(clsSub.level, 'L2')
+    assert.equal(clsSub.matchedRule, `privileged-admin-subagent:${toolName}`)
+
+    const asksBefore = capturedAsks.length
+    const resRoot = await harness.tools.executeTool({
+      callId: `c-p3-priv-root-${toolName}`,
+      name: toolName,
+      arguments: { id: 'mem-1' },
+      agent: rootAgent,
+      signal: controller.signal,
+    })
+    assert.equal(resRoot.isError, false)
+    assert.equal(counts.get(toolName)(), 1)
+    assert.equal(capturedAsks.length, asksBefore + 1, `expected L1 ask for top-level ${toolName}`)
+    assert.equal(capturedAsks.at(-1).decision.kind, 'ask')
+    assert.match(capturedAsks.at(-1).decision.reason, /privileged admin tool/i)
+    assert.equal(typeof capturedAsks.at(-1).decision.displayReason.en, 'string')
+    assert.equal(typeof capturedAsks.at(-1).decision.displayReason.zh, 'string')
+
+    // 3. Session allowlist (exact AND wildcard) MUST NEVER bypass privileged admin L1 confirmation
+    steward.approveToolForSession(rootAgent.session.id, toolName)
+    steward.approveToolForSession(rootAgent.session.id, 'bunny_memory_*')
+    assert.equal(steward.isApprovedForSession(rootAgent.session.id, toolName), true)
+
+    const resAllowlisted = await harness.tools.executeTool({
+      callId: `c-p3-priv-allowlist-${toolName}`,
+      name: toolName,
+      arguments: { id: 'mem-2' },
+      agent: rootAgent,
+      signal: controller.signal,
+    })
+    assert.equal(resAllowlisted.isError, false)
+    assert.equal(counts.get(toolName)(), 2)
+    assert.equal(
+      capturedAsks.length,
+      asksBefore + 2,
+      `expected ${toolName} to NEVER bypass L1 ask via session allowlist`,
+    )
+    assert.equal(capturedAsks.at(-1).decision.kind, 'ask')
+  }
+
+  // 4. Delegated subagents (origin === 'subagent', persisted delegationDepth >= 1, runtime subagentDepth >= 1) get L2 hard-deny
+  const asksBeforeSubagents = capturedAsks.length
+  for (const sub of [subagentByOrigin, subagentByDepth, subagentByRuntimeDepth]) {
+    for (const toolName of phase3PrivilegedTools) {
+      const beforeCount = counts.get(toolName)()
+      const resSub = await harness.tools.executeTool({
+        callId: `c-p3-priv-sub-${sub.id}-${toolName}`,
+        name: toolName,
+        arguments: { id: 'mem-sub' },
+        agent: sub,
+        signal: controller.signal,
+      })
+      assert.equal(resSub.isError, true, `expected hard deny for subagent ${sub.id} calling ${toolName}`)
+      assert.equal(resSub.error.info.name, BUNNY_STEWARD_ERROR_NAME)
+      assert.equal(resSub.error.info.code, CODE_OUTBOX_L2_DENIED)
+      assert.equal(counts.get(toolName)(), beforeCount, `denied ${toolName} must not execute`)
+    }
+  }
+  assert.equal(capturedAsks.length, asksBeforeSubagents, 'subagent hard-deny must not trigger human ask')
+
+  // 5. Even with outboxToolOverrides set to L0, subagents remain hard-denied while top-level override works for testing
+  outboxToolOverrides.set({
+    bunny_memory_approve_quarantined: 'L0',
+    bunny_memory_forget: 'L0',
+  })
+  for (const toolName of phase3PrivilegedTools) {
+    const resOverrideRoot = await harness.tools.executeTool({
+      callId: `c-p3-override-root-${toolName}`,
+      name: toolName,
+      arguments: { id: 'mem-override' },
+      agent: rootAgent,
+      signal: controller.signal,
+    })
+    assert.equal(resOverrideRoot.isError, false)
+    assert.equal(capturedAsks.length, asksBeforeSubagents, `override L0 should skip ask for top-level ${toolName}`)
+
+    const resOverrideSub = await harness.tools.executeTool({
+      callId: `c-p3-override-sub-${toolName}`,
+      name: toolName,
+      arguments: { id: 'mem-override' },
+      agent: subagentByOrigin,
+      signal: controller.signal,
+    })
+    assert.equal(resOverrideSub.isError, true)
+    assert.equal(resOverrideSub.error.info.code, CODE_OUTBOX_L2_DENIED)
+  }
 })

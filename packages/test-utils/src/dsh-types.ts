@@ -351,6 +351,21 @@ export interface RequestFinishPayload {
   readonly signal: AbortSignal
 }
 
+export type RequestErrorAction =
+  | { readonly kind: 'retry' }
+  | undefined
+
+export interface RequestErrorPayload {
+  readonly agent: Agent
+  readonly turn: number
+  readonly step: number
+  readonly provider?: string
+  readonly failure?: Partial<LlmFailure>
+  readonly error?: Partial<LlmFailure>
+  readonly retryPolicy?: ResolvedRetryPolicy | undefined
+  readonly signal?: AbortSignal
+}
+
 export interface TurnStoppingPayload {
   readonly agent: Agent
   readonly turn: number
@@ -868,9 +883,10 @@ export interface ImReceiptRecord {
 }
 
 export interface ImSendResult {
-  readonly status: 'sent' | 'dropped' | 'failed'
+  readonly status: 'sent' | 'confirmed' | 'dropped' | 'failed'
   readonly messageIds?: readonly string[]
   readonly error?: string
+  readonly dropped?: true
 }
 
 export interface ImSendMarkdownContext {
@@ -887,9 +903,17 @@ export interface ImPublishContext {
   readonly operationId?: string
 }
 
+export interface ImBeforeSendOutgoing {
+  readonly chat: string
+  readonly options: Readonly<{ session?: SessionId; operationId?: string }>
+  readonly original: unknown
+  content: unknown
+  drop?: string
+}
+
 export interface ImService {
   send(chatKey: string, content: unknown, options?: { session?: SessionId; operationId?: string }): Promise<ImSendResult>
-  sendMarkdown(chatKey: string, text: string, options?: { session?: SessionId; operationId?: string }): Promise<ImSendResult>
+  sendMarkdown?(chatKey: string, text: string, options?: { session?: SessionId; operationId?: string }): Promise<ImSendResult>
   getReceipt?(operationId: string): ImReceiptRecord | undefined
 }
 

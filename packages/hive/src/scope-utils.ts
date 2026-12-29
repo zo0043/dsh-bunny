@@ -5,9 +5,10 @@
  * @module @dsh-bunny/hive/scope-utils
  */
 
+import fs from 'node:fs'
 import path from 'node:path'
 import type { BunnyGuardService } from '@dsh-bunny/guard'
-import type { ContentBlock } from './types.js'
+import type { ContentBlock, ThinkPerspectiveStructuredOutput } from './types.js'
 
 /** Built-in delegation tools always stripped from Hive child seats (depth >= 1). */
 export const BUILTIN_DELEGATION_TOOLS: readonly string[] = Object.freeze([
@@ -16,6 +17,21 @@ export const BUILTIN_DELEGATION_TOOLS: readonly string[] = Object.freeze([
   'hive_split_work',
   'hive_think_independently',
 ])
+
+/** Shell execution tools that can bypass path-based `writeScopes` unless explicitly allowed. */
+export const SHELL_EXECUTION_TOOLS: readonly string[] = Object.freeze([
+  'bash',
+  'pwsh',
+  'powershell',
+  'shell',
+  'sh',
+  'exec',
+  'run_command',
+  'pty',
+  'terminal',
+])
+
+const SHELL_EXECUTION_TOOL_SET = new Set(SHELL_EXECUTION_TOOLS)
 
 /** File-modifying tool names subject to hard seat write-scope containment checks. */
 const FILE_MODIFYING_TOOLS = new Set([
@@ -51,13 +67,7 @@ const FILE_MODIFYING_TOOLS = new Set([
 const THINK_FORBIDDEN_EXACT = new Set([
   ...BUILTIN_DELEGATION_TOOLS,
   ...FILE_MODIFYING_TOOLS,
-  'bash',
-  'pwsh',
-  'shell',
-  'exec',
-  'run_command',
-  'pty',
-  'terminal',
+  ...SHELL_EXECUTION_TOOLS,
   'send_message',
   'message_agent',
   'list_agents',
@@ -85,6 +95,8 @@ const THINK_FORBIDDEN_PREFIXES = [
   'patch_',
 ]
 
+const MAX_SYMLINK_HOPS = 40
+
 /** Resolve a workspace-relative or absolute path into a normalized absolute path without NUL bytes. */
 export function normalizeAbsolutePath(inputPath: string, baseCwd: string): string {
   const trimmed = inputPath.trim()
@@ -95,6 +107,64 @@ export function normalizeAbsolutePath(inputPath: string, baseCwd: string): strin
     throw new Error(`Invalid path containing NUL byte: ${JSON.stringify(inputPath)}`)
   }
   return path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(baseCwd, trimmed)
+}
+
+/**
+ * Resolve symlinks to a physical path using `fs.realpathSync`, walking up to the deepest
+ * existing ancestor directory and re-attaching non-existent trailing path segments.
+ * Also resolves dangling symlinks whose final target does not yet exist so symlink escapes
+ * inside a seat's `writeScope` cannot bypass containment checks.
+ */
+export function resolveRealPathWithFallback(absPath: string): string {
+  const initialResolved = path.resolve(absPath)
+  let current = initialResolved
+  let hops = 0
+
+  while (hops <= MAX_SYMLINK_HOPS) {
+    const trailing: string[] = []
+    let cursor = current
+    let followedSymlink = false
+
+    while (true) {
+      try {
+        const real = fs.realpathSync(cursor)
+        return trailing.length === 0 ? real : path.resolve(real, ...trailing)
+      } catch {
+        // Check whether `cursor` itself is a dangling symlink (lstat succeeds even when realpath fails with ENOENT).
+        try {
+          const stat = fs.lstatSync(cursor)
+          if (stat.isSymbolicLink()) {
+            const linkTarget = fs.readlinkSync(cursor)
+            const resolvedTarget = path.resolve(path.dirname(cursor), linkTarget)
+            current = trailing.length === 0 ? resolvedTarget : path.resolve(resolvedTarget, ...trailing)
+            hops++
+            followedSymlink = true
+            break
+          }
+        } catch {
+          // Path segment does not exist on disk yet; walk up to parent.
+        }
+
+        const parent = path.dirname(cursor)
+        if (parent === cursor) {
+          return trailing.length === 0 ? cursor : path.resolve(cursor, ...trailing)
+        }
+        trailing.unshift(path.basename(cursor))
+        cursor = parent
+      }
+    }
+
+    if (!followedSymlink) {
+      return initialResolved
+    }
+  }
+
+  return initialResolved
+}
+
+/** Whether `toolName` is a shell execution tool that can bypass path-based `writeScopes`. */
+export function isShellExecutionTool(toolName: string): boolean {
+  return SHELL_EXECUTION_TOOL_SET.has(toolName.trim().toLowerCase())
 }
 
 /**
@@ -157,11 +227,12 @@ export function findOverlappingWriteScopes(
  * DSH `agent-team` `writeScope()` validation (omitting paths outside `baseCwd` or root itself).
  */
 export function toWorkspaceRelativeScopes(absScopes: readonly string[], baseCwd: string): string[] {
-  const normalizedBase = path.resolve(baseCwd)
+  const normalizedBase = resolveRealPathWithFallback(baseCwd)
   const result: string[] = []
   for (const abs of absScopes) {
-    if (!isPathWithinScope(abs, normalizedBase)) continue
-    const rel = path.relative(normalizedBase, abs).replaceAll('\\', '/').replace(/\/+$/u, '')
+    const resolvedAbs = resolveRealPathWithFallback(abs)
+    if (!isPathWithinScope(resolvedAbs, normalizedBase)) continue
+    const rel = path.relative(normalizedBase, resolvedAbs).replaceAll('\\', '/').replace(/\/+$/u, '')
     if (rel.length === 0 || rel === '.' || rel.startsWith('/') || rel.split('/').some(s => s === '' || s === '.' || s === '..')) {
       continue
     }
@@ -353,4 +424,75 @@ export function extractOutputText(blocks: readonly ContentBlock[] | undefined): 
     }
   }
   return parts.join('\n').trim()
+}
+
+function tryParseJsonObject(raw: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+  } catch {
+    // Not valid JSON
+  }
+  return undefined
+}
+
+function normalizeStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out = raw
+    .filter((item): item is string => typeof item === 'string')
+    .map(item => item.trim())
+    .filter(item => item.length > 0)
+  return out
+}
+
+/**
+ * Optionally parse structured blind-synthesis JSON (`{ stance, confidence, keyEvidence, risks }`)
+ * from a `think-independently` perspective's text output while leaving the raw `conclusion` intact.
+ */
+export function parseThinkStructuredOutput(text: string): ThinkPerspectiveStructuredOutput | undefined {
+  const trimmed = text.trim()
+  if (trimmed.length === 0) return undefined
+
+  let candidate: Record<string, unknown> | undefined
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    candidate = tryParseJsonObject(trimmed)
+  }
+  if (candidate === undefined) {
+    const fencedRe = /```(?:json)?\s*([\s\S]*?)```/giu
+    let match: RegExpExecArray | null
+    while ((match = fencedRe.exec(trimmed)) !== null) {
+      const inner = match[1]?.trim()
+      if (!inner || !inner.startsWith('{')) continue
+      candidate = tryParseJsonObject(inner)
+      if (candidate !== undefined) break
+    }
+  }
+  if (candidate === undefined) return undefined
+
+  const stance = typeof candidate.stance === 'string' && candidate.stance.trim().length > 0
+    ? candidate.stance.trim()
+    : undefined
+
+  let confidence: number | string | undefined
+  if (typeof candidate.confidence === 'number' && Number.isFinite(candidate.confidence)) {
+    confidence = Object.is(candidate.confidence, -0) ? 0 : candidate.confidence
+  } else if (typeof candidate.confidence === 'string' && candidate.confidence.trim().length > 0) {
+    confidence = candidate.confidence.trim()
+  }
+
+  const keyEvidence = normalizeStringArray(candidate.keyEvidence ?? candidate.key_evidence)
+  const risks = normalizeStringArray(candidate.risks)
+
+  if (stance === undefined && confidence === undefined && keyEvidence === undefined && risks === undefined) {
+    return undefined
+  }
+
+  return {
+    ...(stance === undefined ? {} : { stance }),
+    ...(confidence === undefined ? {} : { confidence }),
+    ...(keyEvidence === undefined ? {} : { keyEvidence }),
+    ...(risks === undefined ? {} : { risks }),
+  }
 }

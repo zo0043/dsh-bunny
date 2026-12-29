@@ -39,6 +39,10 @@ export interface WorkLedger {
   readonly evidencePaths: readonly string[]
   readonly verificationStatus: VerificationStatus
   readonly verificationDetails?: string
+  /** Monotonic counter incremented on every successful file-mutating tool execution. */
+  readonly mutationRevision: number
+  /** `mutationRevision` at which verification most recently passed (`-1` if never verified). */
+  readonly verifiedAtRevision: number
   readonly notes: string
   readonly updatedAt: number
 }
@@ -58,6 +62,10 @@ export interface WorkLedgerPatch {
   readonly replaceEvidencePaths?: boolean
   readonly verificationStatus?: VerificationStatus
   readonly verificationDetails?: string
+  /** When true, explicitly clear any persisted `verificationDetails`. */
+  readonly clearVerificationDetails?: boolean
+  readonly mutationRevision?: number
+  readonly verifiedAtRevision?: number
   readonly notes?: string
   readonly updatedAt?: number
 }
@@ -72,6 +80,242 @@ export interface PressureSnapshot {
 }
 
 // ---------------------------------------------------------------------------
+// Context Offload Artifact Types (NOOA Pattern)
+// ---------------------------------------------------------------------------
+
+/** Input accepted by `BunnyStateService.offloadArtifact`. */
+export interface OffloadArtifactInput {
+  readonly title: string
+  readonly summary: string
+  readonly content: string
+  readonly tags?: readonly string[]
+}
+
+/** Compact metadata handle returned by `offloadArtifact` and `listArtifacts`. */
+export interface ContextArtifactHandle {
+  readonly artifactId: string
+  readonly title: string
+  readonly summary: string
+  readonly charsStored: number
+  readonly tags: readonly string[]
+  readonly createdAt: number
+}
+
+/** Full durable offloaded context artifact stored in `bunny_context_artifacts`. */
+export interface ContextArtifact extends ContextArtifactHandle {
+  readonly sessionId: string
+  readonly content: string
+}
+
+// ---------------------------------------------------------------------------
+// Three-Tier Personal Memory Domain Types (P1-1)
+// ---------------------------------------------------------------------------
+
+/** Memory tier / record kind managed in `bunny_personal_memory`. */
+export type MemoryKind = 'profile' | 'episode' | 'procedure'
+
+/** Semantic category for a durable `profile_facts` record. */
+export type ProfileFactCategory = 'preference' | 'stack' | 'constraint' | 'contact' | 'fact'
+
+/** Origin provenance of a semantic profile fact. */
+export type MemoryProvenance = 'user_explicit' | 'inferred'
+
+/** Outcome status of a consolidated episodic memory record. */
+export type EpisodeOutcome = 'passed' | 'failed' | 'aborted'
+
+/** Reward signal for lightweight MemRL utility Q-score updates. */
+export type MemoryReward = 'positive' | 'negative'
+
+/** Operator decision when reviewing a quarantined memory record. */
+export type QuarantinedMemoryDecision = 'approve' | 'reject'
+
+/** Semantic profile fact persisted in `bunny_personal_memory.tables.profile_facts`. */
+export interface ProfileFact {
+  readonly id: string
+  readonly scope: string
+  readonly category: ProfileFactCategory
+  readonly key: string
+  readonly value: string
+  readonly confidence: number
+  readonly provenance: MemoryProvenance
+  readonly quarantined: boolean
+  readonly taintSources?: readonly string[]
+  readonly utilityScore: number
+  readonly recallCount: number
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+/** Episodic ground-truth record persisted in `bunny_personal_memory.tables.episodes`. */
+export interface MemoryEpisode {
+  readonly id: string
+  readonly sessionId: string
+  readonly scope: string
+  readonly summary: string
+  readonly outcome: EpisodeOutcome
+  readonly reworkCount: number
+  readonly lessons: readonly string[]
+  readonly quarantined: boolean
+  readonly taintSources?: readonly string[]
+  readonly utilityScore: number
+  readonly recallCount: number
+  readonly timestamp: number
+}
+
+/** Procedural heuristic rule persisted in `bunny_personal_memory.tables.procedures`. */
+export interface ProceduralRule {
+  readonly id: string
+  readonly scope: string
+  readonly triggerPattern: string
+  readonly ruleText: string
+  readonly successCount: number
+  readonly failureCount: number
+  readonly verified: boolean
+  readonly quarantined: boolean
+  readonly taintSources?: readonly string[]
+  readonly utilityScore: number
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+/** Input accepted by `BunnyStateService.rememberFact`. */
+export interface RememberFactInput {
+  readonly id?: string
+  /** `'global'`, `'repo'`, `'repo:<sha12>'`, or `'project:<id>'` (defaults to `deriveRepoScope(cwd)`). */
+  readonly scope?: string
+  readonly cwd?: string
+  /** Optional session ID inspected via `bunnyGuard.getTaintState(sessionId)` for poisoning quarantine. */
+  readonly sessionId?: string
+  readonly category: ProfileFactCategory
+  readonly key: string
+  readonly value: string
+  readonly confidence?: number
+  readonly provenance?: MemoryProvenance
+  readonly forceQuarantine?: boolean
+  readonly taintSources?: readonly string[]
+}
+
+/** Input accepted by `BunnyStateService.upsertProcedure`. */
+export interface UpsertProcedureInput {
+  readonly id?: string
+  /** `'global'`, `'repo'`, `'repo:<sha12>'`, or `'project:<id>'` (defaults to `deriveRepoScope(cwd)`). */
+  readonly scope?: string
+  readonly cwd?: string
+  /** Optional session ID inspected via `bunnyGuard.getTaintState(sessionId)` for poisoning quarantine. */
+  readonly sessionId?: string
+  readonly triggerPattern: string
+  readonly ruleText: string
+  readonly verified?: boolean
+  readonly forceQuarantine?: boolean
+  readonly taintSources?: readonly string[]
+}
+
+/** Input accepted by `BunnyStateService.recordEpisode`. */
+export interface RecordEpisodeInput {
+  readonly id?: string
+  readonly sessionId: string
+  /** `'global'`, `'repo'`, `'repo:<sha12>'`, or `'project:<id>'` (defaults to `deriveRepoScope(cwd)`). */
+  readonly scope?: string
+  readonly cwd?: string
+  readonly summary: string
+  readonly outcome: EpisodeOutcome
+  readonly reworkCount?: number
+  readonly lessons?: readonly string[]
+  readonly forceQuarantine?: boolean
+  readonly taintSources?: readonly string[]
+  readonly timestamp?: number
+}
+
+/** Two-phase MemRL retrieval query accepted by `BunnyStateService.recallMemory`. */
+export interface RecallMemoryQuery {
+  readonly query?: string
+  readonly cwd?: string
+  readonly scope?: string
+  readonly projectScopes?: readonly string[]
+  readonly kinds?: readonly MemoryKind[]
+  readonly limit?: number
+  readonly includeQuarantined?: boolean
+  readonly sinceTimestamp?: number
+  readonly now?: number
+}
+
+/** Ranked memory item returned by `recallMemory` and `listQuarantinedMemories`. */
+export interface RecalledMemoryItem {
+  readonly kind: MemoryKind
+  readonly id: string
+  readonly scope: string
+  readonly score: number
+  readonly relevance: number
+  readonly recency: number
+  readonly utilityScore: number
+  readonly quarantined: boolean
+  readonly taintSources?: readonly string[]
+  readonly timestamp: number
+  readonly summaryText: string
+  readonly fact?: ProfileFact
+  readonly episode?: MemoryEpisode
+  readonly procedure?: ProceduralRule
+}
+
+/** Filter options accepted by `BunnyStateService.listQuarantinedMemories`. */
+export interface ListQuarantinedFilter {
+  readonly cwd?: string
+  readonly scope?: string
+  readonly projectScopes?: readonly string[]
+  readonly kinds?: readonly MemoryKind[]
+  readonly limit?: number
+}
+
+/** Options accepted by `BunnyStateService.forgetMemory` for scoped deletion. */
+export interface ForgetMemoryOptions {
+  readonly id?: string
+  readonly scope?: string
+  readonly cwd?: string
+  readonly kinds?: readonly MemoryKind[]
+  readonly clearScoped?: boolean
+}
+
+/** Result returned by `BunnyStateService.forgetMemory`. */
+export interface ForgetMemoryResult {
+  readonly deleted: boolean
+  readonly deletedCount: number
+  readonly deletedIds: readonly string[]
+}
+
+/** Result returned by `BunnyStateService.approveQuarantinedMemory`. */
+export interface ApproveQuarantinedResult {
+  readonly found: boolean
+  readonly id: string
+  readonly decision: QuarantinedMemoryDecision
+  readonly status: 'approved' | 'rejected' | 'not_found' | 'already_active' | 'not_quarantined'
+  readonly kind?: MemoryKind
+  readonly scope?: string
+  readonly quarantined?: boolean
+  readonly fact?: ProfileFact
+  readonly episode?: MemoryEpisode
+  readonly procedure?: ProceduralRule
+}
+
+/** Per-record summary returned by `BunnyStateService.recordMemoryOutcome`. */
+export interface MemoryOutcomeUpdate {
+  readonly id: string
+  readonly kind: MemoryKind
+  readonly previousUtilityScore: number
+  readonly utilityScore: number
+}
+
+/** Options accepted by `BunnyStateService.formatPersonalMemoryContext`. */
+export interface FormatPersonalMemoryOptions {
+  readonly cwd?: string
+  readonly scope?: string
+  readonly projectScopes?: readonly string[]
+  readonly maxChars?: number
+  readonly maxFacts?: number
+  readonly maxProcedures?: number
+  readonly maxEpisodes?: number
+}
+
+// ---------------------------------------------------------------------------
 // Config Types
 // ---------------------------------------------------------------------------
 
@@ -83,6 +327,12 @@ export interface Config {
   autoCaptureEvidence: Volatile<boolean>
   maxLedgerContextChars: Volatile<number>
   softSummarizeIfPruneInsufficient: Volatile<boolean>
+  minPruneSavingsChars: Volatile<number>
+  contextOffloadMaxEntries: Volatile<number>
+  personalMemoryEnabled: Volatile<boolean>
+  maxMemoryContextChars: Volatile<number>
+  autoConsolidateEpisodes: Volatile<boolean>
+  requireHumanApprovalForMemoryUnquarantine: Volatile<boolean>
 }
 
 /** Resolved plain-value snapshot of `@dsh-bunny/state` config. */
@@ -93,6 +343,12 @@ export interface ResolvedConfig {
   readonly autoCaptureEvidence: boolean
   readonly maxLedgerContextChars: number
   readonly softSummarizeIfPruneInsufficient: boolean
+  readonly minPruneSavingsChars: number
+  readonly contextOffloadMaxEntries: number
+  readonly personalMemoryEnabled: boolean
+  readonly maxMemoryContextChars: number
+  readonly autoConsolidateEpisodes: boolean
+  readonly requireHumanApprovalForMemoryUnquarantine: boolean
 }
 
 /**
@@ -111,6 +367,12 @@ export type ConfigInput =
     readonly autoCaptureEvidence?: MaybeVolatile<boolean>
     readonly maxLedgerContextChars?: MaybeVolatile<number>
     readonly softSummarizeIfPruneInsufficient?: MaybeVolatile<boolean>
+    readonly minPruneSavingsChars?: MaybeVolatile<number>
+    readonly contextOffloadMaxEntries?: MaybeVolatile<number>
+    readonly personalMemoryEnabled?: MaybeVolatile<boolean>
+    readonly maxMemoryContextChars?: MaybeVolatile<number>
+    readonly autoConsolidateEpisodes?: MaybeVolatile<boolean>
+    readonly requireHumanApprovalForMemoryUnquarantine?: MaybeVolatile<boolean>
   }
   | undefined
 
@@ -129,16 +391,63 @@ export interface BunnyStateService {
   upsertLedger(sessionId: string, patch: WorkLedgerPatch): Promise<WorkLedger>
   /** Append a deduplicated evidence path to the session's Work Ledger. */
   recordEvidence(sessionId: string, evidencePath: string): Promise<WorkLedger>
-  /** Update verification status (and optional details) in the Work Ledger. */
+  /**
+   * Record a file mutation: unconditionally increments `mutationRevision`,
+   * resets `verificationStatus` to `'unverified'`, clears stale
+   * `verificationDetails`, and merges any provided evidence paths.
+   */
+  recordMutation(sessionId: string, paths?: readonly string[]): Promise<WorkLedger>
+  /**
+   * Update verification status (and optional details / verified revision) in
+   * the Work Ledger. When `status === 'passed'`, stamps `verifiedAtRevision`
+   * with `verifiedRevision ?? existing.mutationRevision`.
+   * Also automatically consolidates a scoped episode when `autoConsolidateEpisodes`
+   * is enabled and the ledger has a non-empty `goal`.
+   */
   setVerificationStatus(
     sessionId: string,
     status: VerificationStatus,
     details?: string,
+    verifiedRevision?: number,
   ): Promise<WorkLedger>
+  /**
+   * Return true iff the session's Work Ledger has `verificationStatus === 'passed'`
+   * AND `verifiedAtRevision === mutationRevision`.
+   */
+  isVerificationCurrent(sessionId: string): boolean
   /** Read the latest context-pressure snapshot recorded for a session. */
   getPressure(sessionId: string): PressureSnapshot | undefined
   /** Format a concise, deterministic Work Ledger + pressure context block safely truncated to `maxChars`. */
   formatLedgerContext(sessionId: string, maxChars?: number): string
+  /** Persist bulky context off-prompt under `bunny_context_artifacts` with per-session FIFO eviction. */
+  offloadArtifact(sessionId: string, input: OffloadArtifactInput): Promise<ContextArtifactHandle>
+  /** Synchronously retrieve a stored context artifact belonging to `sessionId`, if present. */
+  recallArtifact(sessionId: string, artifactId: string): ContextArtifact | undefined
+  /** Synchronously list metadata handles for all stored context artifacts in `sessionId` (oldest first). */
+  listArtifacts(sessionId: string): readonly ContextArtifactHandle[]
+
+  // --- Three-Tier Personal Memory (P1-1) ---
+
+  /** Derive a deterministic repository memory scope (`'repo:<sha12>'` or `'global'`). */
+  deriveRepoScope(cwd?: string): string
+  /** Persist or update a semantic user profile fact (auto-quarantined if session is tainted). */
+  rememberFact(input: RememberFactInput): Promise<ProfileFact>
+  /** Persist or update a procedural workflow rule (auto-quarantined if session is tainted). */
+  upsertProcedure(input: UpsertProcedureInput): Promise<ProceduralRule>
+  /** Record or update an episodic ground-truth summary (auto-quarantined if session is tainted). */
+  recordEpisode(input: RecordEpisodeInput): Promise<MemoryEpisode>
+  /** Two-phase MemRL scoped retrieval ranked by `relevance * recencyDecay * utilityScore`. */
+  recallMemory(query?: RecallMemoryQuery): readonly RecalledMemoryItem[]
+  /** Delete a memory record by ID or clear all records matching a scope/kind filter. */
+  forgetMemory(input: string | ForgetMemoryOptions): Promise<ForgetMemoryResult>
+  /** List quarantined memory records awaiting human operator review. */
+  listQuarantinedMemories(filter?: ListQuarantinedFilter): readonly RecalledMemoryItem[]
+  /** Approve (promote to active memory) or reject (delete) a quarantined memory record. */
+  approveQuarantinedMemory(id: string, decision: QuarantinedMemoryDecision): Promise<ApproveQuarantinedResult>
+  /** Update MemRL utility scores and usage counters for recalled memory IDs via bounded EMA. */
+  recordMemoryOutcome(ids: readonly string[], reward: MemoryReward): Promise<readonly MemoryOutcomeUpdate[]>
+  /** Format a concise, byte-stable, non-quarantined Personal Memory prompt block safely truncated to `maxChars`. */
+  formatPersonalMemoryContext(options?: FormatPersonalMemoryOptions): string
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -194,6 +503,8 @@ export interface DshSession {
   readonly header?: {
     readonly id: string
     readonly cwd?: string
+    readonly origin?: string
+    readonly delegationDepth?: number
     readonly [key: string]: unknown
   }
   readonly surface: {
@@ -204,12 +515,17 @@ export interface DshSession {
   requestHeader?(): { readonly config?: { readonly maxTokens?: number } } | undefined
 }
 
+export interface DshSessionStoreLike {
+  get?(id: string): DshSession | undefined
+}
+
 export interface DshAgent {
   readonly id: string
   readonly options?: {
     readonly provider?: string
     readonly model?: string
     readonly maxTokens?: number
+    readonly subagentDepth?: number
     readonly [key: string]: unknown
   }
   readonly session: DshSession
@@ -316,6 +632,11 @@ export interface DshPruneResult {
 
 export interface DshToolResultPrunerService {
   pruneSession(session: DshSession): DshPruneResult
+  pruneContent?(
+    blocks: readonly DshContentBlock[],
+    limits?: { readonly thresholdChars: number; readonly headChars: number; readonly tailChars: number },
+  ): DshContentBlock[] | null
+  measureContent?(blocks: readonly DshContentBlock[]): number
 }
 
 export interface DshCompactionService {
@@ -354,6 +675,12 @@ export interface DshToolOutputDefinition {
   presentationMeta?(args: unknown, value: JsonValue): JsonValue
 }
 
+export interface DshToolErrorInfo {
+  readonly name: string
+  readonly code: string
+  readonly reason?: string
+}
+
 export interface DshToolExecution {
   readonly callId: string
   readonly name: string
@@ -384,8 +711,39 @@ export interface DshToolExecutionResult {
   readonly content: readonly DshContentBlock[]
 }
 
+export type DshPreToolDecision =
+  | { readonly kind: 'allow' }
+  | { readonly kind: 'deny'; readonly reason: string; readonly info?: DshToolErrorInfo }
+  | { readonly kind: 'cancel' }
+  | {
+    readonly kind: 'ask'
+    readonly reason?: string
+    readonly displayReason?: { readonly en: string; readonly [locale: string]: string }
+  }
+
+export interface DshToolGuardDenial {
+  readonly reason: string
+  readonly info?: DshToolErrorInfo
+}
+
+export type DshToolGuard = (execution: Readonly<DshToolExecution>) => string | DshToolGuardDenial | undefined
+
 export interface DshToolsService {
   register(tool: DshToolDefinition): () => void
+  guard?(guard: DshToolGuard): () => void
+}
+
+export interface DshBunnyGuardTaintState {
+  readonly hasPrivateData: boolean
+  readonly privateSources: readonly string[]
+  readonly hasUntrustedInput: boolean
+  readonly untrustedSources: readonly string[]
+  readonly lastUpdatedAt: number
+}
+
+export interface DshBunnyGuardServiceLike {
+  getTaintState?(sessionId: string): DshBunnyGuardTaintState
+  isLethalTrifectaActive?(sessionId: string): boolean
 }
 
 export interface DshSettingsService {
@@ -402,7 +760,7 @@ export interface DshLogger {
 /** Structural runtime view of a Cordis Context with DSH services mounted. */
 export interface DshRuntimeContext {
   readonly storageDomain: DshDomainFacility
-  readonly sessions?: unknown
+  readonly sessions?: DshSessionStoreLike
   readonly systemPrompt: DshSystemPromptService
   readonly tokenMeter: DshTokenMeterService
   readonly llm: DshLlmService

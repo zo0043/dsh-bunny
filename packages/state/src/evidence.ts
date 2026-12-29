@@ -16,20 +16,37 @@ import type {
   ResolvedConfig,
 } from './types.js'
 
-/** File-modifying and deliverable tool names monitored for automatic evidence capture. */
-export const FILE_MODIFYING_TOOLS: ReadonlySet<string> = new Set([
+/** File-mutating tool names that modify workspace files and invalidate prior verification. */
+export const FILE_MUTATING_TOOLS: ReadonlySet<string> = new Set([
   'write',
   'edit',
   'apply_patch',
   'write_file',
   'edit_file',
   'create_file',
+  'delete_file',
+  'remove_file',
+  'move_file',
+  'rename_file',
   'write_to_file',
   'replace_file_content',
   'multi_replace_file_content',
   'fs_write',
   'fs_edit',
+  'fs_delete',
+  'fs_remove',
+  'fs_move',
+])
+
+/** Non-mutating deliverable presentation tools monitored for evidence capture only. */
+export const DELIVERABLE_TOOLS: ReadonlySet<string> = new Set([
   'present',
+])
+
+/** All file-modifying and deliverable tool names monitored for automatic evidence capture. */
+export const FILE_MODIFYING_TOOLS: ReadonlySet<string> = new Set([
+  ...FILE_MUTATING_TOOLS,
+  ...DELIVERABLE_TOOLS,
 ])
 
 const PATH_FIELD_KEYS = [
@@ -41,7 +58,7 @@ const PATH_FIELD_KEYS = [
   'TargetFile',
 ] as const
 
-const PATCH_PATH_RE = /^\*\*\*\s+(?:Update|Add|Move to)\s+File:\s+(.+?)\s*$/gm
+const PATCH_PATH_RE = /^\*\*\*\s+(?:Update|Add|Delete|Move to)\s+File:\s+(.+?)\s*$/gm
 
 function extractPatchPaths(text: string): string[] {
   const paths: string[] = []
@@ -126,7 +143,8 @@ export function extractEvidencePaths(
 
 /**
  * Register listeners on `tools/result`, `session/event` (`deliverables/presented`),
- * and direct `deliverables/presented` events to auto-capture evidence paths.
+ * and direct `deliverables/presented` events to auto-capture evidence paths
+ * and invalidate stale verification on actual file mutations.
  */
 export function registerEvidenceCaptureHooks(
   ctx: DshRuntimeContext,
@@ -142,13 +160,27 @@ export function registerEvidenceCaptureHooks(
 
   const offToolResult = ctx.on('tools/result', (exec: DshToolExecution, result: DshToolExecutionResult) => {
     const cfg = getConfig()
-    if (!cfg.enabled || !cfg.autoCaptureEvidence) return
+    if (!cfg.enabled) return
     if (!result || result.isError) return
-    if (!exec || !FILE_MODIFYING_TOOLS.has(exec.name)) return
+    if (!exec) return
     const sessionId = exec.agent?.session?.id
     if (!sessionId) return
-    const paths = extractEvidencePaths(exec.name, exec.arguments, result.value)
-    recordSafely(sessionId, paths)
+    controller.observeSessionCwd(sessionId, exec.agent?.session?.header?.cwd)
+
+    if (FILE_MUTATING_TOOLS.has(exec.name)) {
+      const paths = cfg.autoCaptureEvidence
+        ? extractEvidencePaths(exec.name, exec.arguments, result.value)
+        : []
+      void controller.recordMutationFromHook(sessionId, paths).catch((error: unknown) => {
+        ctx.logger.warn(`bunny-state: failed to record file mutation for ${sessionId}: ${String(error)}`)
+      })
+      return
+    }
+
+    if (cfg.autoCaptureEvidence && DELIVERABLE_TOOLS.has(exec.name)) {
+      const paths = extractEvidencePaths(exec.name, exec.arguments, result.value)
+      recordSafely(sessionId, paths)
+    }
   })
 
   // DSH `tool-present` records `session.append('deliverables/presented', { turn, callId, files })`,

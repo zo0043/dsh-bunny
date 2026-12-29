@@ -8,10 +8,12 @@
 import type { BunnyStateController } from './service.js'
 import type {
   DshCompactionService,
+  DshContentBlock,
   DshPreStepDecision,
   DshPreStepPayload,
   DshRuntimeContext,
   DshSession,
+  DshSessionEvent,
   DshTokenMeasurement,
   DshToolResultPrunerService,
   PressureSnapshot,
@@ -35,6 +37,75 @@ function resolveReservedCompletionTokens(
     return agentMax
   }
   return finiteNonNegative(defaultMaxTokens)
+}
+
+function measureContentBlocks(
+  blocks: readonly DshContentBlock[],
+  pruner: DshToolResultPrunerService,
+): number {
+  if (typeof pruner.measureContent === 'function') {
+    return pruner.measureContent(blocks)
+  }
+  let chars = 0
+  for (const block of blocks) {
+    if (block.type === 'text' && typeof block.text === 'string') {
+      chars += Array.from(block.text).length
+    }
+  }
+  return chars
+}
+
+function extractToolResultContent(
+  session: DshSession,
+  event: DshSessionEvent,
+): readonly DshContentBlock[] | undefined {
+  const derived = session.deriveEventMessage?.(event)
+  if (Array.isArray(derived?.content)) return derived.content
+  const dataMsg = event.data as { message?: { content?: unknown } }
+  if (Array.isArray(dataMsg?.message?.content)) {
+    return dataMsg.message.content as readonly DshContentBlock[]
+  }
+  return undefined
+}
+
+/**
+ * Estimate total Unicode-character savings that `pruner.pruneSession(session)`
+ * would reclaim from current `tool/result` surface nodes without mutating the
+ * session. Returns `null` when savings cannot be pre-estimated (e.g. minimal
+ * mock pruner lacking `pruneContent` or empty synthetic surface).
+ */
+export function estimatePrunableSavings(
+  session: DshSession,
+  pruner: DshToolResultPrunerService,
+): number | null {
+  if (typeof pruner.pruneContent !== 'function' || typeof session.eventAt !== 'function') {
+    return null
+  }
+  const nodes = session.surface?.nodes
+  if (!Array.isArray(nodes) || nodes.length === 0) {
+    return null
+  }
+
+  let totalSavings = 0
+  for (const seq of nodes) {
+    const event = session.eventAt(seq)
+    if (!event || event.type !== 'tool/result') continue
+    const content = extractToolResultContent(session, event)
+    if (!content || content.length === 0) continue
+    let pruned: DshContentBlock[] | null
+    try {
+      pruned = pruner.pruneContent(content)
+    } catch {
+      return null
+    }
+    if (pruned === null) continue
+    const charsBefore = measureContentBlocks(content, pruner)
+    const charsAfter = measureContentBlocks(pruned, pruner)
+    if (charsBefore > charsAfter) {
+      totalSavings += charsBefore - charsAfter
+    }
+  }
+  return totalSavings
 }
 
 function extractToolCallIdsFromEvent(
@@ -179,6 +250,7 @@ export function registerSoftCompactionHook(
       const { agent, step, turn, signal, modelSelection } = payload
       const session = agent.session
       const sessionId = session.id
+      controller.observeSessionCwd(sessionId, session.header?.cwd)
 
       const provider = modelSelection?.provider ?? agent.model?.current()?.provider ?? agent.options?.provider
       const model = modelSelection?.model ?? agent.model?.current()?.model ?? agent.options?.model
@@ -241,24 +313,64 @@ export function registerSoftCompactionHook(
         return next()
       }
 
-      // 1. Ensure Work Ledger durability before mutating the session surface.
-      try {
-        await controller.snapshotLedger(sessionId)
-      } catch (error: unknown) {
-        ctx.logger.warn(`bunny-state: ledger pre-compaction snapshot failed: ${String(error)}`)
+      // Cross-turn zero-savings backoff: if a previous prune removed 0 chars,
+      // wait until new surface nodes arrive before retrying pruneSession.
+      const currentSurfaceLength = Array.isArray(session.surface?.nodes) ? session.surface.nodes.length : 0
+      const zeroSavingsLength = controller.getZeroSavingsSurfaceLength(sessionId)
+      let inZeroSavingsBackoff = false
+      if (zeroSavingsLength !== undefined) {
+        if (currentSurfaceLength < zeroSavingsLength) {
+          controller.setZeroSavingsSurfaceLength(sessionId, currentSurfaceLength)
+          inZeroSavingsBackoff = true
+        } else if (currentSurfaceLength <= zeroSavingsLength) {
+          inZeroSavingsBackoff = true
+        } else {
+          controller.clearZeroSavingsSurfaceLength(sessionId)
+        }
       }
 
-      if (signal?.aborted) {
-        return next()
-      }
-
-      // 2. Zero-LLM model-free tool-result pruning.
-      let softCompactionAttempted = false
       const pruner = ctx.get<DshToolResultPrunerService>('toolResultPruner')
-      if (pruner !== undefined && typeof pruner.pruneSession === 'function') {
+      let shouldRunPruner = false
+      if (pruner !== undefined && typeof pruner.pruneSession === 'function' && !inZeroSavingsBackoff) {
+        const estimatedSavings = cfg.minPruneSavingsChars > 0
+          ? estimatePrunableSavings(session, pruner)
+          : null
+        if (estimatedSavings !== null && estimatedSavings < cfg.minPruneSavingsChars) {
+          ctx.logger.debug(
+            `bunny-state: skipping 0.6E soft prune for session ${sessionId} (estimatedSavings=${estimatedSavings} < minPruneSavingsChars=${cfg.minPruneSavingsChars})`,
+          )
+        } else {
+          shouldRunPruner = true
+        }
+      }
+
+      let snapshotDone = false
+      const ensureSnapshot = async (): Promise<void> => {
+        if (snapshotDone) return
+        snapshotDone = true
+        try {
+          await controller.snapshotLedger(sessionId)
+        } catch (error: unknown) {
+          ctx.logger.warn(`bunny-state: ledger pre-compaction snapshot failed: ${String(error)}`)
+        }
+      }
+
+      // 1 & 2. Snapshot Work Ledger and run zero-LLM model-free tool-result pruning.
+      let softCompactionAttempted = false
+      if (shouldRunPruner && pruner !== undefined) {
+        await ensureSnapshot()
+        if (signal?.aborted) {
+          return next()
+        }
         softCompactionAttempted = true
         try {
           const pruneResult = pruner.pruneSession(session)
+          if (pruneResult.charsRemoved === 0) {
+            const postSurfaceLength = Array.isArray(session.surface?.nodes) ? session.surface.nodes.length : 0
+            controller.setZeroSavingsSurfaceLength(sessionId, postSurfaceLength)
+          } else if (pruneResult.charsRemoved > 0) {
+            controller.clearZeroSavingsSurfaceLength(sessionId)
+          }
           ctx.logger.debug(
             `bunny-state: 0.6E soft prune ran for session ${sessionId} (ratio=${ratio.toFixed(3)}, pruned=${pruneResult.pruned.length}, charsRemoved=${pruneResult.charsRemoved})`,
           )
@@ -279,6 +391,10 @@ export function registerSoftCompactionHook(
         if (compaction !== undefined && typeof compaction.compactRegion === 'function') {
           const region = selectBalancedSoftRegion(session, measurement)
           if (region !== null) {
+            await ensureSnapshot()
+            if (signal?.aborted) {
+              return next()
+            }
             softCompactionAttempted = true
             try {
               await compaction.compactRegion(region.start, region.end, agent, signal)

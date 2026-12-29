@@ -557,3 +557,292 @@ test('ephemeral verifier handle.dispose() is called even when agent execution th
 
   await harness.ctx.dispose()
 })
+
+test('P0-6: bunnySteward.wasSteeredInTurn(sessionId, turn) === true skips verification even when agent.inbox is undefined, and idle cleanup works without agent.inbox', async () => {
+  const harness = await setupHarness({ mode: 'always', maxSilentReworks: 1 })
+  let stewardSteered = true
+  const observedCalls = []
+  harness.ctx.provide('bunnySteward', {
+    wasSteeredInTurn(sessionId, turn) {
+      observedCalls.push({ sessionId, turn })
+      return stewardSteered
+    },
+  })
+
+  const rawAgent = harness.agents.createMockAgent({ header: { id: 'sess-p0-6' } })
+  // Simulate real DSH ReactLoopAgent where `inbox` is private / inaccessible at runtime
+  const agentWithoutInbox = {
+    id: rawAgent.id,
+    session: rawAgent.session,
+    options: rawAgent.options,
+    steer: (msg) => rawAgent.steer(msg),
+    inbox: undefined,
+  }
+
+  harness.agents.setMessageHandler((agent) => {
+    if (agent.id === rawAgent.id) return undefined
+    return JSON.stringify({
+      passed: false,
+      aspects: { completeness: false, correctness: true, safety: true },
+      findings: [{ severity: 'blocker', issue: 'Missing step', requiredFix: 'Complete step' }],
+    })
+  })
+
+  // Steward already steered turn 1 -> verifier MUST skip without touching agent.inbox
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: agentWithoutInbox,
+    turn: 1,
+    signal: new AbortController().signal,
+  })
+  assert.deepEqual(observedCalls, [{ sessionId: 'sess-p0-6', turn: 1 }])
+  assert.equal(harness.agents.createdHandles.length, 0)
+  assert.equal(rawAgent.steeredMessages.length, 0)
+
+  // Steward did NOT steer turn 2 -> verifier runs and steers on blocker finding
+  stewardSteered = false
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: agentWithoutInbox,
+    turn: 2,
+    signal: new AbortController().signal,
+  })
+  assert.equal(harness.agents.createdHandles.length, 1)
+  assert.equal(rawAgent.steeredMessages.length, 1)
+  assert.equal(harness.ctx.bunnyVerifier.getReworkCount('sess-p0-6'), 1)
+
+  // agent/status 'idle' cleans up rework state cleanly even when agent.inbox is undefined
+  harness.ctx.emit('agent/status', { agent: agentWithoutInbox, status: 'idle' })
+  assert.equal(harness.ctx.bunnyVerifier.getReworkCount('sess-p0-6'), 0)
+
+  await harness.ctx.dispose()
+})
+
+test('P0-3: setVerificationStatus receives captured mutationRevision so concurrent mutations cannot be falsely marked verified', async () => {
+  const harness = await setupHarness({ mode: 'always' })
+  const mainAgent = harness.agents.createMockAgent({ header: { id: 'sess-p0-3' } })
+
+  // Perform 2 mutations -> mutationRevision becomes 2
+  await harness.ctx.bunnyState.recordMutation('sess-p0-3', ['src/a.ts'])
+  await harness.ctx.bunnyState.recordMutation('sess-p0-3', ['src/b.ts'])
+  assert.equal(harness.ctx.bunnyState.getLedger('sess-p0-3')?.mutationRevision, 2)
+
+  // Spy on setVerificationStatus calls while preserving real state behavior
+  const statusCalls = []
+  const origSetStatus = harness.ctx.bunnyState.setVerificationStatus.bind(harness.ctx.bunnyState)
+  harness.ctx.bunnyState.setVerificationStatus = async (sessionId, status, details, verifiedRevision) => {
+    statusCalls.push({ sessionId, status, details, verifiedRevision })
+    return origSetStatus(sessionId, status, details, verifiedRevision)
+  }
+
+  let simulateConcurrentMutation = false
+  harness.agents.setMessageHandler(async (agent) => {
+    if (agent.id === mainAgent.id) return undefined
+    if (simulateConcurrentMutation) {
+      // Concurrent mutation occurs AFTER verification started!
+      await harness.ctx.bunnyState.recordMutation('sess-p0-3', ['src/c.ts'])
+    }
+    return JSON.stringify({
+      passed: true,
+      aspects: { completeness: true, correctness: true, safety: true },
+      findings: [],
+    })
+  })
+
+  // Case 1: No concurrent mutation -> verifiedAtRevision matches mutationRevision (2)
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: mainAgent,
+    turn: 1,
+    signal: new AbortController().signal,
+  })
+  assert.equal(statusCalls.length, 1)
+  assert.equal(statusCalls[0].status, 'passed')
+  assert.equal(statusCalls[0].verifiedRevision, 2)
+  assert.equal(harness.ctx.bunnyState.getLedger('sess-p0-3')?.verifiedAtRevision, 2)
+  assert.equal(harness.ctx.bunnyState.isVerificationCurrent('sess-p0-3'), true)
+
+  // Case 2: Concurrent mutation during verification (2 -> 3) -> stamps revision 2, NOT 3!
+  simulateConcurrentMutation = true
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: mainAgent,
+    turn: 2,
+    signal: new AbortController().signal,
+  })
+  assert.equal(statusCalls.length, 2)
+  assert.equal(statusCalls[1].status, 'passed')
+  assert.equal(statusCalls[1].verifiedRevision, 2)
+  const ledgerAfterConcurrent = harness.ctx.bunnyState.getLedger('sess-p0-3')
+  assert.equal(ledgerAfterConcurrent?.mutationRevision, 3)
+  assert.equal(ledgerAfterConcurrent?.verifiedAtRevision, 2)
+  assert.equal(harness.ctx.bunnyState.isVerificationCurrent('sess-p0-3'), false)
+
+  await harness.ctx.dispose()
+})
+
+test('P1-4: blindToAssistantProse defaults to true (omits lastAssistantReply, includes initial user prompt) and retains reply when false', async () => {
+  const blindToAssistantProse = volatile(true)
+  const harness = await setupHarness({
+    mode: 'always',
+    blindToAssistantProse,
+  })
+
+  const mainAgent = harness.agents.createMockAgent({ header: { id: 'sess-blind' } })
+  mainAgent.session.append(
+    'user/message',
+    createUserMessage('Implement deterministic retry backoff in src/retry.ts', { kind: 'user' }),
+  )
+  mainAgent.session.append('assistant/message', {
+    turn: 1,
+    step: 1,
+    message: {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'CONFIDENT SELF-ASSERTION: Everything is 100% flawless!' }],
+    },
+  })
+
+  const observedPrompts = []
+  harness.agents.setMessageHandler((agent, message) => {
+    if (agent.id === mainAgent.id) return undefined
+    observedPrompts.push(message.content[0].text)
+    return JSON.stringify({
+      passed: true,
+      aspects: { completeness: true, correctness: true, safety: true },
+      findings: [],
+    })
+  })
+
+  // Blind mode (default): omits assistant prose, includes original user prompt
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: mainAgent,
+    turn: 1,
+    signal: new AbortController().signal,
+  })
+  assert.equal(observedPrompts.length, 1)
+  assert.match(observedPrompts[0], /Original User Request \(Ground Truth\)/)
+  assert.match(observedPrompts[0], /Implement deterministic retry backoff in src\/retry\.ts/)
+  assert.doesNotMatch(observedPrompts[0], /CONFIDENT SELF-ASSERTION/)
+  assert.doesNotMatch(observedPrompts[0], /Main Agent Proposed Final Response/)
+
+  // Opt-out (blindToAssistantProse: false): retains lastAssistantReply
+  blindToAssistantProse.set(false)
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: mainAgent,
+    turn: 2,
+    signal: new AbortController().signal,
+  })
+  assert.equal(observedPrompts.length, 2)
+  assert.match(observedPrompts[1], /Main Agent Proposed Final Response/)
+  assert.match(observedPrompts[1], /CONFIDENT SELF-ASSERTION: Everything is 100% flawless!/)
+
+  await harness.ctx.dispose()
+})
+
+test('P1-4: nit-only findings pass with notes without silent rework under blocker threshold, while blocker findings and failed safety aspect trigger rework', async () => {
+  const reworkOnSeverity = volatile('blocker')
+  const harness = await setupHarness({
+    mode: 'always',
+    maxSilentReworks: 2,
+    reworkOnSeverity,
+  })
+
+  const mainAgent = harness.agents.createMockAgent({ header: { id: 'sess-severity' } })
+  let nextVerdictJson = ''
+
+  harness.agents.setMessageHandler((agent) => {
+    if (agent.id === mainAgent.id) return undefined
+    return nextVerdictJson
+  })
+
+  // 1. Nit-only findings with passed=false and all aspects=true -> NO rework, passed with notes!
+  nextVerdictJson = JSON.stringify({
+    passed: false,
+    aspects: { completeness: true, correctness: true, safety: true },
+    findings: [
+      {
+        severity: 'nit',
+        file: 'src/util.ts',
+        line: 8,
+        issue: 'Prefer const over let for unchanged variable',
+        requiredFix: 'Use const',
+      },
+    ],
+  })
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: mainAgent,
+    turn: 1,
+    signal: new AbortController().signal,
+  })
+  assert.equal(mainAgent.steeredMessages.length, 0, 'Nit-only findings must not trigger silent rework')
+  const nitLedger = harness.ctx.bunnyState.getLedger('sess-severity')
+  assert.equal(nitLedger?.verificationStatus, 'passed')
+  assert.match(nitLedger?.verificationDetails ?? '', /Prefer const over let/)
+
+  // 2. Warning finding under 'blocker' -> NO rework; under 'warning' -> DOES trigger rework!
+  nextVerdictJson = JSON.stringify({
+    passed: false,
+    aspects: { completeness: true, correctness: true, safety: true },
+    findings: [
+      {
+        severity: 'warning',
+        file: 'src/util.ts',
+        issue: 'Unhandled NaN input edge case',
+        requiredFix: 'Guard against NaN',
+      },
+    ],
+  })
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: mainAgent,
+    turn: 2,
+    signal: new AbortController().signal,
+  })
+  assert.equal(mainAgent.steeredMessages.length, 0, 'Warning must not trigger rework when reworkOnSeverity=blocker')
+  assert.equal(harness.ctx.bunnyState.getLedger('sess-severity')?.verificationStatus, 'passed')
+
+  reworkOnSeverity.set('warning')
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: mainAgent,
+    turn: 3,
+    signal: new AbortController().signal,
+  })
+  assert.equal(mainAgent.steeredMessages.length, 1, 'Warning must trigger rework when reworkOnSeverity=warning')
+  assert.equal(harness.ctx.bunnyState.getLedger('sess-severity')?.verificationStatus, 'failed')
+
+  // 3. Blocker finding under 'blocker' -> triggers silent rework even if model mistakenly emitted passed=true!
+  reworkOnSeverity.set('blocker')
+  nextVerdictJson = JSON.stringify({
+    passed: true,
+    aspects: { completeness: true, correctness: true, safety: true },
+    findings: [
+      {
+        severity: 'blocker',
+        file: 'src/db.ts',
+        line: 42,
+        issue: 'Unescaped SQL interpolation',
+        requiredFix: 'Use bound parameters',
+      },
+    ],
+  })
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: mainAgent,
+    turn: 4,
+    signal: new AbortController().signal,
+  })
+  assert.equal(mainAgent.steeredMessages.length, 2, 'Blocker finding must trigger silent rework')
+  assert.match(mainAgent.steeredMessages[1].content[0].text, /Unescaped SQL interpolation/)
+  assert.equal(harness.ctx.bunnyState.getLedger('sess-severity')?.verificationStatus, 'failed')
+
+  // 4. aspects.safety=false with passed=true -> fail-closed forces passed=false and triggers silent rework!
+  nextVerdictJson = JSON.stringify({
+    passed: true,
+    aspects: { completeness: true, correctness: true, safety: false },
+    findings: [],
+  })
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: mainAgent,
+    turn: 5,
+    signal: new AbortController().signal,
+  })
+  assert.equal(mainAgent.steeredMessages.length, 3, 'Failed safety aspect must force fail-closed rework')
+  assert.match(mainAgent.steeredMessages[2].content[0].text, /Failed aspects: safety/)
+  assert.equal(harness.ctx.bunnyState.getLedger('sess-severity')?.verificationStatus, 'failed')
+
+  await harness.ctx.dispose()
+})

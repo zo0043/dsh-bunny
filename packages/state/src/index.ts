@@ -9,12 +9,31 @@ import type { Context } from '@deepseek-ai/cordis'
 import { registerSoftCompactionHook } from './compaction.js'
 import { Config, DEFAULT_CONFIG, readConfig } from './config.js'
 import { registerEvidenceCaptureHooks } from './evidence.js'
-import { BUNNY_WORK_LEDGER_DOMAIN_SPEC, WORK_LEDGER_DOMAIN_NAME } from './schema.js'
+import {
+  BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC,
+  PERSONAL_MEMORY_CONTEXT_NAME,
+  createPersonalMemoryStore,
+  registerMemoryApprovalGuards,
+} from './memory.js'
+import {
+  BUNNY_CONTEXT_ARTIFACTS_DOMAIN_SPEC,
+  BUNNY_WORK_LEDGER_DOMAIN_SPEC,
+} from './schema.js'
 import { createBunnyStateController } from './service.js'
-import { createLedgerReadTool, createLedgerUpdateTool } from './tools.js'
+import {
+  createContextOffloadTool,
+  createContextRecallTool,
+  createLedgerReadTool,
+  createLedgerUpdateTool,
+  createMemoryApproveQuarantinedTool,
+  createMemoryForgetTool,
+  createMemoryRecallTool,
+  createMemoryRememberTool,
+} from './tools.js'
 import type {
   ConfigInput,
   DshAssembleContext,
+  DshBunnyGuardServiceLike,
   DshRuntimeContext,
   DshSession,
   DshSettingsService,
@@ -29,7 +48,11 @@ export const inject = ['storageDomain', 'sessions', 'systemPrompt', 'tokenMeter'
 
 export { Config, DEFAULT_CONFIG, readConfig }
 export {
+  BUNNY_CONTEXT_ARTIFACTS_DOMAIN_SPEC,
   BUNNY_WORK_LEDGER_DOMAIN_SPEC,
+  CONTEXT_ARTIFACTS_DOMAIN_NAME,
+  ContextArtifactSchema,
+  DEFAULT_MAX_ARTIFACT_INDEX_ENTRIES,
   WORK_LEDGER_DOMAIN_NAME,
   PlanStepStatusSchema,
   VerificationStatusSchema,
@@ -41,17 +64,85 @@ export {
   mergeWorkLedger,
   truncateSafely,
 } from './schema.js'
-export { selectBalancedSoftRegion } from './compaction.js'
-export { extractEvidencePaths, FILE_MODIFYING_TOOLS } from './evidence.js'
-export { createLedgerReadTool, createLedgerUpdateTool } from './tools.js'
+export {
+  BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC,
+  DEFAULT_RECALL_LIMIT,
+  DEFAULT_UTILITY_SCORE,
+  EpisodeOutcomeSchema,
+  MAX_UTILITY_SCORE,
+  MEMORY_APPROVE_TOOL_NAME,
+  MEMORY_PRIVILEGED_DENIED_CODE,
+  MEMORY_UTILITY_EMA_ALPHA,
+  MIN_UTILITY_SCORE,
+  MemoryEpisodeSchema,
+  MemoryProvenanceSchema,
+  PERSONAL_MEMORY_CONTEXT_NAME,
+  PERSONAL_MEMORY_DOMAIN_NAME,
+  ProceduralRuleSchema,
+  ProfileFactCategorySchema,
+  ProfileFactSchema,
+  computeMemoryRelevance,
+  computeRecencyDecay,
+  createPersonalMemoryStore,
+  delegationDepthOf,
+  deriveRepoScope,
+  formatPersonalMemoryContextFromRecords,
+  isDelegatedSubagent,
+  registerMemoryApprovalGuards,
+  resolveAllowedScopes,
+  resolveMemoryScope,
+  updateUtilityScoreEma,
+} from './memory.js'
+export { estimatePrunableSavings, selectBalancedSoftRegion } from './compaction.js'
+export {
+  DELIVERABLE_TOOLS,
+  FILE_MODIFYING_TOOLS,
+  FILE_MUTATING_TOOLS,
+  extractEvidencePaths,
+} from './evidence.js'
+export {
+  createContextOffloadTool,
+  createContextRecallTool,
+  createLedgerReadTool,
+  createLedgerUpdateTool,
+  createMemoryApproveQuarantinedTool,
+  createMemoryForgetTool,
+  createMemoryRecallTool,
+  createMemoryRememberTool,
+} from './tools.js'
 export type {
+  ApproveQuarantinedResult,
   BunnyStateService,
   Config as BunnyStateConfig,
   ConfigInput,
+  ContextArtifact,
+  ContextArtifactHandle,
+  DshBunnyGuardServiceLike,
+  DshBunnyGuardTaintState,
+  EpisodeOutcome,
+  ForgetMemoryOptions,
+  ForgetMemoryResult,
+  FormatPersonalMemoryOptions,
+  ListQuarantinedFilter,
   MaybeVolatile,
+  MemoryEpisode,
+  MemoryKind,
+  MemoryOutcomeUpdate,
+  MemoryProvenance,
+  MemoryReward,
+  OffloadArtifactInput,
   PlanStepStatus,
   PressureSnapshot,
+  ProceduralRule,
+  ProfileFact,
+  ProfileFactCategory,
+  QuarantinedMemoryDecision,
+  RecallMemoryQuery,
+  RecalledMemoryItem,
+  RecordEpisodeInput,
+  RememberFactInput,
   ResolvedConfig,
+  UpsertProcedureInput,
   VerificationStatus,
   WorkLedger,
   WorkLedgerPatch,
@@ -64,11 +155,14 @@ export const WORK_LEDGER_CONTEXT_NAME = 'bunny:work-ledger'
 /**
  * Activate `@dsh-bunny/state` on a Cordis Context.
  *
- * Opens the `bunny_work_ledger` storage domain, exposes `ctx.bunnyState` via
- * 2-argument `ctx.provide('bunnyState', service)`, registers `bunny_ledger_update`
- * and `bunny_ledger_read` tools when `tools` is available, registers the dynamic
- * `bunny:work-ledger` prompt context, installs the `{ prepend: true }` 0.6E early
- * soft compaction hook, and wires evidence auto-capture.
+ * Opens the `bunny_work_ledger`, `bunny_context_artifacts`, and
+ * `bunny_personal_memory` storage domains, exposes `ctx.bunnyState` via
+ * 2-argument `ctx.provide('bunnyState', service)`, registers Work Ledger,
+ * Context Offload, and Personal Memory tools (with anti-self-promotion guards)
+ * when `tools` is available, registers the dynamic `bunny:work-ledger` and
+ * `bunny:personal-memory` prompt contexts, installs the `{ prepend: true }`
+ * 0.6E early soft compaction hook, and wires evidence auto-capture & stale
+ * verification invalidation.
  */
 export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
   const runtimeCtx = ctx as unknown as DshRuntimeContext
@@ -85,15 +179,66 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
     return
   }
 
+  let artifactsDomain: Awaited<
+    ReturnType<typeof runtimeCtx.storageDomain.open<typeof BUNNY_CONTEXT_ARTIFACTS_DOMAIN_SPEC>>
+  >
+  try {
+    artifactsDomain = await runtimeCtx.storageDomain.open(BUNNY_CONTEXT_ARTIFACTS_DOMAIN_SPEC)
+  } catch (error) {
+    await domain.close()
+    throw error
+  }
+  if (disposed) {
+    await Promise.allSettled([artifactsDomain.close(), domain.close()])
+    return
+  }
+
+  let memoryDomain: Awaited<
+    ReturnType<typeof runtimeCtx.storageDomain.open<typeof BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC>>
+  >
+  try {
+    memoryDomain = await runtimeCtx.storageDomain.open(BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC)
+  } catch (error) {
+    await Promise.allSettled([artifactsDomain.close(), domain.close()])
+    throw error
+  }
+  if (disposed) {
+    await Promise.allSettled([memoryDomain.close(), artifactsDomain.close(), domain.close()])
+    return
+  }
+
   const ledgersTable = domain.table('ledgers')
+  const artifactsTable = artifactsDomain.table('artifacts')
+  const memoryStore = createPersonalMemoryStore({
+    profileFactsTable: memoryDomain.table('profile_facts'),
+    episodesTable: memoryDomain.table('episodes'),
+    proceduresTable: memoryDomain.table('procedures'),
+    getConfig,
+    getBunnyGuard: () => runtimeCtx.get<DshBunnyGuardServiceLike>('bunnyGuard'),
+  })
+
+  const resolveSessionCwd = (sessionId: string): string | undefined => {
+    try {
+      const session = typeof runtimeCtx.sessions?.get === 'function'
+        ? runtimeCtx.sessions.get(sessionId)
+        : undefined
+      return typeof session?.header?.cwd === 'string' ? session.header.cwd : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   const controller = createBunnyStateController({
     table: ledgersTable,
+    artifactsTable,
+    memoryStore,
+    resolveSessionCwd,
     getConfig,
   })
 
   runtimeCtx.effect(() => () => {
     controller.markClosed()
-    void domain.close()
+    return Promise.allSettled([domain.close(), artifactsDomain.close(), memoryDomain.close()]).then(() => undefined)
   }, 'bunny-state:domain-close')
 
   // Cordis 4.2: NEVER pass a 3rd boolean argument to ctx.provide().
@@ -115,18 +260,54 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
       if (!getConfig().enabled) return ''
       const sessionId = assembleCtx.session?.id ?? assembleCtx.agent?.session?.id
       if (!sessionId) return ''
+      const cwd = assembleCtx.session?.header?.cwd ?? assembleCtx.agent?.session?.header?.cwd
+      controller.observeSessionCwd(sessionId, cwd)
       return controller.service.formatLedgerContext(sessionId)
     },
   })
   runtimeCtx.effect(() => offPromptContext, 'bunny-state:prompt-context')
 
-  // Register Work Ledger tools whenever the `tools` service is mounted.
+  // Scoped lazy Personal Memory context right after bunny:work-ledger.
+  // Injects only non-quarantined global + active-repo memories, byte-stable when unchanged.
+  const offMemoryContext = runtimeCtx.systemPrompt.context({
+    name: PERSONAL_MEMORY_CONTEXT_NAME,
+    order: contextOrder + 1,
+    interpolate: false,
+    text: (assembleCtx: DshAssembleContext): string => {
+      const cfg = getConfig()
+      if (!cfg.enabled || !cfg.personalMemoryEnabled) return ''
+      const sessionId = assembleCtx.session?.id ?? assembleCtx.agent?.session?.id
+      const cwd = assembleCtx.session?.header?.cwd ?? assembleCtx.agent?.session?.header?.cwd
+      if (sessionId && cwd) {
+        controller.observeSessionCwd(sessionId, cwd)
+      }
+      return controller.service.formatPersonalMemoryContext({ cwd })
+    },
+  })
+  runtimeCtx.effect(() => offMemoryContext, 'bunny-state:personal-memory-context')
+
+  // Register Work Ledger, Context Offload, and Personal Memory tools (+ anti-self-promotion guards)
+  // whenever the `tools` service is mounted.
   runtimeCtx.inject(['tools'], (toolsCtx: { tools?: DshToolsService }) => {
     const tools = toolsCtx.tools
     if (!tools || typeof tools.register !== 'function') return
     const offUpdate = tools.register(createLedgerUpdateTool(controller.service))
     const offRead = tools.register(createLedgerReadTool(controller.service))
+    const offOffload = tools.register(createContextOffloadTool(controller.service))
+    const offRecall = tools.register(createContextRecallTool(controller.service))
+    const offMemoryRemember = tools.register(createMemoryRememberTool(controller.service))
+    const offMemoryRecall = tools.register(createMemoryRecallTool(controller.service))
+    const offMemoryForget = tools.register(createMemoryForgetTool(controller.service))
+    const offMemoryApprove = tools.register(createMemoryApproveQuarantinedTool(controller.service))
+    const offMemoryGuards = registerMemoryApprovalGuards(runtimeCtx, tools, getConfig)
     return () => {
+      offMemoryGuards()
+      offMemoryApprove()
+      offMemoryForget()
+      offMemoryRecall()
+      offMemoryRemember()
+      offRecall()
+      offOffload()
       offRead()
       offUpdate()
     }
@@ -158,11 +339,12 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
   const offCompaction = registerSoftCompactionHook(runtimeCtx, controller, getConfig)
   runtimeCtx.effect(() => offCompaction, 'bunny-state:soft-compaction')
 
-  // Auto-capture evidence paths on successful file-modifying tool results and deliverables.
+  // Auto-capture evidence paths on successful file-modifying tool results and deliverables,
+  // and invalidate stale verification on actual file mutations.
   const offEvidence = registerEvidenceCaptureHooks(runtimeCtx, controller, getConfig)
   runtimeCtx.effect(() => offEvidence, 'bunny-state:evidence-capture')
 
-  // Clean up transient in-memory pressure state when sessions are disposed (durable ledger remains).
+  // Clean up transient in-memory pressure and backoff state when sessions are disposed (durable ledger remains).
   const offSessionDisposed = runtimeCtx.on('session/disposed', (session: DshSession) => {
     if (session?.id) {
       controller.clearSessionTransientState(session.id)

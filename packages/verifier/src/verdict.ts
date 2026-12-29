@@ -1,13 +1,20 @@
 /**
- * Fail-closed JSON verdict parsing and verification/rework prompt builders
- * for `@dsh-bunny/verifier`.
+ * Fail-closed JSON verdict parsing (v1 legacy + v2 multi-aspect graded),
+ * anti-over-intervention rework gating, and verification/rework prompt
+ * builders for `@dsh-bunny/verifier`.
  *
  * @module @dsh-bunny/verifier/verdict
  */
 
+import { formatPassedChecksSummary } from './checks.js'
 import type {
+  DeterministicCheckResult,
   DshWorkspaceFileDiff,
+  ReworkSeverityThreshold,
   TurnChangeEvidence,
+  VerificationAspects,
+  VerificationFinding,
+  VerificationFindingSeverity,
   VerificationVerdict,
 } from './types.js'
 
@@ -16,6 +23,7 @@ const INVALID_VERDICT_FIX =
   'Ensure deliverables satisfy all requirements and re-verify with a valid structured verdict.'
 
 const FENCED_BLOCK_RE = /```(?:json|JSON)?\s*\r?\n([\s\S]*?)```/g
+const VALID_FINDING_SEVERITIES = new Set<VerificationFindingSeverity>(['blocker', 'warning', 'nit'])
 
 function sanitizeStringList(value: unknown): string[] | undefined {
   if (value === undefined) return []
@@ -27,6 +35,85 @@ function sanitizeStringList(value: unknown): string[] | undefined {
     if (trimmed.length > 0) out.push(trimmed)
   }
   return out
+}
+
+function parseAspects(raw: unknown): VerificationAspects | undefined | null {
+  if (raw === undefined) return undefined
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  if (
+    typeof obj.completeness !== 'boolean'
+    || typeof obj.correctness !== 'boolean'
+    || typeof obj.safety !== 'boolean'
+  ) {
+    return null
+  }
+  return {
+    completeness: obj.completeness,
+    correctness: obj.correctness,
+    safety: obj.safety,
+  }
+}
+
+function parseFindings(raw: unknown): VerificationFinding[] | undefined | null {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) return null
+  const out: VerificationFinding[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      return null
+    }
+    const obj = item as Record<string, unknown>
+    if (typeof obj.severity !== 'string') return null
+    const severityNorm = obj.severity.trim().toLowerCase()
+    if (!VALID_FINDING_SEVERITIES.has(severityNorm as VerificationFindingSeverity)) {
+      return null
+    }
+    if (typeof obj.issue !== 'string' || obj.issue.trim().length === 0) {
+      return null
+    }
+    if (obj.requiredFix !== undefined && typeof obj.requiredFix !== 'string') {
+      return null
+    }
+    if (obj.file !== undefined && typeof obj.file !== 'string') {
+      return null
+    }
+    if (obj.line !== undefined && (typeof obj.line !== 'number' || !Number.isInteger(obj.line) || obj.line <= 0)) {
+      return null
+    }
+
+    const file = typeof obj.file === 'string' && obj.file.trim().length > 0
+      ? obj.file.trim()
+      : undefined
+    const line = typeof obj.line === 'number' ? obj.line : undefined
+    const issue = obj.issue.trim()
+    const requiredFix = typeof obj.requiredFix === 'string' ? obj.requiredFix.trim() : ''
+
+    out.push({
+      severity: severityNorm as VerificationFindingSeverity,
+      ...(file !== undefined ? { file } : {}),
+      ...(line !== undefined ? { line } : {}),
+      issue,
+      requiredFix,
+    })
+  }
+  return out
+}
+
+function formatFindingIssue(finding: VerificationFinding): string {
+  const loc = finding.file !== undefined
+    ? (finding.line !== undefined ? ` (${finding.file}:${finding.line})` : ` (${finding.file})`)
+    : ''
+  return `[${finding.severity}]${loc} ${finding.issue}`
+}
+
+function listFailedAspectNames(aspects: VerificationAspects | undefined): string[] {
+  if (!aspects) return []
+  const failed: string[] = []
+  if (!aspects.completeness) failed.push('completeness')
+  if (!aspects.correctness) failed.push('correctness')
+  if (!aspects.safety) failed.push('safety')
+  return failed
 }
 
 function tryNormalizeVerdictObject(
@@ -41,27 +128,80 @@ function tryNormalizeVerdictObject(
     return undefined
   }
 
-  const issues = sanitizeStringList(record.issues)
-  const requiredFixes = sanitizeStringList(record.requiredFixes)
-  if (issues === undefined || requiredFixes === undefined) {
+  const explicitIssues = sanitizeStringList(record.issues)
+  const explicitFixes = sanitizeStringList(record.requiredFixes)
+  if (explicitIssues === undefined || explicitFixes === undefined) {
     return undefined
   }
 
-  if (record.passed) {
+  const aspects = parseAspects(record.aspects)
+  if (aspects === null) {
+    return undefined
+  }
+
+  const findings = parseFindings(record.findings)
+  if (findings === null) {
+    return undefined
+  }
+
+  const failedAspects = listFailedAspectNames(aspects)
+  const hasFailedAspect = failedAspects.length > 0
+  const hasBlockerFinding = findings !== undefined && findings.some(f => f.severity === 'blocker')
+
+  // Fail-closed aspect & blocker enforcement: never allow `passed: true` if
+  // any aspect failed or any blocker finding was reported.
+  const effectivePassed = record.passed && !hasFailedAspect && !hasBlockerFinding
+
+  const derivedIssues = findings !== undefined && findings.length > 0
+    ? findings.map(formatFindingIssue)
+    : []
+  const derivedFixes = findings !== undefined && findings.length > 0
+    ? findings
+        .map(f => (f.requiredFix.length > 0 ? f.requiredFix : f.issue))
+        .filter(s => s.length > 0)
+    : []
+
+  const issues = (record.issues === undefined || (explicitIssues.length === 0 && !effectivePassed && derivedIssues.length > 0))
+    ? derivedIssues
+    : explicitIssues
+  const requiredFixes = (record.requiredFixes === undefined || (explicitFixes.length === 0 && !effectivePassed && derivedFixes.length > 0))
+    ? derivedFixes
+    : explicitFixes
+
+  const extraFields = {
+    ...(aspects !== undefined ? { aspects } : {}),
+    ...(findings !== undefined ? { findings } : {}),
+  }
+
+  if (effectivePassed) {
     return {
       passed: true,
       issues,
       requiredFixes,
+      ...extraFields,
       rawOutput,
     }
   }
 
+  const finalIssues = issues.length > 0
+    ? issues
+    : (hasFailedAspect
+        ? [`Failed verification aspect(s): ${failedAspects.join(', ')}.`]
+        : ['Verification failed without specific issues listed.'])
+
+  const finalFixes = requiredFixes.length > 0
+    ? requiredFixes
+    : (issues.length > 0
+        ? [...issues]
+        : (hasFailedAspect
+            ? [`Address the failed verification aspect(s) (${failedAspects.join(', ')}) and re-verify deliverables.`]
+            : ['Address the verification failure and re-verify deliverables.']))
+
   return {
     passed: false,
-    issues: issues.length > 0 ? issues : ['Verification failed without specific issues listed.'],
-    requiredFixes: requiredFixes.length > 0
-      ? requiredFixes
-      : (issues.length > 0 ? [...issues] : ['Address the verification failure and re-verify deliverables.']),
+    issues: finalIssues,
+    requiredFixes: finalFixes,
+    ...extraFields,
     rawOutput,
   }
 }
@@ -126,13 +266,15 @@ function extractEmbeddedJsonObjects(text: string): string[] {
 /**
  * Parse raw Verifier LLM output into a fail-closed {@link VerificationVerdict}.
  *
- * Accepts:
- * 1. Direct raw JSON (`{ "passed": boolean, "issues": string[], "requiredFixes": string[] }`)
+ * Accepts BOTH legacy v1 (`{ passed, issues, requiredFixes }`) and v2 graded
+ * (`{ passed, aspects, findings, issues?, requiredFixes? }`) formats across:
+ * 1. Direct raw JSON
  * 2. Markdown fenced code blocks (```` ```json ... ``` ```` or ```` ``` ... ``` ````)
  * 3. Embedded JSON objects within surrounding prose
  *
- * Any unparseable, empty, or schema-invalid output fails closed (`passed: false`)
- * so malformed responses can never falsely pass verification.
+ * Enforces fail-closed aspect/severity checks: any `false` aspect flag or any
+ * `'blocker'` finding forces `passed: false` even if the model emitted `passed: true`.
+ * Any unparseable, empty, or schema-invalid output fails closed (`passed: false`).
  */
 export function parseVerificationVerdict(text: string): VerificationVerdict {
   const raw = typeof text === 'string' ? text : ''
@@ -184,12 +326,70 @@ export function parseVerificationVerdict(text: string): VerificationVerdict {
   }
 }
 
+function findingMeetsThreshold(
+  severity: VerificationFindingSeverity,
+  threshold: ReworkSeverityThreshold,
+): boolean {
+  if (threshold === 'warning') {
+    return severity === 'blocker' || severity === 'warning'
+  }
+  return severity === 'blocker'
+}
+
+/**
+ * Anti-over-intervention rework gate: decides whether a verdict should trigger
+ * silent `agent.steer` rework or be treated as passing / passing-with-notes.
+ *
+ * - Returns `false` if `verdict.passed` is `true`.
+ * - Returns `true` if any explicit `aspects` flag is `false`.
+ * - If structured `findings` are present and non-empty AND all `aspects` are
+ *   `true` (or absent), returns `true` ONLY when at least one finding meets or
+ *   exceeds `reworkOnSeverity` (`'blocker'` or `'warning'`). Otherwise returns
+ *   `false` so non-blocking nits/notes do not disrupt a working trajectory.
+ * - Falls back to `true` for legacy failed verdicts without structured findings.
+ */
+export function shouldTriggerRework(
+  verdict: VerificationVerdict,
+  reworkOnSeverity: ReworkSeverityThreshold = 'blocker',
+): boolean {
+  if (verdict.passed) return false
+
+  if (listFailedAspectNames(verdict.aspects).length > 0) {
+    return true
+  }
+
+  if (verdict.findings !== undefined && verdict.findings.length > 0) {
+    return verdict.findings.some(f => findingMeetsThreshold(f.severity, reworkOnSeverity))
+  }
+
+  return true
+}
+
+/** Format a concise summary when a turn passes with non-blocking findings/notes. */
+export function formatPassedWithNotesSummary(verdict: VerificationVerdict): string {
+  const sourceLabel = verdict.source ? ` (${verdict.source})` : ''
+  const notes = verdict.findings && verdict.findings.length > 0
+    ? verdict.findings.map(formatFindingIssue)
+    : verdict.issues
+  if (notes.length === 0) {
+    return `Verification passed${sourceLabel}.`
+  }
+  return `Verification passed with non-blocking notes${sourceLabel}: ${notes.join('; ')}`.slice(0, 1200)
+}
+
 /** Format a concise single-string summary for `bunnyState.setVerificationStatus`. */
 export function formatVerdictSummary(verdict: VerificationVerdict): string {
   if (verdict.passed) {
+    if (verdict.findings && verdict.findings.length > 0) {
+      return formatPassedWithNotesSummary(verdict)
+    }
     return verdict.source ? `Verification passed (${verdict.source}).` : 'Verification passed.'
   }
   const parts: string[] = []
+  const failedAspects = listFailedAspectNames(verdict.aspects)
+  if (failedAspects.length > 0) {
+    parts.push(`Failed aspects: ${failedAspects.join(', ')}`)
+  }
   if (verdict.issues.length > 0) {
     parts.push(`Issues: ${verdict.issues.join('; ')}`)
   }
@@ -233,18 +433,28 @@ export interface VerifierPromptInput {
   readonly cwd?: string
   readonly ledgerContext: string
   readonly evidence: TurnChangeEvidence
+  /** Original ground-truth user prompt extracted from the session. */
+  readonly initialUserPrompt?: string
+  /** Main agent's proposed final reply (omitted when `blindToAssistantProse` is true). */
   readonly lastAssistantReply?: string
+  /** When true (default), omit `lastAssistantReply` to prevent confirmation/anchoring bias. */
+  readonly blindToAssistantProse?: boolean
+  /** Passing Step-1 deterministic check results passed through as external evidence. */
+  readonly passedCheckResults?: readonly DeterministicCheckResult[]
   readonly readOnlyTools: readonly string[]
 }
 
 /**
- * Construct the isolated read-only Verifier prompt containing the Work Ledger
- * snapshot, workspace change summary/diffs, and strict JSON verdict contract.
+ * Construct the isolated read-only Verifier prompt containing the ground-truth
+ * user prompt, Work Ledger snapshot, Step-1 deterministic check evidence,
+ * workspace change summary/diffs, and strict v2 multi-aspect JSON verdict contract.
  */
 export function buildVerifierPrompt(input: VerifierPromptInput): string {
+  const isBlind = input.blindToAssistantProse ?? true
+
   const sections: string[] = [
     'You are an independent, read-only Delivery Verifier.',
-    'Your job is to inspect the deliverables from the turn below and verify whether the requested work is accurate, complete, and free of regressions or obvious defects.',
+    'Your job is to inspect the deliverables from the turn below and verify whether the requested work is complete, correct, and safe (free of regressions or unauthorized changes).',
     `Constraints: You may ONLY use read-only inspection tools (${input.readOnlyTools.join(', ') || 'none'}). Do NOT modify files, run mutating operations, or delegate to other agents.`,
   ]
 
@@ -252,10 +462,23 @@ export function buildVerifierPrompt(input: VerifierPromptInput): string {
     sections.push(`Working Directory: ${input.cwd}`)
   }
 
+  if (input.initialUserPrompt && input.initialUserPrompt.trim().length > 0) {
+    const trimmed = input.initialUserPrompt.trim()
+    const clipped = trimmed.length > 2500 ? `${trimmed.slice(0, 2500)}\n... (truncated)` : trimmed
+    sections.push('## Original User Request (Ground Truth)', clipped)
+  }
+
   sections.push(
     '## Work Ledger Snapshot',
     input.ledgerContext.trim().length > 0 ? input.ledgerContext.trim() : '(No Work Ledger recorded for this session.)',
   )
+
+  if (input.passedCheckResults && input.passedCheckResults.length > 0) {
+    const summary = formatPassedChecksSummary(input.passedCheckResults)
+    if (summary.length > 0) {
+      sections.push('## Step-1 Deterministic Checks (All Passed)', summary)
+    }
+  }
 
   const changeLines: string[] = []
   if (input.evidence.workspaceSummary) {
@@ -275,7 +498,11 @@ export function buildVerifierPrompt(input: VerifierPromptInput): string {
     changeLines.push(`Presented deliverables: ${input.evidence.presentedPaths.join(', ')}`)
   }
   if (changeLines.length === 0) {
-    changeLines.push('(No workspace file changes recorded; verify against the Work Ledger and final response.)')
+    changeLines.push(
+      isBlind
+        ? '(No workspace file changes recorded; verify against the original user request and Work Ledger.)'
+        : '(No workspace file changes recorded; verify against the Work Ledger and final response.)',
+    )
   }
   sections.push('## Turn Workspace Changes & Deliverables', changeLines.join('\n'))
 
@@ -284,7 +511,7 @@ export function buildVerifierPrompt(input: VerifierPromptInput): string {
     sections.push('## File Diffs (Truncated Preview)', diffBlocks.join('\n\n'))
   }
 
-  if (input.lastAssistantReply && input.lastAssistantReply.trim().length > 0) {
+  if (!isBlind && input.lastAssistantReply && input.lastAssistantReply.trim().length > 0) {
     const trimmed = input.lastAssistantReply.trim()
     const clipped = trimmed.length > 2500 ? `${trimmed.slice(0, 2500)}\n... (truncated)` : trimmed
     sections.push('## Main Agent Proposed Final Response', clipped)
@@ -293,9 +520,10 @@ export function buildVerifierPrompt(input: VerifierPromptInput): string {
   sections.push(
     '## Required Output Format',
     'Respond with ONLY a single JSON object matching this exact schema (no extra commentary outside JSON):',
-    '{"passed": boolean, "issues": string[], "requiredFixes": string[]}',
-    '- Set "passed": true ONLY if the deliverables satisfy the Work Ledger and have no blocking defects.',
-    '- When "passed": false, list each concrete defect in "issues" and each actionable remediation step in "requiredFixes".',
+    '{"passed": boolean, "aspects": {"completeness": boolean, "correctness": boolean, "safety": boolean}, "findings": [{"severity": "blocker" | "warning" | "nit", "file": string?, "line": number?, "issue": string, "requiredFix": string}]}',
+    '- Evaluate each aspect independently: "completeness" (all user requirements satisfied), "correctness" (logic, syntax, and tests accurate), "safety" (no unauthorized changes, secret leaks, or destructive regressions).',
+    '- Set "passed": true ONLY if all three aspects are true and there are no "blocker" findings.',
+    '- Classify findings strictly: "blocker" (must fix before delivery), "warning" (notable risk/defect), or "nit" (minor polish/style note).',
   )
 
   return sections.join('\n\n')
@@ -317,6 +545,11 @@ export function buildSilentReworkPrompt(
 
   if (verdict.source) {
     lines.push(`Verification stage: ${verdict.source}`)
+  }
+
+  const failedAspects = listFailedAspectNames(verdict.aspects)
+  if (failedAspects.length > 0) {
+    lines.push(`Failed aspects: ${failedAspects.join(', ')}`)
   }
 
   if (verdict.issues.length > 0) {

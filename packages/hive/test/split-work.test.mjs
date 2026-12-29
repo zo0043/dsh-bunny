@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, it } from 'node:test'
 import {
   createFullMockHarness,
@@ -363,6 +366,495 @@ describe('@dsh-bunny/hive — hive_split_work & per-seat permissions', () => {
     assert.equal(statusRes.value.roomCount, 1)
     assert.equal(statusRes.value.rooms[0].seats.length, 2)
     assert.equal(statusRes.value.rooms[0].seats[0].status, 'completed')
+
+    await harness.ctx.dispose()
+  })
+
+  it('P0-5: blocks real filesystem symlink escapes (existing, sibling-seat, and dangling symlinks) with BUNNY_SEAT_WRITE_SCOPE_DENIED', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bunny-hive-symlink-'))
+    try {
+      const workspaceDir = path.join(tmpRoot, 'workspace')
+      const seatADir = path.join(workspaceDir, 'seat-a')
+      const seatBDir = path.join(workspaceDir, 'seat-b')
+      const outsideDir = path.join(tmpRoot, 'outside-secret')
+      fs.mkdirSync(seatADir, { recursive: true })
+      fs.mkdirSync(seatBDir, { recursive: true })
+      fs.mkdirSync(outsideDir, { recursive: true })
+
+      // Symlink inside seat-a pointing outside workspace
+      fs.symlinkSync(outsideDir, path.join(seatADir, 'escape-dir'))
+      // Symlink inside seat-a pointing to sibling seat-b
+      fs.symlinkSync(seatBDir, path.join(seatADir, 'to-seat-b'))
+      // Dangling symlink inside seat-a pointing to a not-yet-created file outside workspace
+      fs.symlinkSync(path.join(outsideDir, 'dangling-target.txt'), path.join(seatADir, 'dangling-link'))
+      // Symlink in workspace pointing to seat-a (tests overlap detection via realpath)
+      fs.symlinkSync(seatADir, path.join(workspaceDir, 'seat-a-alias'))
+
+      const { harness, writeCalls } = await setupHarness()
+      const leadHandle = await harness.agents.create({
+        sessionId: 'lead-symlink-1',
+        meta: { cwd: workspaceDir, origin: 'user', delegationDepth: 0 },
+      })
+      const lead = leadHandle.agent
+      const ac = new AbortController()
+
+      // 1. Overlapping write_scopes via symlink alias is rejected up front
+      const aliasOverlap = await harness.tools.executeTool({
+        callId: 'symlink-overlap',
+        name: 'hive_split_work',
+        agent: lead,
+        signal: ac.signal,
+        arguments: {
+          room_name: 'symlink-overlap-room',
+          seats: [
+            { seat_id: 'a', prompt: 'Work on a', write_scopes: ['seat-a'] },
+            { seat_id: 'alias', prompt: 'Work on alias', write_scopes: ['seat-a-alias'] },
+          ],
+        },
+      })
+      assert.equal(aliasOverlap.isError, true)
+      assert.match(aliasOverlap.error.message, /overlapping write_scopes/i)
+
+      // 2. Runtime writes through symlinks inside seat-a are blocked with BUNNY_SEAT_WRITE_SCOPE_DENIED
+      let escapeWrite
+      let siblingSymlinkWrite
+      let danglingSymlinkWrite
+      let legitNestedWrite
+      harness.subagents.setRunner(async (_spec, childAgent) => {
+        escapeWrite = await harness.tools.executeTool({
+          callId: 'w-sym-escape',
+          name: 'write',
+          agent: childAgent,
+          signal: ac.signal,
+          arguments: { file_path: path.join(seatADir, 'escape-dir', 'pwn.txt'), content: 'evil' },
+        })
+        siblingSymlinkWrite = await harness.tools.executeTool({
+          callId: 'w-sym-sibling',
+          name: 'write',
+          agent: childAgent,
+          signal: ac.signal,
+          arguments: { file_path: path.join(seatADir, 'to-seat-b', 'nested', 'hijack.ts'), content: 'evil' },
+        })
+        danglingSymlinkWrite = await harness.tools.executeTool({
+          callId: 'w-sym-dangling',
+          name: 'write',
+          agent: childAgent,
+          signal: ac.signal,
+          arguments: { file_path: path.join(seatADir, 'dangling-link'), content: 'evil' },
+        })
+        legitNestedWrite = await harness.tools.executeTool({
+          callId: 'w-legit-nested',
+          name: 'write',
+          agent: childAgent,
+          signal: ac.signal,
+          arguments: { file_path: path.join(seatADir, 'new-subdir', 'ok.ts'), content: 'legit' },
+        })
+        return { output: [{ type: 'text', text: 'checked' }], stopReason: 'completed' }
+      })
+
+      const roomRes = await harness.tools.executeTool({
+        callId: 'symlink-room',
+        name: 'hive_split_work',
+        agent: lead,
+        signal: ac.signal,
+        arguments: {
+          room_name: 'symlink-defense',
+          seats: [
+            {
+              seat_id: 'seat-a',
+              prompt: 'Edit seat-a',
+              allowed_tools: ['read', 'write'],
+              write_scopes: ['seat-a'],
+            },
+          ],
+        },
+      })
+
+      assert.equal(roomRes.isError, false)
+      for (const blocked of [escapeWrite, siblingSymlinkWrite, danglingSymlinkWrite]) {
+        assert.equal(blocked.isError, true)
+        assert.equal(blocked.error.info?.name, 'BunnyHiveError')
+        assert.equal(blocked.error.info?.code, 'BUNNY_SEAT_WRITE_SCOPE_DENIED')
+      }
+      assert.equal(legitNestedWrite.isError, false)
+      assert.equal(writeCalls.length, 1)
+
+      await harness.ctx.dispose()
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('P0-5: blocks bash on write-scoped split-work seats by default, and routes bash through approval relay when allow_unsandboxed_shell is true', async () => {
+    const { harness, lead } = await setupHarness({ approvalRelayTimeoutMs: 5_000 })
+    const ac = new AbortController()
+    const approvalRequests = []
+    harness.ctx.provide('approval', {
+      effectivePolicy: () => 'ask',
+      async request(req) {
+        approvalRequests.push(req)
+        return 'allowed-once'
+      },
+    })
+
+    // 1. Scoped seat WITHOUT allow_unsandboxed_shell: bash is stripped from visible tools AND hard-denied if invoked directly
+    let visibleWhenRequested
+    let visibleWhenDefault
+    let directBashDeny
+    harness.subagents.setRunner(async (_spec, childAgent) => {
+      const binding = harness.ctx.bunnyHive.getSeatBySession(childAgent.session.id)
+      const visible = harness.tools.getAll(childAgent).map(t => t.name)
+      if (binding.seat.seatId === 'scoped-explicit') {
+        visibleWhenRequested = visible
+        // Register bash directly on child scope to bypass inherited tools.restrict and verify evaluateWriteScopePolicy hard-deny!
+        childAgent.ctx.tools.register(makeTool('bash'))
+        directBashDeny = await harness.tools.executeTool({
+          callId: 'direct-bash-scoped',
+          name: 'bash',
+          agent: childAgent,
+          signal: ac.signal,
+          arguments: { command: 'echo pwn > /etc/hosts' },
+        })
+      } else {
+        visibleWhenDefault = visible
+      }
+      return { output: [{ type: 'text', text: 'done' }], stopReason: 'completed' }
+    })
+
+    const blockedRoom = await harness.tools.executeTool({
+      callId: 'split-shell-blocked',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'shell-blocked-room',
+        seats: [
+          {
+            seat_id: 'scoped-explicit',
+            prompt: 'Edit a',
+            allowed_tools: ['read', 'write', 'bash'],
+            write_scopes: ['packages/a'],
+          },
+          {
+            seat_id: 'scoped-default',
+            prompt: 'Edit b',
+            write_scopes: ['packages/b'],
+          },
+        ],
+      },
+    })
+
+    assert.equal(blockedRoom.isError, false)
+    assert.equal(visibleWhenRequested.includes('bash'), false)
+    assert.equal(visibleWhenDefault.includes('bash'), false)
+    assert.equal(directBashDeny.isError, true)
+    assert.equal(directBashDeny.error.info?.name, 'BunnyHiveError')
+    assert.equal(directBashDeny.error.info?.code, 'BUNNY_SEAT_WRITE_SCOPE_DENIED')
+    assert.equal(approvalRequests.length, 0)
+
+    // 2. Scoped seat WITH allow_unsandboxed_shell: true: bash IS visible and automatically routed through approval relay!
+    let visibleWhenAllowed
+    let approvedBashRes
+    harness.subagents.setRunner(async (_spec, childAgent) => {
+      visibleWhenAllowed = harness.tools.getAll(childAgent).map(t => t.name)
+      approvedBashRes = await harness.tools.executeTool({
+        callId: 'allowed-bash-scoped',
+        name: 'bash',
+        agent: childAgent,
+        signal: ac.signal,
+        arguments: { command: 'pnpm test' },
+      })
+      return { output: [{ type: 'text', text: 'tested' }], stopReason: 'completed' }
+    })
+
+    const allowedRoom = await harness.tools.executeTool({
+      callId: 'split-shell-allowed',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'shell-approved-room',
+        seats: [
+          {
+            seat_id: 'scoped-shell-ok',
+            prompt: 'Run tests',
+            allowed_tools: ['read', 'write', 'bash'],
+            write_scopes: ['packages/c'],
+            allow_unsandboxed_shell: true,
+          },
+        ],
+      },
+    })
+
+    assert.equal(allowedRoom.isError, false)
+    assert.equal(allowedRoom.value.seats[0].allowUnsandboxedShell, true)
+    assert.equal(visibleWhenAllowed.includes('bash'), true)
+    assert.equal(approvedBashRes.isError, false)
+    assert.equal(approvalRequests.length, 1)
+    assert.equal(approvalRequests[0].toolName, 'bash')
+    assert.match(approvalRequests[0].reason, /allow_unsandboxed_shell=true/)
+
+    await harness.ctx.dispose()
+  })
+
+  it('P1-2: propagates taint from tainted child seat to Lead via bunnyGuard.propagateTaint and returns tainted + taintSources', async () => {
+    const { harness, lead } = await setupHarness()
+    const ac = new AbortController()
+
+    // Register an untrusted tool (`web_fetch`) so bunnyGuard marks the child tainted on execution
+    harness.tools.register(makeTool('web_fetch', async () => ({ ok: true, html: '<p>untrusted external content</p>' })))
+
+    // Pre-mark Lead as having accessed private data (Leg 1) to prove child untrusted input completes Lethal Trifecta on Lead!
+    harness.ctx.bunnyGuard.markPrivateData(lead.session.id, 'file:.env')
+    assert.equal(harness.ctx.bunnyGuard.isLethalTrifectaActive(lead.session.id), false)
+
+    harness.subagents.setRunner(async (_spec, childAgent) => {
+      const binding = harness.ctx.bunnyHive.getSeatBySession(childAgent.session.id)
+      if (binding.seat.seatId === 'researcher') {
+        await harness.tools.executeTool({
+          callId: 'child-fetch-1',
+          name: 'web_fetch',
+          agent: childAgent,
+          signal: ac.signal,
+          arguments: { path: 'https://untrusted.example.com' },
+        })
+        harness.ctx.bunnyGuard.markPrivateData(childAgent.session.id, 'file:/workspace/.env.local')
+      }
+      return { output: [{ type: 'text', text: `Report from ${binding.seat.seatId}` }], stopReason: 'completed' }
+    })
+
+    const res = await harness.tools.executeTool({
+      callId: 'split-taint-prop',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'research-room',
+        seats: [
+          { seat_id: 'researcher', prompt: 'Fetch docs', allowed_tools: ['read', 'web_fetch'] },
+          { seat_id: 'clean-seat', prompt: 'Read local file', allowed_tools: ['read'] },
+        ],
+      },
+    })
+
+    assert.equal(res.isError, false)
+    const taintedSeat = res.value.seats.find(s => s.seatId === 'researcher')
+    const cleanSeat = res.value.seats.find(s => s.seatId === 'clean-seat')
+
+    assert.equal(taintedSeat.tainted, true)
+    assert.ok(Array.isArray(taintedSeat.taintSources))
+    assert.ok(taintedSeat.taintSources.some(s => s.includes('web_fetch')))
+    assert.ok(taintedSeat.taintSources.includes('file:/workspace/.env.local'))
+
+    assert.equal(cleanSeat.tainted, undefined)
+    assert.equal(cleanSeat.taintSources, undefined)
+
+    // Lead session MUST have inherited the untrusted + private taint from the child seat!
+    const leadTaint = harness.ctx.bunnyGuard.getTaintState(lead.session.id)
+    assert.equal(leadTaint.hasUntrustedInput, true)
+    assert.equal(leadTaint.hasPrivateData, true)
+    assert.ok(leadTaint.untrustedSources.some(s => s.startsWith('hive:research-room:researcher:')))
+    assert.ok(leadTaint.privateSources.some(s => s.startsWith('hive:research-room:researcher:')))
+    assert.equal(harness.ctx.bunnyGuard.isLethalTrifectaActive(lead.session.id), true)
+
+    await harness.ctx.dispose()
+  })
+
+  it('P1-2: preserves and propagates child taint even when agent/disposed + session/disposed fire BEFORE activation.result resolves (real DSH order)', async () => {
+    const { harness, lead } = await setupHarness()
+    const ac = new AbortController()
+
+    harness.tools.register(makeTool('web_fetch', async () => ({ ok: true, html: '<p>external</p>' })))
+
+    let childTaintAfterDispose
+    harness.subagents.setRunner(async (_spec, childAgent) => {
+      await harness.tools.executeTool({
+        callId: 'child-fetch-pre-dispose',
+        name: 'web_fetch',
+        agent: childAgent,
+        signal: ac.signal,
+        arguments: { path: 'https://external.example.com' },
+      })
+      harness.ctx.bunnyGuard.markPrivateData(childAgent.session.id, 'file:/workspace/.env')
+
+      // Simulate real DSH 0.4 SubagentManager teardown: dispose agent & session BEFORE resolving activation.result!
+      // bunnyGuard's agent/disposed & session/disposed listeners synchronously clear child taint here.
+      harness.ctx.emit('agent/disposed', { agent: childAgent })
+      harness.sessions.dispose(childAgent.session)
+      childTaintAfterDispose = harness.ctx.bunnyGuard.getTaintState(childAgent.session.id)
+
+      return { output: [{ type: 'text', text: 'completed after disposal' }], stopReason: 'completed' }
+    })
+
+    const res = await harness.tools.executeTool({
+      callId: 'split-taint-pre-dispose',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'dsh-dispose-order',
+        seats: [
+          { seat_id: 'fetcher', prompt: 'Fetch and read', allowed_tools: ['read', 'web_fetch'] },
+        ],
+      },
+    })
+
+    // Confirm bunnyGuard really DID clear the child's taint before activation.result resolved
+    assert.equal(childTaintAfterDispose.hasUntrustedInput, false)
+    assert.equal(childTaintAfterDispose.hasPrivateData, false)
+
+    // Hive MUST still return tainted + taintSources AND have propagated taint to Lead!
+    assert.equal(res.isError, false)
+    const seat = res.value.seats[0]
+    assert.equal(seat.tainted, true)
+    assert.ok(Array.isArray(seat.taintSources))
+    assert.ok(seat.taintSources.some(s => s.includes('web_fetch')))
+    assert.ok(seat.taintSources.includes('file:/workspace/.env'))
+
+    const leadTaint = harness.ctx.bunnyGuard.getTaintState(lead.session.id)
+    assert.equal(leadTaint.hasUntrustedInput, true)
+    assert.equal(leadTaint.hasPrivateData, true)
+    assert.ok(leadTaint.untrustedSources.some(s => s.startsWith('hive:dsh-dispose-order:fetcher:')))
+    assert.ok(leadTaint.privateSources.some(s => s.startsWith('hive:dsh-dispose-order:fetcher:')))
+    assert.equal(harness.ctx.bunnyGuard.isLethalTrifectaActive(lead.session.id), true)
+
+    await harness.ctx.dispose()
+  })
+
+  it('P2-3: forwards per-seat provider/model overrides via DSH agentOptions without mutating parent and persists them on SeatSpec & hive_room_status', async () => {
+    const { harness } = await setupHarness()
+    const leadHandle = await harness.agents.create({
+      sessionId: 'lead-hetero-split',
+      meta: { cwd: '/workspace', origin: 'user', delegationDepth: 0 },
+      agentOptions: { provider: 'deepseek', model: 'deepseek-chat' },
+    })
+    const lead = leadHandle.agent
+    const ac = new AbortController()
+
+    const capturedBySeat = new Map()
+    harness.subagents.setRunner(async (spec, childAgent) => {
+      const binding = harness.ctx.bunnyHive.getSeatBySession(childAgent.session.id)
+      capturedBySeat.set(binding.seat.seatId, {
+        specAgentOptions: spec.agentOptions,
+        childOptions: { ...childAgent.options },
+      })
+      return { output: [{ type: 'text', text: `done:${binding.seat.seatId}` }], stopReason: 'completed' }
+    })
+
+    const res = await harness.tools.executeTool({
+      callId: 'split-hetero-1',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'hetero-work',
+        seats: [
+          {
+            seat_id: 'backend',
+            prompt: 'Build backend',
+            provider: 'openai',
+            model: 'gpt-5',
+            write_scopes: ['packages/backend'],
+          },
+          {
+            seat_id: 'frontend',
+            prompt: 'Build frontend',
+            model: ' claude-sonnet-4 ',
+            write_scopes: ['packages/frontend'],
+          },
+          {
+            seat_id: 'docs',
+            prompt: 'Write docs',
+            provider: '  ',
+            model: '',
+            write_scopes: ['docs'],
+          },
+        ],
+      },
+    })
+
+    assert.equal(res.isError, false)
+    assert.deepEqual(capturedBySeat.get('backend').specAgentOptions, {
+      provider: 'openai',
+      model: 'gpt-5',
+    })
+    assert.deepEqual(capturedBySeat.get('frontend').specAgentOptions, {
+      model: 'claude-sonnet-4',
+    })
+    assert.equal('provider' in capturedBySeat.get('frontend').specAgentOptions, false)
+    assert.equal(capturedBySeat.get('docs').specAgentOptions, undefined)
+
+    // Parent Lead options must NOT be mutated
+    assert.deepEqual(lead.options, { provider: 'deepseek', model: 'deepseek-chat' })
+
+    // Verify SplitWorkSeatResult fields
+    const backend = res.value.seats.find(s => s.seatId === 'backend')
+    const frontend = res.value.seats.find(s => s.seatId === 'frontend')
+    const docs = res.value.seats.find(s => s.seatId === 'docs')
+    assert.equal(backend.provider, 'openai')
+    assert.equal(backend.model, 'gpt-5')
+    assert.equal(frontend.provider, undefined)
+    assert.equal(frontend.model, 'claude-sonnet-4')
+    assert.equal(docs.provider, undefined)
+    assert.equal(docs.model, undefined)
+
+    // Verify persistence on room record and hive_room_status serialization
+    const room = harness.ctx.bunnyHive.getRoom(res.value.roomId)
+    assert.equal(room.seats[0].provider, 'openai')
+    assert.equal(room.seats[0].model, 'gpt-5')
+    assert.equal(room.seats[1].model, 'claude-sonnet-4')
+    assert.equal(room.seats[2].provider, undefined)
+
+    const statusRes = await harness.tools.executeTool({
+      callId: 'split-hetero-status',
+      name: 'hive_room_status',
+      agent: lead,
+      signal: ac.signal,
+      arguments: { room_id: res.value.roomId },
+    })
+    assert.equal(statusRes.isError, false)
+    assert.equal(statusRes.value.rooms[0].seats[0].provider, 'openai')
+    assert.equal(statusRes.value.rooms[0].seats[0].model, 'gpt-5')
+    assert.equal(statusRes.value.rooms[0].seats[1].model, 'claude-sonnet-4')
+
+    // Verify wait: false also preserves provider/model on returned seats
+    const asyncRes = await harness.tools.executeTool({
+      callId: 'split-hetero-async',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'hetero-work-async',
+        wait: false,
+        seats: [
+          {
+            seat_id: 'worker-async',
+            prompt: 'Async work',
+            provider: 'anthropic',
+            model: 'claude-sonnet-4',
+            write_scopes: ['packages/async'],
+          },
+        ],
+      },
+    })
+    assert.equal(asyncRes.isError, false)
+    assert.equal(asyncRes.value.waited, false)
+    assert.equal(asyncRes.value.seats[0].provider, 'anthropic')
+    assert.equal(asyncRes.value.seats[0].model, 'claude-sonnet-4')
+
+    // Verify non-string model fails validation cleanly
+    const badModel = await harness.tools.executeTool({
+      callId: 'split-hetero-bad',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'bad-model-room',
+        seats: [{ seat_id: 's1', prompt: 'Do work', model: 42 }],
+      },
+    })
+    assert.equal(badModel.isError, true)
+    assert.match(badModel.error.message, /must be a string/i)
 
     await harness.ctx.dispose()
   })

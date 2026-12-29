@@ -1,10 +1,10 @@
 /**
  * Step 1: Zero-LLM deterministic fast check runner via `node:child_process`.
  *
- * Runs configured `checkCommands` sequentially in the agent's workspace
- * directory with per-command timeout and `AbortSignal` cancellation. Any
- * non-zero exit or timeout immediately fails verification without invoking
- * the Step-2 LLM Verifier.
+ * Runs configured `checkCommands` sequentially (default) or concurrently
+ * (`parallel: true`) in the agent's workspace directory with per-command
+ * timeout and `AbortSignal` cancellation. Any non-zero exit or timeout fails
+ * verification without invoking the Step-2 LLM Verifier.
  *
  * @module @dsh-bunny/verifier/checks
  */
@@ -18,6 +18,8 @@ export interface RunDeterministicChecksOptions {
   readonly cwd: string
   readonly timeoutMs: number
   readonly signal?: AbortSignal
+  /** When true, run all check commands concurrently via `Promise.all`. */
+  readonly parallel?: boolean
 }
 
 export interface DeterministicChecksOutcome {
@@ -178,11 +180,40 @@ function summarizeOutput(result: DeterministicCheckResult): string {
   return combined.length > 600 ? `${combined.slice(0, 600)}...` : combined
 }
 
+function buildFailureDetail(
+  result: DeterministicCheckResult,
+  timeoutMs: number,
+): { issue: string; fix: string } {
+  const outputSnippet = summarizeOutput(result)
+  const reason = result.timedOut
+    ? `Deterministic check timed out after ${timeoutMs}ms: \`${result.command}\``
+    : `Deterministic check failed (exit ${result.exitCode ?? 'null'}${result.signal ? `, signal ${result.signal}` : ''}): \`${result.command}\``
+  const issue = outputSnippet.length > 0 ? `${reason}\n${outputSnippet}` : reason
+  const fix = `Fix the failure reported by \`${result.command}\` and ensure the command exits with status 0.`
+  return { issue, fix }
+}
+
 /**
- * Execute Step-1 deterministic check commands sequentially.
+ * Format a concise summary of passed Step-1 deterministic checks for
+ * passthrough into the Step-2 Verifier prompt.
+ */
+export function formatPassedChecksSummary(
+  results: readonly DeterministicCheckResult[],
+): string {
+  const lines: string[] = []
+  for (const result of results) {
+    if (result.timedOut || result.exitCode !== 0) continue
+    lines.push(`- \`${result.command}\` (exit 0, ${result.durationMs}ms)`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Execute Step-1 deterministic check commands sequentially (default) or
+ * concurrently (`options.parallel === true`).
  *
- * Returns immediately on the first failing command with a ready-to-use
- * `{ passed: false, source: 'deterministic', issues, requiredFixes }` verdict.
+ * Returns a ready-to-use `{ passed: false, source: 'deterministic', issues, requiredFixes }`
+ * verdict if any command exits non-zero or times out.
  */
 export async function runDeterministicChecks(
   commands: readonly string[],
@@ -190,6 +221,35 @@ export async function runDeterministicChecks(
 ): Promise<DeterministicChecksOutcome> {
   if (commands.length === 0) {
     return { passed: true, results: [] }
+  }
+
+  if (options.parallel && commands.length > 1) {
+    options.signal?.throwIfAborted()
+    const results = await Promise.all(
+      commands.map(command => runSingleCommand(command, options)),
+    )
+    const failed = results.filter(r => r.timedOut || r.exitCode !== 0)
+    if (failed.length > 0) {
+      const issues: string[] = []
+      const requiredFixes: string[] = []
+      for (const failure of failed) {
+        const detail = buildFailureDetail(failure, options.timeoutMs)
+        issues.push(detail.issue)
+        requiredFixes.push(detail.fix)
+      }
+      return {
+        passed: false,
+        results,
+        failureVerdict: {
+          passed: false,
+          source: 'deterministic',
+          issues,
+          requiredFixes,
+          checkResults: results,
+        },
+      }
+    }
+    return { passed: true, results }
   }
 
   const results: DeterministicCheckResult[] = []
@@ -200,13 +260,7 @@ export async function runDeterministicChecks(
     results.push(result)
 
     if (result.timedOut || result.exitCode !== 0) {
-      const outputSnippet = summarizeOutput(result)
-      const reason = result.timedOut
-        ? `Deterministic check timed out after ${options.timeoutMs}ms: \`${command}\``
-        : `Deterministic check failed (exit ${result.exitCode ?? 'null'}${result.signal ? `, signal ${result.signal}` : ''}): \`${command}\``
-      const issue = outputSnippet.length > 0 ? `${reason}\n${outputSnippet}` : reason
-      const fix = `Fix the failure reported by \`${command}\` and ensure the command exits with status 0.`
-
+      const { issue, fix } = buildFailureDetail(result, options.timeoutMs)
       return {
         passed: false,
         results,

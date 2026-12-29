@@ -3,19 +3,22 @@
  *
  * Runs BEFORE `@dsh-bunny/verifier` so unfinished required Work Ledger
  * `planSteps` are nudged into another step via `agent.steer(...)` before
- * delivery verification runs. Bounded by `maxAutoNudgesPerTurn`, skipped for
- * subagents / aborted turns / ledgers with explicit blockers, and reset when
- * `agent/status` transitions to `'idle'`.
+ * delivery verification runs. Bounded by `maxAutoNudgesPerTurn` and a P1-5
+ * zero-progress circuit breaker, exposes `wasSteeredInTurn(sessionId, turn)`
+ * for P0-6 verifier coordination, skips subagents / aborted turns / ledgers
+ * with explicit blockers, and resets when `agent/status` transitions to `'idle'`.
  *
  * @module @dsh-bunny/steward/nudge
  */
 
 import { randomUUID } from 'node:crypto'
-import type { WorkLedgerPlanStep } from '@dsh-bunny/state'
+import type { WorkLedger, WorkLedgerPlanStep } from '@dsh-bunny/state'
+import { isDelegatedSubagent } from './outbox.js'
 import type {
   DshAgentDisposedPayload,
   DshAgentStatusPayload,
   DshRuntimeContext,
+  DshSession,
   DshTurnStoppingPayload,
   DshUserMessage,
   ResolvedConfig,
@@ -26,8 +29,10 @@ import type {
 export const NUDGE_SOURCE_KIND = 'bunny-steward-nudge'
 
 interface MutableTurnState {
+  turn: number
   nudgesUsed: number
   lastNudgedStepIds: string[]
+  lastProgressFingerprint?: string
 }
 
 /** Find all required `planSteps` that are still `'pending'` or `'in_progress'`. */
@@ -37,6 +42,19 @@ export function findUnfinishedRequiredSteps(
   return planSteps.filter(
     step => (step.required ?? true) && (step.status === 'pending' || step.status === 'in_progress'),
   )
+}
+
+/**
+ * Compute a deterministic progress fingerprint from a Work Ledger's
+ * `(planSteps statuses, mutationRevision)` for the P1-5 zero-progress
+ * circuit breaker.
+ */
+export function computeLedgerProgressFingerprint(ledger: WorkLedger): string {
+  const stepSignature = ledger.planSteps
+    .map(step => `${step.id}:${step.status}:${step.required ?? true}`)
+    .join('|')
+  const mutationRevision = typeof ledger.mutationRevision === 'number' ? ledger.mutationRevision : 0
+  return `rev=${mutationRevision};steps=${stepSignature}`
 }
 
 /** Build the steering `UserMessage` listing unfinished required `planSteps`. */
@@ -73,38 +91,64 @@ export function buildUnfinishedPlanNudgeMessage(
 
 export interface NudgeController {
   getTurnState(agentId: string): StewardTurnState
+  wasSteeredInTurn(sessionId: string, turn: number): boolean
   clearAll(): void
   dispose(): void
 }
 
+function extractDisposedSessionId(payload: DshSession | { readonly session?: DshSession; readonly id?: string } | undefined): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined
+  if (typeof payload.id === 'string' && payload.id.length > 0) return payload.id
+  if ('session' in payload && typeof payload.session?.id === 'string' && payload.session.id.length > 0) {
+    return payload.session.id
+  }
+  return undefined
+}
+
 /**
  * Register the `{ prepend: true }` `agent/turn-stopping` unfinished-plan nudge
- * hook and `agent/status` / `agent/disposed` counter cleanup hooks.
+ * hook and `agent/status` / `agent/disposed` / `session/disposed` cleanup hooks.
  */
 export function registerUnfinishedPlanNudgeHooks(
   ctx: DshRuntimeContext,
   getConfig: () => ResolvedConfig,
-  onAgentDisposed?: (sessionId: string) => void,
+  onSessionDisposed?: (sessionId: string) => void,
 ): NudgeController {
   const turnStates = new Map<string, MutableTurnState>()
+  const lastSteeredTurnBySession = new Map<string, number>()
 
   const keyFor = (agent: { id: string; session?: { id?: string } }): string =>
     agent.session?.id ?? agent.id
 
+  const clearTurnTracking = (key: string, agentId?: string): void => {
+    turnStates.delete(key)
+    lastSteeredTurnBySession.delete(key)
+    if (agentId) {
+      turnStates.delete(agentId)
+      lastSteeredTurnBySession.delete(agentId)
+    }
+  }
+
   const offTurnStopping = ctx.on(
     'agent/turn-stopping',
     (payload: DshTurnStoppingPayload): void => {
+      const { agent, turn } = payload
+      const sessionId = agent?.session?.id
+      if (sessionId) {
+        // Clear any steer marker from an earlier stop-check in this turn before
+        // deciding whether THIS stop-check steers (so verifier runs once finished).
+        lastSteeredTurnBySession.delete(sessionId)
+      }
+
       const cfg = getConfig()
       if (!cfg.alwaysOn) return
       if (payload.signal?.aborted) return
-
-      const { agent, turn } = payload
-      if (!agent?.session?.id) return
+      if (!sessionId) return
 
       // Delegated subagents are scoped child workers; never auto-nudge them.
-      if (agent.session.header?.origin === 'subagent') return
+      if (isDelegatedSubagent(agent)) return
 
-      const ledger = ctx.bunnyState.getLedger(agent.session.id)
+      const ledger = ctx.bunnyState.getLedger(sessionId)
       if (!ledger) return
 
       // Explicit blockers opt out of auto-nudging so the agent can report back.
@@ -114,7 +158,26 @@ export function registerUnfinishedPlanNudgeHooks(
       if (unfinished.length === 0) return
 
       const key = keyFor(agent)
-      const current = turnStates.get(key) ?? { nudgesUsed: 0, lastNudgedStepIds: [] }
+      const existing = turnStates.get(key)
+      const current: MutableTurnState = existing && existing.turn === turn
+        ? existing
+        : { turn, nudgesUsed: 0, lastNudgedStepIds: [] }
+
+      // P1-5: Zero-progress circuit breaker — if the previous nudge in this turn
+      // resulted in identical planSteps statuses and mutationRevision, stop nudging
+      // immediately so the agent can report its blocker instead of burning tokens.
+      const progressFingerprint = computeLedgerProgressFingerprint(ledger)
+      if (current.nudgesUsed > 0 && current.lastProgressFingerprint === progressFingerprint) {
+        ctx.logger.warn(
+          'bunny-steward: zero-progress circuit breaker stopped auto-nudge for session "%s" (turn %d, nudgesUsed=%d, fingerprint="%s")',
+          key,
+          turn,
+          current.nudgesUsed,
+          progressFingerprint,
+        )
+        return
+      }
+
       if (current.nudgesUsed >= cfg.maxAutoNudgesPerTurn) {
         ctx.logger.warn(
           'bunny-steward: reached maxAutoNudgesPerTurn (%d) for session "%s" with %d unfinished required step(s)',
@@ -127,6 +190,7 @@ export function registerUnfinishedPlanNudgeHooks(
 
       current.nudgesUsed += 1
       current.lastNudgedStepIds = unfinished.map(s => s.id)
+      current.lastProgressFingerprint = progressFingerprint
       turnStates.set(key, current)
 
       const nudgeMessage = buildUnfinishedPlanNudgeMessage(
@@ -135,6 +199,9 @@ export function registerUnfinishedPlanNudgeHooks(
         current.nudgesUsed,
         cfg.maxAutoNudgesPerTurn,
       )
+      // P0-6: Record synchronously when agent.steer fires so downstream
+      // `agent/turn-stopping` listeners (e.g. @dsh-bunny/verifier) see it.
+      lastSteeredTurnBySession.set(sessionId, turn)
       agent.steer(nudgeMessage)
     },
     { prepend: true },
@@ -142,23 +209,28 @@ export function registerUnfinishedPlanNudgeHooks(
 
   const offAgentStatus = ctx.on('agent/status', (payload: DshAgentStatusPayload): void => {
     if (payload?.status === 'idle' && payload.agent) {
-      turnStates.delete(keyFor(payload.agent))
-      if (payload.agent.id) {
-        turnStates.delete(payload.agent.id)
-      }
+      clearTurnTracking(keyFor(payload.agent), payload.agent.id)
     }
   })
 
   const offAgentDisposed = ctx.on('agent/disposed', (payload: DshAgentDisposedPayload): void => {
     if (payload?.agent) {
       const key = keyFor(payload.agent)
-      turnStates.delete(key)
-      if (payload.agent.id) {
-        turnStates.delete(payload.agent.id)
-      }
-      onAgentDisposed?.(key)
+      clearTurnTracking(key, payload.agent.id)
+      onSessionDisposed?.(key)
     }
   })
+
+  const offSessionDisposed = ctx.on(
+    'session/disposed',
+    (payload: DshSession | { readonly session?: DshSession; readonly id?: string }): void => {
+      const sessionId = extractDisposedSessionId(payload)
+      if (sessionId) {
+        clearTurnTracking(sessionId)
+        onSessionDisposed?.(sessionId)
+      }
+    },
+  )
 
   return {
     getTurnState(agentId: string): StewardTurnState {
@@ -171,14 +243,20 @@ export function registerUnfinishedPlanNudgeHooks(
         lastNudgedStepIds: [...state.lastNudgedStepIds],
       }
     },
+    wasSteeredInTurn(sessionId: string, turn: number): boolean {
+      return lastSteeredTurnBySession.get(sessionId) === turn
+    },
     clearAll(): void {
       turnStates.clear()
+      lastSteeredTurnBySession.clear()
     },
     dispose(): void {
+      offSessionDisposed()
       offAgentDisposed()
       offAgentStatus()
       offTurnStopping()
       turnStates.clear()
+      lastSteeredTurnBySession.clear()
     },
   }
 }

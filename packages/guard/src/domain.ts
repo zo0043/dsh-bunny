@@ -22,7 +22,7 @@ export const mcpFingerprintRecordSchema: zod.ZodType<McpFingerprintRecord> = zod
   description: zod.string(),
   parametersHash: zod.string().min(1),
   outputSchemaHash: zod.string().min(1),
-  trustState: zod.enum(['pinned', 'changed', 'approved']),
+  trustState: zod.enum(['pinned', 'changed', 'suspect', 'approved']),
   firstSeenAt: zod.number(),
   updatedAt: zod.number(),
   previousSha256: zod.string().optional(),
@@ -30,6 +30,7 @@ export const mcpFingerprintRecordSchema: zod.ZodType<McpFingerprintRecord> = zod
   previousParametersHash: zod.string().optional(),
   previousOutputSchemaHash: zod.string().optional(),
   changedFields: zod.array(zod.string()).optional(),
+  poisoningIndicators: zod.array(zod.string()).optional(),
 })
 
 export const outboundReceiptRecordSchema: zod.ZodType<OutboundReceiptRecord> = zod.object({
