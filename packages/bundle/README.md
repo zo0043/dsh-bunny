@@ -31,22 +31,25 @@ dsh plugin --profile bunny add dsh-smart-retry@^0.5.0
 
 ## Desktop/Web Client UI Dashboard
 
-When installed in DeepSeek Harness Desktop or Web, `@dsh-bunny/bundle` registers two bilingual (`zh` / `en`) UI surfaces (dual-compatible with DSH 0.3 `remote.commands` and DSH 0.4 `remote:commands`):
+When installed in DeepSeek Harness Desktop or Web, `@dsh-bunny/bundle` registers three bilingual (`zh` / `en`) UI surfaces backed by a reference-counted, visibility-aware per-session reactive store (dual-compatible with DSH 0.3 `remote.commands` and DSH 0.4 `remote:commands`):
 
-- **`conversation.session.panel.section` (`id: 'bunny-dashboard'`)**: Compact per-session dashboard in the Session Panel with live status pills (Verification badge + revision, `CLEAN` / `TAINTED` / `TRIFECTA` taint state, Heartbeat budget, Refresh) and 4 tabs (**Overview**, **Security**, **Memory**, **Hive & Heartbeat**) supporting 1-click MCP approval, outbound receipt reconciliation, quarantined memory approval, and heartbeat check/flush actions.
-- **`plugins.bundle.config` (`key: '@dsh-bunny/bundle'`)**: Overview card shown on `@dsh-bunny/bundle`'s page in the Plugins view summarizing all mounted plugins, DSH 0.3/0.4 compatibility, and operator slash commands.
+- **`conversation.session.panel.section` (`id: 'bunny-dashboard'`)**: Compact per-session dashboard in the Session Panel with live status pills (Verification badge + revision, `CLEAN` / `TAINTED` / `TRIFECTA` taint state, Heartbeat budget, Refresh), automatic visibility-aware background polling (`visibilityState === 'hidden'` pauses background RPCs and resumes on `'visible'`), and 4 tabs (**Overview**, **Security**, **Memory**, **Hive & Heartbeat**) supporting closed-loop 1-click MCP approval, outbound receipt reconciliation (`Committed` / `Failed` / `Reset`), quarantined memory review (`Approve` / `Reject`), memory maintenance (`Prune Preview` / `Clean Expired`), Hive child-seat ticket resolution (`Approve` / `Reject`), and heartbeat `Check` / `Flush` actions.
+- **`sessionPanelActivities` (`id: 'bunny-alerts'`, `order: 155`, `showOnIsland: true`) + `conversation.session.panel.activity.icon` (`key: 'bunny-alerts'`)**: Optional native DSH Session Island integration surfacing live `attention` items (changed/suspect MCP tools, stuck outbound receipts, quarantined memories, pending Hive seat tickets) and `running` items (active Hive rooms) directly in the conversation header toggle, updating in lockstep with 1-click dashboard actions while keeping `dsh.client.inject` minimal so compositions without `ui-session-panel` never stall.
+- **`plugins.bundle.config` (`key: '@dsh-bunny/bundle'`)**: Overview card shown on `@dsh-bunny/bundle`'s page in the Plugins view summarizing all mounted plugins, DSH 0.3/0.4 compatibility, and all 7 operator slash commands.
 
 ## Operator Slash Commands
 
-All 5 commands are registered with `recordInput: false` via Fiber-safe optional `ctx.inject(['commands'], ...)`:
+All 7 commands are registered with `recordInput: false` via Fiber-safe optional `ctx.inject(['commands'], ...)`:
 
 | Command | Arguments | Action |
 |---|---|---|
-| `/bunny-status` | `[--json]` | Inspect live Work Ledger, Personal Memory, Guard taint/MCP/outbound, Steward, Hive, and Heartbeat status (JSON or Markdown) |
+| `/bunny-status` | `[--json]` | Inspect live Work Ledger, Personal Memory, Guard taint/MCP/outbound, Steward, Hive (including pending seat tickets), and Heartbeat status (JSON or Markdown) |
 | `/bunny-approve-mcp` | `<toolName> [note]` | Approve a changed or suspect MCP tool fingerprint (`bunnyGuard.approveMcpChange`) |
-| `/bunny-approve-memory` | `<memoryId> [approve\|reject]` | Approve (default) or reject a quarantined memory item (`bunnyState.approveQuarantinedMemory`) |
+| `/bunny-approve-memory` | `<memoryId> [approve\|reject]` | Approve (default) or reject/delete a quarantined memory item (`bunnyState.approveQuarantinedMemory`) |
 | `/bunny-reconcile` | `<opKey> <committed\|failed\|reset> [note]` | Reconcile a pending/unknown outbound idempotency receipt (`bunnyGuard.reconcileOutbound`) |
 | `/bunny-heartbeat` | `[check\|flush] [--json] [--force] [--peek]` | Run an immediate zero-LLM heartbeat check or flush/peek pending digests |
+| `/bunny-approve-seat` | `<ticketId> [approve\|reject] [reason]` | Approve (default) or reject a pending Hive child-seat tool approval ticket (`bunnyHive.resolveApproval`) |
+| `/bunny-memory-prune` | `[--dry-run] [--scope <scope>] [--json]` | Preview (`--dry-run`) or prune expired and over-capacity personal memories (`bunnyState.pruneExpiredMemories`) |
 
 ## License
 

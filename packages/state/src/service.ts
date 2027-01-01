@@ -12,6 +12,7 @@ import {
   dedupeStrings,
   formatWorkLedgerContext,
   mergeWorkLedger,
+  toSafeStorageKey,
 } from './schema.js'
 import type {
   ApproveQuarantinedResult,
@@ -133,25 +134,29 @@ export function createBunnyStateController(options: {
   let lastArtifactTimestamp = 0
   let closed = false
 
+  const ledgerStorageKey = (sessionId: string): string => toSafeStorageKey('sess', sessionId)
+  const artifactStorageKey = (artifactId: string): string => toSafeStorageKey('art', artifactId)
+
   const enqueueSessionWrite = <T>(sessionId: string, task: () => Promise<T>): Promise<T> => {
-    const prev = writeQueues.get(sessionId) ?? Promise.resolve()
+    const queueKey = ledgerStorageKey(sessionId)
+    const prev = writeQueues.get(queueKey) ?? Promise.resolve()
     const next = prev.then(task, task)
     const tail = next.then(
       () => {
-        if (writeQueues.get(sessionId) === tail) writeQueues.delete(sessionId)
+        if (writeQueues.get(queueKey) === tail) writeQueues.delete(queueKey)
       },
       () => {
-        if (writeQueues.get(sessionId) === tail) writeQueues.delete(sessionId)
+        if (writeQueues.get(queueKey) === tail) writeQueues.delete(queueKey)
       },
     )
-    writeQueues.set(sessionId, tail)
+    writeQueues.set(queueKey, tail)
     return next
   }
 
   const safeGet = (sessionId: string): WorkLedger | undefined => {
     if (closed) return undefined
     try {
-      const record = table.get(sessionId)
+      const record = table.get(ledgerStorageKey(sessionId))
       return record ? cloneLedger(record) : undefined
     } catch {
       return undefined
@@ -163,9 +168,10 @@ export function createBunnyStateController(options: {
       return Promise.reject(new Error('bunnyState.upsertLedger requires a non-empty sessionId'))
     }
     return enqueueSessionWrite(sessionId, async () => {
-      const existing = table.get(sessionId)
+      const storageKey = ledgerStorageKey(sessionId)
+      const existing = table.get(storageKey)
       const next = mergeWorkLedger(existing, patch)
-      await table.put(sessionId, next)
+      await table.put(storageKey, next)
       return cloneLedger(next)
     })
   }
@@ -188,14 +194,15 @@ export function createBunnyStateController(options: {
     if (cleaned.length === 0) return Promise.resolve(safeGet(sessionId))
     return enqueueSessionWrite(sessionId, async () => {
       if (closed) return undefined
-      const existing = table.get(sessionId)
+      const storageKey = ledgerStorageKey(sessionId)
+      const existing = table.get(storageKey)
       const existingSet = new Set(existing?.evidencePaths ?? [])
       const novel = cleaned.filter(p => !existingSet.has(p))
       if (novel.length === 0 && existing !== undefined) {
         return cloneLedger(existing)
       }
       const next = mergeWorkLedger(existing, { evidencePaths: cleaned })
-      await table.put(sessionId, next)
+      await table.put(storageKey, next)
       return cloneLedger(next)
     })
   }
@@ -209,7 +216,8 @@ export function createBunnyStateController(options: {
     }
     const cleaned = paths !== undefined ? dedupeStrings(paths) : []
     return enqueueSessionWrite(sessionId, async () => {
-      const existing = table.get(sessionId)
+      const storageKey = ledgerStorageKey(sessionId)
+      const existing = table.get(storageKey)
       const prevRevision = existing?.mutationRevision ?? 0
       const next = mergeWorkLedger(existing, {
         ...(cleaned.length > 0 ? { evidencePaths: cleaned } : {}),
@@ -217,7 +225,7 @@ export function createBunnyStateController(options: {
         verificationStatus: 'unverified',
         clearVerificationDetails: true,
       })
-      await table.put(sessionId, next)
+      await table.put(storageKey, next)
       return cloneLedger(next)
     })
   }
@@ -230,7 +238,8 @@ export function createBunnyStateController(options: {
     const cleaned = dedupeStrings(paths)
     return enqueueSessionWrite(sessionId, async () => {
       if (closed) return undefined
-      const existing = table.get(sessionId)
+      const storageKey = ledgerStorageKey(sessionId)
+      const existing = table.get(storageKey)
       const prevRevision = existing?.mutationRevision ?? 0
       const next = mergeWorkLedger(existing, {
         ...(cleaned.length > 0 ? { evidencePaths: cleaned } : {}),
@@ -238,7 +247,7 @@ export function createBunnyStateController(options: {
         verificationStatus: 'unverified',
         clearVerificationDetails: true,
       })
-      await table.put(sessionId, next)
+      await table.put(storageKey, next)
       return cloneLedger(next)
     })
   }
@@ -253,7 +262,8 @@ export function createBunnyStateController(options: {
       return Promise.reject(new Error('bunnyState.setVerificationStatus requires a non-empty sessionId'))
     }
     return enqueueSessionWrite(sessionId, async () => {
-      const existing = table.get(sessionId)
+      const storageKey = ledgerStorageKey(sessionId)
+      const existing = table.get(storageKey)
       const currentRevision = existing?.mutationRevision ?? 0
       const hasDetails = typeof details === 'string' && details.trim().length > 0
       const patch: WorkLedgerPatch = {
@@ -271,7 +281,7 @@ export function createBunnyStateController(options: {
             : {}),
       }
       const next = mergeWorkLedger(existing, patch)
-      await table.put(sessionId, next)
+      await table.put(storageKey, next)
 
       // P1-1: Automatic episodic consolidation on verification settlement ('passed' | 'failed')
       if (memoryStore !== undefined && (status === 'passed' || status === 'failed')) {
@@ -322,8 +332,9 @@ export function createBunnyStateController(options: {
     if (closed || !artifactsTable) return undefined
     if (typeof artifactId !== 'string' || artifactId.trim().length === 0) return undefined
     try {
-      const record = artifactsTable.get(artifactId.trim())
-      if (!record || record.sessionId !== sessionId) return undefined
+      const trimmedId = artifactId.trim()
+      const record = artifactsTable.get(artifactStorageKey(trimmedId))
+      if (!record || record.sessionId !== sessionId || record.artifactId !== trimmedId) return undefined
       return cloneArtifact(record)
     } catch {
       return undefined
@@ -353,7 +364,7 @@ export function createBunnyStateController(options: {
         throw new Error('bunnyState context artifact store is closed')
       }
       let artifactId = `art_${randomBytes(6).toString('hex')}`
-      while (artifactsTable.get(artifactId) !== undefined) {
+      while (artifactsTable.get(artifactStorageKey(artifactId)) !== undefined) {
         artifactId = `art_${randomBytes(6).toString('hex')}`
       }
       const createdAt = Math.max(Date.now(), lastArtifactTimestamp + 1)
@@ -369,15 +380,17 @@ export function createBunnyStateController(options: {
         tags,
         createdAt,
       }
-      await artifactsTable.put(artifactId, record)
+      await artifactsTable.put(artifactStorageKey(artifactId), record)
 
       const maxEntries = Math.max(1, getConfig().contextOffloadMaxEntries)
       const sessionArtifacts = listArtifactsRaw(sessionId)
       if (sessionArtifacts.length > maxEntries) {
         const overflow = sessionArtifacts.length - maxEntries
-        const evictIds = sessionArtifacts.slice(0, overflow).map(entry => entry.artifactId)
-        if (evictIds.length > 0) {
-          await artifactsTable.deleteMany(evictIds)
+        const evictKeys = sessionArtifacts
+          .slice(0, overflow)
+          .map(entry => artifactStorageKey(entry.artifactId))
+        if (evictKeys.length > 0) {
+          await artifactsTable.deleteMany(evictKeys)
         }
       }
 
@@ -401,13 +414,14 @@ export function createBunnyStateController(options: {
     if (closed) return Promise.resolve()
     return enqueueSessionWrite(sessionId, async () => {
       if (closed) return
-      const existing = table.get(sessionId)
+      const storageKey = ledgerStorageKey(sessionId)
+      const existing = table.get(storageKey)
       if (existing === undefined) return
       const snapped: WorkLedger = {
         ...cloneLedger(existing),
         updatedAt: Date.now(),
       }
-      await table.put(sessionId, snapped)
+      await table.put(storageKey, snapped)
     })
   }
 

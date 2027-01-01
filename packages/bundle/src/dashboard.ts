@@ -23,6 +23,8 @@ import type {
   HeartbeatSeverity,
 } from '@dsh-bunny/heartbeat'
 import type {
+  ApprovalDecision,
+  ApprovalTicket,
   BunnyHiveService,
   HiveRoomMode,
   HiveRoomRecord,
@@ -271,10 +273,21 @@ export interface BunnyDashboardHiveRoomSummary {
   readonly updatedAt: number
 }
 
+export interface BunnyDashboardHivePendingApproval {
+  readonly ticketId: string
+  readonly roomId: string
+  readonly roomName: string
+  readonly seatId: string
+  readonly toolName: string
+  readonly reason: string
+  readonly requestedAt: number
+}
+
 export interface BunnyDashboardHiveSnapshot {
   readonly totalRooms: number
   readonly activeRooms: number
   readonly pendingApprovalsCount: number
+  readonly pendingApprovalsList: readonly BunnyDashboardHivePendingApproval[]
   readonly rooms: readonly BunnyDashboardHiveRoomSummary[]
 }
 
@@ -773,6 +786,63 @@ export function collectBunnyDashboardSnapshot(
       () => (typeof hiveService.listPendingApprovals === 'function' ? hiveService.listPendingApprovals() : []),
       [],
     )
+    const roomNameById = new Map<string, string>()
+    for (const room of allRooms) {
+      if (room && typeof room.roomId === 'string') {
+        roomNameById.set(room.roomId, room.roomName || room.roomId)
+      }
+    }
+
+    const seenTickets = new Set<string>()
+    const collectedPending: BunnyDashboardHivePendingApproval[] = []
+    const pushPendingTicket = (ticket: ApprovalTicket, fallbackRoomName?: string): void => {
+      if (!ticket || typeof ticket.ticketId !== 'string' || ticket.ticketId.length === 0) return
+      if (ticket.status !== undefined && ticket.status !== 'pending') return
+      if (seenTickets.has(ticket.ticketId)) return
+      seenTickets.add(ticket.ticketId)
+      const ticketExt = ticket as ApprovalTicket & {
+        readonly roomName?: string
+        readonly reason?: string
+        readonly requestedAt?: number
+      }
+      const roomId = typeof ticket.roomId === 'string' ? ticket.roomId : ''
+      const roomName = roomNameById.get(roomId)
+        ?? fallbackRoomName
+        ?? ticketExt.roomName
+        ?? roomId
+      const reason = ticket.requestReason
+        ?? ticketExt.reason
+        ?? ticket.argumentsPreview
+        ?? ''
+      const requestedAt = typeof ticket.createdAt === 'number'
+        ? ticket.createdAt
+        : typeof ticketExt.requestedAt === 'number'
+          ? ticketExt.requestedAt
+          : 0
+      collectedPending.push({
+        ticketId: ticket.ticketId,
+        roomId,
+        roomName,
+        seatId: typeof ticket.seatId === 'string' ? ticket.seatId : '',
+        toolName: typeof ticket.toolName === 'string' ? ticket.toolName : '',
+        reason,
+        requestedAt,
+      })
+    }
+
+    for (const ticket of pendingApprovals) {
+      pushPendingTicket(ticket)
+    }
+    for (const room of allRooms) {
+      if (!room || !Array.isArray(room.pendingApprovals)) continue
+      for (const ticket of room.pendingApprovals) {
+        if (ticket && ticket.status === 'pending') {
+          pushPendingTicket(ticket, room.roomName)
+        }
+      }
+    }
+    collectedPending.sort((a, b) => b.requestedAt - a.requestedAt)
+
     const sortedRooms = [...allRooms].sort((a, b) => {
       const aActive = isRoomActive(a) ? 1 : 0
       const bActive = isRoomActive(b) ? 1 : 0
@@ -784,7 +854,8 @@ export function collectBunnyDashboardSnapshot(
     hive = {
       totalRooms: sortedRooms.length,
       activeRooms,
-      pendingApprovalsCount: pendingApprovals.length,
+      pendingApprovalsCount: Math.max(pendingApprovals.length, collectedPending.length),
+      pendingApprovalsList: collectedPending.slice(0, maxVisible),
       rooms: sortedRooms.slice(0, maxVisible).map(toHiveRoomSummary),
     }
   }
@@ -933,6 +1004,12 @@ export function formatBunnyDashboardMarkdown(snapshot: BunnyDashboardSnapshot): 
         .join(', ')
       lines.push(`  - **${room.roomName}** (${room.mode}, ${room.runningSeats}/${room.seatCount} running): ${seatTags || 'no seats'}`)
     }
+    for (const ticket of snapshot.hive.pendingApprovalsList ?? []) {
+      const reasonPart = ticket.reason ? ` (${ticket.reason})` : ''
+      lines.push(
+        `  - Pending ticket \`${ticket.ticketId}\` [${ticket.roomName || ticket.roomId} / ${ticket.seatId} -> ${ticket.toolName}]${reasonPart} — approve with \`/bunny-approve-seat ${ticket.ticketId}\``,
+      )
+    }
   }
 
   // Heartbeat
@@ -983,7 +1060,7 @@ function resolveInvocationSessionId(invocation: DshCommandInvocation): string {
 // ---------------------------------------------------------------------------
 
 /**
- * Register the 5 human-direct operator slash commands on `ctx.commands` using
+ * Register the 7 human-direct operator slash commands on `ctx.commands` using
  * Fiber-safe `ctx.inject(['commands'], ...)` so headless/minimal profiles without
  * `commands` never stall and unloading cleanly removes all registrations.
  */
@@ -1242,6 +1319,140 @@ export function registerBunnyDashboardCommands(
               + `queuedDigests=${res.queuedDigestCount}, budgetRemaining=${res.budgetRemaining}, `
               + `quietHours=${res.inQuietHours} (${res.reason})`
             ),
+          }
+        } catch (err) {
+          return { kind: 'error', text: errorTextOf(err) }
+        }
+      },
+    }))
+
+    // 6. /bunny-approve-seat <ticketId> [approve|reject] [reason]
+    disposers.push(commands.register({
+      name: 'bunny-approve-seat',
+      description: 'Approve or reject a pending Hive child-seat tool approval ticket in @dsh-bunny/hive',
+      input: { hint: '<ticketId> [approve|reject] [reason]' },
+      recordInput: false,
+      handler: async (invocation) => {
+        if (invocation.signal?.aborted) {
+          return { kind: 'error', text: 'Command aborted.' }
+        }
+        const { first: ticketId, rest: afterTicket } = splitFirstTokenAndRest(invocation.rawInput)
+        if (!ticketId) {
+          return {
+            kind: 'error',
+            text: 'Usage: /bunny-approve-seat <ticketId> [approve|reject] [reason]',
+          }
+        }
+        let decision: 'approve' | 'reject' = 'approve'
+        let reason = ''
+        if (afterTicket.length > 0) {
+          const { first: decisionRaw, rest: reasonRaw } = splitFirstTokenAndRest(afterTicket)
+          if (decisionRaw !== 'approve' && decisionRaw !== 'reject') {
+            return {
+              kind: 'error',
+              text: `Invalid decision "${decisionRaw}". Expected "approve" or "reject". Usage: /bunny-approve-seat <ticketId> [approve|reject] [reason]`,
+            }
+          }
+          decision = decisionRaw
+          reason = reasonRaw
+        }
+        const hive = safeGetService<BunnyHiveService>(ctx, 'bunnyHive')
+        if (!hive || typeof hive.resolveApproval !== 'function') {
+          return { kind: 'error', text: '@dsh-bunny/hive service (bunnyHive) is not mounted.' }
+        }
+        try {
+          const hiveDecision: ApprovalDecision = decision === 'approve' ? 'allow-once' : 'deny'
+          const res = await hive.resolveApproval({
+            ticket_id: ticketId,
+            decision: hiveDecision,
+            ...(reason.length > 0 ? { reason } : {}),
+          })
+          const statusLabel = res?.status ?? (decision === 'approve' ? 'approved' : 'denied')
+          const seatTool = res?.seatId && res?.toolName ? ` (${res.seatId} -> ${res.toolName})` : ''
+          const reasonSuffix = reason.length > 0 ? ` — reason: ${reason}` : ''
+          return {
+            kind: 'success',
+            text: `Hive seat ticket "${res?.ticketId ?? ticketId}"${seatTool}: ${statusLabel}${reasonSuffix}.`,
+          }
+        } catch (err) {
+          return { kind: 'error', text: errorTextOf(err) }
+        }
+      },
+    }))
+
+    // 7. /bunny-memory-prune [--dry-run] [--scope <scope>] [--json]
+    disposers.push(commands.register({
+      name: 'bunny-memory-prune',
+      description: 'Prune expired or over-capacity personal memory records in @dsh-bunny/state',
+      input: { hint: '[--dry-run] [--scope <scope>] [--json]' },
+      recordInput: false,
+      handler: async (invocation) => {
+        if (invocation.signal?.aborted) {
+          return { kind: 'error', text: 'Command aborted.' }
+        }
+        const tokens = invocation.rawInput.trim().split(/\s+/).filter(Boolean)
+        let dryRun = false
+        let jsonMode = false
+        let scopeArg: string | undefined
+
+        for (let i = 0; i < tokens.length; i += 1) {
+          const token = tokens[i]
+          if (token === '--dry-run') {
+            dryRun = true
+          } else if (token === '--json') {
+            jsonMode = true
+          } else if (token === '--scope') {
+            const next = tokens[i + 1]
+            if (!next || next.startsWith('--')) {
+              return {
+                kind: 'error',
+                text: 'Missing value for "--scope". Usage: /bunny-memory-prune [--dry-run] [--scope <scope>] [--json]',
+              }
+            }
+            scopeArg = next
+            i += 1
+          } else if (token && token.startsWith('--scope=')) {
+            const val = token.slice('--scope='.length).trim()
+            if (!val) {
+              return {
+                kind: 'error',
+                text: 'Missing value for "--scope". Usage: /bunny-memory-prune [--dry-run] [--scope <scope>] [--json]',
+              }
+            }
+            scopeArg = val
+          } else {
+            return {
+              kind: 'error',
+              text: `Unknown argument "${token}". Usage: /bunny-memory-prune [--dry-run] [--scope <scope>] [--json]`,
+            }
+          }
+        }
+
+        const state = safeGetService<BunnyStateService>(ctx, 'bunnyState')
+        if (!state || typeof state.pruneExpiredMemories !== 'function') {
+          return { kind: 'error', text: '@dsh-bunny/state service (bunnyState) is not mounted.' }
+        }
+        try {
+          const result = await state.pruneExpiredMemories({
+            ...(dryRun ? { dryRun: true } : {}),
+            ...(scopeArg !== undefined ? { scope: scopeArg } : {}),
+          })
+          if (jsonMode) {
+            return { kind: 'success', text: JSON.stringify(result) }
+          }
+          const prunedCount = typeof result?.prunedTotal === 'number'
+            ? result.prunedTotal
+            : ((result as { prunedCount?: number } | undefined)?.prunedCount ?? 0)
+          const expiredCount = typeof result?.expiredCount === 'number' ? result.expiredCount : 0
+          const evictedCount = typeof result?.evictedCount === 'number' ? result.evictedCount : 0
+          const effectiveDryRun = typeof result?.dryRun === 'boolean' ? result.dryRun : dryRun
+          const resolvedScope = result?.scope ?? scopeArg
+          const scopeSuffix = resolvedScope ? `, scope=${resolvedScope}` : ''
+          return {
+            kind: 'success',
+            text: effectiveDryRun
+              ? `Dry-run preview: would prune ${prunedCount} memory record(s) (expired=${expiredCount}, evicted=${evictedCount}${scopeSuffix}).`
+              : `Pruned ${prunedCount} memory record(s) (expired=${expiredCount}, evicted=${evictedCount}${scopeSuffix}).`,
           }
         } catch (err) {
           return { kind: 'error', text: errorTextOf(err) }

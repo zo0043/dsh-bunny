@@ -30,6 +30,16 @@ import type {
 
 const UNIT_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/
 
+/** Keys become path segments in `per-record` layout; matches real DSH `storage-json` `SAFE_KEY_RE`. */
+export const SAFE_PER_RECORD_KEY_RE = /^[a-zA-Z0-9_-]+$/
+
+/** Reject a record key that would be unsafe as a path segment in `per-record` layout, matching real DSH `per-record-unit.ts`. */
+export function assertSafePerRecordKey(domainName: string, key: string): void {
+  if (!SAFE_PER_RECORD_KEY_RE.test(key)) {
+    throw new Error(`unit '${domainName}': per-record key '${key}' is not path-safe (must match /^[a-zA-Z0-9_-]+$/)`)
+  }
+}
+
 export type DomainErrorCode =
   | 'already-open'
   | 'closed'
@@ -122,6 +132,7 @@ const noop = (): void => {}
 
 interface TableHost {
   readonly domainName: string
+  readonly enforcePerRecordKeySafety: boolean
   enqueue<T>(job: () => Promise<T>): Promise<T>
   assertReadable(): void
   emitChanged(change: DomainChanged): void
@@ -169,6 +180,9 @@ class InMemoryKvTable<K extends string, V> implements KvTable<K, V> {
 
   put(key: K, value: V): Promise<void> {
     return this.host.enqueue(async () => {
+      if (this.host.enforcePerRecordKeySafety) {
+        assertSafePerRecordKey(this.host.domainName, key)
+      }
       const parsed = validateWithSchema(this.host.domainName, this.tableName, key, this.schema, value)
       this.host.persistPut(this.tableName, key, parsed)
       this.records.set(key, parsed)
@@ -184,6 +198,9 @@ class InMemoryKvTable<K extends string, V> implements KvTable<K, V> {
 
   delete(key: K): Promise<boolean> {
     return this.host.enqueue(async () => {
+      if (this.host.enforcePerRecordKeySafety) {
+        assertSafePerRecordKey(this.host.domainName, key)
+      }
       if (!this.records.has(key)) return false
       this.host.persistDelete(this.tableName, key)
       this.records.delete(key)
@@ -199,6 +216,11 @@ class InMemoryKvTable<K extends string, V> implements KvTable<K, V> {
 
   deleteMany(keys: readonly K[]): Promise<number> {
     return this.host.enqueue(async () => {
+      if (this.host.enforcePerRecordKeySafety) {
+        for (const key of keys) {
+          assertSafePerRecordKey(this.host.domainName, key)
+        }
+      }
       const present = [...new Set(keys)].filter(key => this.records.has(key))
       if (present.length === 0) return 0
       for (const key of present) {
@@ -219,6 +241,9 @@ class InMemoryKvTable<K extends string, V> implements KvTable<K, V> {
 
   update(key: K, fn: (current: V) => V): Promise<V> {
     return this.host.enqueue(async () => {
+      if (this.host.enforcePerRecordKeySafety) {
+        assertSafePerRecordKey(this.host.domainName, key)
+      }
       if (!this.records.has(key)) {
         throw new DomainError(
           'missing-key',
@@ -287,6 +312,7 @@ class InMemoryDomainImpl {
     this.name = spec.name
     const host: TableHost = {
       domainName: spec.name,
+      enforcePerRecordKeySafety: spec.layout === 'per-record',
       enqueue: job => this.enqueue(job),
       assertReadable: () => this.assertReadable(),
       emitChanged: change => this.emitChanged(change),

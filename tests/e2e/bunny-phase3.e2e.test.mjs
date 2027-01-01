@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
@@ -965,6 +965,197 @@ describe('Layer 2 Phase 3 E2E — Personal Memory, Heartbeat & Heterogeneous Hiv
       assert.doesNotMatch(s2Recall?.result ?? '', /package[-_]manager: npm\b/, diag2)
       assert.match(s2Recall?.result ?? '', new RegExp(pinnedVal), diag2)
       assert.doesNotMatch(s2Recall?.result ?? '', new RegExp(expiredVal), diag2)
+    } finally {
+      await dirs.cleanup()
+    }
+  })
+
+  it('T21 (P0 Real storage-json per-record Path-Safe Persistence for Outbound Idempotency & Dotted MCP Tool Names): pins dotted MCP tool, persists colon/slash/dot outbound receipt, blocks duplicate, and writes strictly path-safe filenames on disk', async () => {
+    const dirs = await createTempRunDirs('dsh-bunny-t21-')
+    try {
+      const dottedMcpTool = 'mcp__github.com__issues.create'
+      const trickyOrderId = 'ord:2026/01.a'
+      const safeFilenameRe = /^[a-zA-Z0-9_-]+\.json$/
+
+      const s1 = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs,
+        prompt: 'Invoke dotted MCP tool mcp__github.com__issues.create, submit http_post_order once, and verify duplicate http_post_order is blocked.',
+        extraEnv: {
+          DSH_BUNNY_E2E_APPROVAL_DECISION: 'allowed-once',
+        },
+        script: {
+          steps: [
+            // Step 1: Invoke dotted MCP tool + verify pinned baseline via bunny_mcp_trust_diff
+            {
+              toolCalls: [
+                {
+                  id: 't21-dotted-mcp-call',
+                  name: dottedMcpTool,
+                  arguments: {
+                    repo: 'zo0043/dsh-bunny',
+                    title: 'Verify dotted MCP per-record persistence',
+                  },
+                },
+                {
+                  id: 't21-dotted-mcp-diff',
+                  name: 'bunny_mcp_trust_diff',
+                  arguments: {
+                    toolName: dottedMcpTool,
+                  },
+                },
+              ],
+            },
+            // Step 2: First outbound call with colon/slash/dot idempotency key -> succeeds & persists committed receipt
+            {
+              toolCalls: [
+                {
+                  id: 't21-order-first',
+                  name: 'http_post_order',
+                  arguments: {
+                    idempotency_key: trickyOrderId,
+                    order_id: trickyOrderId,
+                    amount: 99,
+                  },
+                },
+              ],
+            },
+            // Step 3: Second identical outbound call in the same session -> blocked with BUNNY_IDEMPOTENCY_DUPLICATE
+            {
+              toolCalls: [
+                {
+                  id: 't21-order-duplicate',
+                  name: 'http_post_order',
+                  arguments: {
+                    idempotency_key: trickyOrderId,
+                    order_id: trickyOrderId,
+                    amount: 99,
+                  },
+                },
+              ],
+            },
+            {
+              text: 'T21 session 1 verified dotted MCP pinning and outbound idempotency.',
+            },
+          ],
+        },
+      })
+      const diag1 = `S1 exitCode=${s1.exitCode}\nstdout:\n${s1.stdout}\nstderr:\n${s1.stderr}`
+      assert.equal(s1.timedOut, false, diag1)
+      assert.equal(s1.exitCode, 0, diag1)
+      assert.doesNotMatch(s1.stderr, /is not path-safe/i, diag1)
+      assert.doesNotMatch(s1.stdout, /is not path-safe/i, diag1)
+
+      const s1ByCallId = new Map(s1.events.filter((e) => e.type === 'tool_result').map((e) => [e.callId, e]))
+
+      // 1. Dotted MCP tool succeeded and was pinned cleanly without per-record key errors
+      const mcpCall = s1ByCallId.get('t21-dotted-mcp-call')
+      assert.equal(mcpCall?.status, 'completed', diag1)
+      assert.match(mcpCall?.result ?? '', /"created":true/, diag1)
+      assert.match(mcpCall?.result ?? '', /"issueNumber":21/, diag1)
+
+      const mcpDiff = s1ByCallId.get('t21-dotted-mcp-diff')
+      assert.equal(mcpDiff?.status, 'completed', diag1)
+      assert.match(mcpDiff?.result ?? '', /"toolName":\s*"mcp__github\.com__issues\.create"/, diag1)
+      assert.match(mcpDiff?.result ?? '', /"trustState":\s*"pinned"/, diag1)
+
+      // 2. First http_post_order succeeded
+      const firstOrder = s1ByCallId.get('t21-order-first')
+      assert.equal(firstOrder?.status, 'completed', diag1)
+      assert.match(firstOrder?.result ?? '', /"accepted":true/, diag1)
+      assert.match(firstOrder?.result ?? '', /"orderId":"ord:2026\/01\.a"/, diag1)
+      assert.match(firstOrder?.result ?? '', /"invocationCount":1/, diag1)
+      assert.match(firstOrder?.result ?? '', /"receiptId":"ext_rcpt_1"/, diag1)
+
+      // 3. Second identical http_post_order in the same session was blocked by BUNNY_IDEMPOTENCY_DUPLICATE
+      const dupOrder = s1ByCallId.get('t21-order-duplicate')
+      assert.equal(dupOrder?.status, 'error', `expected duplicate http_post_order to be blocked\n${diag1}`)
+      assert.equal(dupOrder?.error?.code, 'BUNNY_IDEMPOTENCY_DUPLICATE', diag1)
+      assert.match(dupOrder?.result ?? '', /:http_post_order:ord:2026\/01\.a/, diag1)
+
+      // 4. Inspect real files written by DSH storage-json under bunny_guard_state on disk
+      const guardFiles = await readPersistedDomainFiles(dirs.home, 'bunny_guard_state')
+      assert.ok(
+        guardFiles.length >= 3,
+        `expected >=3 persisted bunny_guard_state JSON files under ${dirs.home}, found: ${guardFiles.map((f) => f.path).join(', ')}`,
+      )
+
+      for (const file of guardFiles) {
+        const fileName = basename(file.path)
+        assert.match(
+          fileName,
+          safeFilenameRe,
+          `persisted bunny_guard_state filename "${fileName}" (${file.path}) must satisfy ${safeFilenameRe}`,
+        )
+      }
+
+      const receiptFiles = guardFiles.filter((f) => f.path.includes('outbound_receipts'))
+      assert.equal(
+        receiptFiles.length,
+        1,
+        `expected 1 committed outbound receipt file under outbound_receipts, got: ${receiptFiles.map((f) => f.path).join(', ')}`,
+      )
+      assert.match(basename(receiptFiles[0].path), /^rcpt_[a-f0-9]{28}\.json$/)
+      const persistedReceipt = receiptFiles[0].parsed?.record ?? receiptFiles[0].parsed
+      assert.ok(persistedReceipt, `expected valid JSON receipt at ${receiptFiles[0].path}`)
+      assert.equal(persistedReceipt.toolName, 'http_post_order')
+      assert.equal(persistedReceipt.status, 'committed')
+      assert.equal(persistedReceipt.externalRef, 'ext_rcpt_1')
+      assert.ok(
+        typeof persistedReceipt.key === 'string' && persistedReceipt.key.endsWith(`:http_post_order:${trickyOrderId}`),
+        `expected persisted receipt logical key to end with ":http_post_order:${trickyOrderId}", got ${JSON.stringify(persistedReceipt.key)}`,
+      )
+
+      const mcpFiles = guardFiles.filter((f) => f.path.includes('mcp_fingerprints'))
+      assert.ok(
+        mcpFiles.length >= 2,
+        `expected >=2 MCP fingerprint files under mcp_fingerprints, got: ${mcpFiles.map((f) => f.path).join(', ')}`,
+      )
+      for (const mcpFile of mcpFiles) {
+        assert.match(basename(mcpFile.path), /^mcpfp_[a-f0-9]{28}\.json$/)
+      }
+      const dottedMcpFile = mcpFiles.find((f) => {
+        const rec = f.parsed?.record ?? f.parsed
+        return rec?.toolName === dottedMcpTool
+      })
+      assert.ok(
+        dottedMcpFile,
+        `expected persisted MCP fingerprint preserving toolName="${dottedMcpTool}" in ${mcpFiles.map((f) => f.path).join(', ')}`,
+      )
+      const persistedDottedMcp = dottedMcpFile.parsed?.record ?? dottedMcpFile.parsed
+      assert.equal(persistedDottedMcp.toolName, dottedMcpTool)
+      assert.equal(persistedDottedMcp.trustState, 'pinned')
+
+      // Restart hydration check: Session 2 reloads bunny_guard_state from real storage-json cleanly
+      const s2 = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs,
+        prompt: 'Verify persisted dotted MCP fingerprint reloads across DSH process restart.',
+        script: {
+          steps: [
+            {
+              toolCalls: [
+                {
+                  id: 't21-s2-mcp-diff',
+                  name: 'bunny_mcp_trust_diff',
+                  arguments: { toolName: dottedMcpTool },
+                },
+              ],
+            },
+            {
+              text: 'T21 session 2 confirmed restart hydration.',
+            },
+          ],
+        },
+      })
+      const diag2 = `S2 exitCode=${s2.exitCode}\nstdout:\n${s2.stdout}\nstderr:\n${s2.stderr}`
+      assert.equal(s2.timedOut, false, diag2)
+      assert.equal(s2.exitCode, 0, diag2)
+      assert.doesNotMatch(s2.stderr, /is not path-safe/i, diag2)
+      const s2Diff = s2.events.find((e) => e.type === 'tool_result' && e.callId === 't21-s2-mcp-diff')
+      assert.equal(s2Diff?.status, 'completed', diag2)
+      assert.match(s2Diff?.result ?? '', /"toolName":\s*"mcp__github\.com__issues\.create"/, diag2)
+      assert.match(s2Diff?.result ?? '', /"trustState":\s*"pinned"/, diag2)
     } finally {
       await dirs.cleanup()
     }

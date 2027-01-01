@@ -1063,4 +1063,210 @@ test('per-record digests storage keys strictly match /^[a-zA-Z0-9_-]+$/ across d
   await ctx2.dispose()
 })
 
+test('P1.2: live .volatile() intervalMs and enabled hot-reload starts, reschedules, and stops background timer dynamically', async () => {
+  const ctx = createMockContext()
+  const storageDomain = createInMemoryDomainFacility(ctx)
+  const tools = createMockToolsService(ctx)
+  ctx.provide('storageDomain', storageDomain)
+  ctx.provide('tools', tools)
+
+  const intervalMs = volatile(0)
+  const enabled = volatile(true)
+
+  let ticks = 0
+  await apply(ctx, { intervalMs, enabled, maxInterruptionsPerHour: 0 })
+  const hb = ctx.get('bunnyHeartbeat')
+  hb.registerCheck('hot-reload-probe', () => {
+    ticks += 1
+    return []
+  })
+
+  // 1. Starts disabled at intervalMs = 0 (bundle default) -> no active timer
+  assert.equal(hb.isTimerActive(), false)
+  assert.equal(hb.getStatus().timerActive, false)
+  assert.equal(hb.getStatus().intervalMs, 0)
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(ticks, 0)
+
+  // 2. Live volatile mutation 0 -> 25ms starts background timer dynamically
+  intervalMs.set(25)
+  assert.equal(hb.isTimerActive(), true)
+  assert.equal(hb.getStatus().timerActive, true)
+  assert.equal(hb.getStatus().intervalMs, 25)
+
+  await new Promise(resolve => setTimeout(resolve, 85))
+  const ticksAfterStart = ticks
+  assert.ok(ticksAfterStart >= 2, `expected >= 2 background ticks at 25ms, got ${ticksAfterStart}`)
+
+  // 3. Reschedule 25ms -> 15ms via DSH loader/volatile-update event
+  intervalMs.set(15)
+  ctx.emit('loader/volatile-update', [['intervalMs']])
+  assert.equal(hb.isTimerActive(), true)
+  assert.equal(hb.getStatus().intervalMs, 15)
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.ok(ticks > ticksAfterStart, 'expected rescheduled 15ms timer to continue ticking')
+
+  // 4. Live enabled -> false stops timer cleanly via internal/update; enabled -> true restarts it
+  enabled.set(false)
+  ctx.emit('internal/update')
+  assert.equal(hb.isTimerActive(), false)
+  assert.equal(hb.getStatus().timerActive, false)
+  const ticksWhileDisabled = ticks
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(ticks, ticksWhileDisabled, 'disabled heartbeat must not fire background ticks')
+
+  enabled.set(true)
+  hb.syncTimer()
+  assert.equal(hb.isTimerActive(), true)
+  await new Promise(resolve => setTimeout(resolve, 55))
+  assert.ok(ticks > ticksWhileDisabled, 're-enabled heartbeat must resume ticking')
+
+  // 5. Live volatile mutation 15ms -> 0 stops background timer cleanly
+  intervalMs.set(0)
+  assert.equal(hb.isTimerActive(), false)
+  assert.equal(hb.getStatus().timerActive, false)
+  assert.equal(hb.getStatus().intervalMs, 0)
+  const ticksAtStop = ticks
+  await new Promise(resolve => setTimeout(resolve, 70))
+  assert.equal(ticks, ticksAtStop, 'stopped timer (intervalMs = 0) must not fire further ticks')
+
+  // 6. Also verify reactive .subscribe() volatile handle triggers immediate hot-reload without manual syncTimer()
+  const ctxReactive = createMockContext()
+  const storageReactive = createInMemoryDomainFacility(ctxReactive)
+  const toolsReactive = createMockToolsService(ctxReactive)
+  ctxReactive.provide('storageDomain', storageReactive)
+  ctxReactive.provide('tools', toolsReactive)
+
+  let currentReactiveInterval = 0
+  const subscribers = new Set()
+  const reactiveInterval = {
+    get: () => currentReactiveInterval,
+    set: (next) => {
+      currentReactiveInterval = next
+      for (const fn of subscribers) fn(next)
+    },
+    subscribe: (fn) => {
+      subscribers.add(fn)
+      return () => subscribers.delete(fn)
+    },
+  }
+
+  let reactiveTicks = 0
+  await apply(ctxReactive, { intervalMs: reactiveInterval })
+  const hbReactive = ctxReactive.get('bunnyHeartbeat')
+  hbReactive.registerCheck('reactive-probe', () => {
+    reactiveTicks += 1
+    return []
+  })
+
+  reactiveInterval.set(20)
+  await new Promise(resolve => setTimeout(resolve, 70))
+  assert.ok(reactiveTicks >= 1, 'expected .subscribe()-driven volatile handle to start timer automatically')
+  reactiveInterval.set(0)
+  const reactiveStoppedAt = reactiveTicks
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(reactiveTicks, reactiveStoppedAt)
+
+  await ctxReactive.dispose()
+  assert.equal(subscribers.size, 0, 'reactive volatile subscriber must be cleaned up on dispose')
+  await ctx.dispose()
+})
+
+test('P1.2: emits zero disk writes (0 domain/changed) across repeated all-clear and unchanged checks while advancing getStatus().lastCheckAt', async () => {
+  const harness = createFullMockHarness()
+  let mcpAlerts = []
+  harness.ctx.provide('bunnyGuard', {
+    listOutboundReceipts: () => [],
+    listChangedMcpTools: () => mcpAlerts,
+    listSuspectMcpTools: () => [],
+  })
+
+  const heartbeatWrites = []
+  harness.ctx.on('domain/changed', (change) => {
+    if (change?.domain === HEARTBEAT_DOMAIN_NAME) {
+      heartbeatWrites.push(change)
+    }
+  })
+
+  await apply(harness.ctx, { maxInterruptionsPerHour: 6 })
+  const hb = harness.ctx.get('bunnyHeartbeat')
+
+  const baseTime = localTime(10, 0)
+
+  // 1. First all-clear check ever writes initial snapshotHash & lastCheckAt once
+  const firstClear = await hb.runCheck({ now: baseTime })
+  assert.equal(firstClear.action, 'silent')
+  assert.equal(firstClear.reason, 'all-clear')
+  assert.equal(heartbeatWrites.length, 1)
+  assert.equal(hb.getStatus(baseTime).lastCheckAt, baseTime)
+
+  // 2. 10 subsequent all-clear checks emit ZERO domain/changed disk writes while lastCheckAt advances!
+  for (let i = 1; i <= 10; i++) {
+    const tickNow = baseTime + i * 30_000
+    const res = await hb.runCheck({ now: tickNow })
+    assert.equal(res.action, 'silent')
+    assert.equal(res.reason, 'all-clear')
+    assert.equal(hb.getStatus(tickNow).lastCheckAt, tickNow)
+  }
+  assert.equal(heartbeatWrites.length, 1, 'expected 0 additional disk writes across 10 repeated all-clear checks')
+
+  // 3. New critical anomaly interrupts and persists once (writes: 1 -> 2)
+  mcpAlerts = [{
+    toolName: 'mcp__srv__exec',
+    sha256: 'deadbeef1234567890',
+    trustState: 'changed',
+    changedFields: ['description'],
+  }]
+  const anomalyTime = baseTime + 10 * 60_000
+  const interruptRes = await hb.runCheck({ now: anomalyTime })
+  assert.equal(interruptRes.action, 'interrupt')
+  assert.equal(heartbeatWrites.length, 2)
+  assert.equal(hb.getStatus(anomalyTime).lastCheckAt, anomalyTime)
+
+  // 4. 10 subsequent unchanged checks within the rolling hour emit ZERO disk writes while lastCheckAt advances!
+  for (let i = 1; i <= 10; i++) {
+    const tickNow = anomalyTime + i * 30_000
+    const res = await hb.runCheck({ now: tickNow })
+    assert.equal(res.action, 'silent')
+    assert.equal(res.reason, 'unchanged')
+    assert.equal(hb.getStatus(tickNow).lastCheckAt, tickNow)
+  }
+  assert.equal(heartbeatWrites.length, 2, 'expected 0 additional disk writes across 10 repeated unchanged checks')
+
+  // 5. After rolling 60-minute budget window expires, pruning the expired interruption timestamp persists once (writes: 2 -> 3),
+  //    then subsequent unchanged checks return to 0 writes!
+  const postExpiryTime = anomalyTime + ONE_HOUR_MS + 60_000
+  const pruneRes = await hb.runCheck({ now: postExpiryTime })
+  assert.equal(pruneRes.action, 'silent')
+  assert.equal(pruneRes.reason, 'unchanged')
+  assert.equal(heartbeatWrites.length, 3)
+
+  for (let i = 1; i <= 5; i++) {
+    const tickNow = postExpiryTime + i * 30_000
+    const res = await hb.runCheck({ now: tickNow })
+    assert.equal(res.action, 'silent')
+    assert.equal(res.reason, 'unchanged')
+    assert.equal(hb.getStatus(tickNow).lastCheckAt, tickNow)
+  }
+  assert.equal(heartbeatWrites.length, 3)
+
+  // 6. Transition back to all-clear persists hash reset once (writes: 3 -> 4), then 10 more all-clear checks emit 0 writes!
+  mcpAlerts = []
+  const clearAgainTime = postExpiryTime + 10 * 60_000
+  const clearAgainRes = await hb.runCheck({ now: clearAgainTime })
+  assert.equal(clearAgainRes.action, 'silent')
+  assert.equal(clearAgainRes.reason, 'all-clear')
+  assert.equal(heartbeatWrites.length, 4)
+
+  for (let i = 1; i <= 10; i++) {
+    const tickNow = clearAgainTime + i * 30_000
+    await hb.runCheck({ now: tickNow })
+    assert.equal(hb.getStatus(tickNow).lastCheckAt, tickNow)
+  }
+  assert.equal(heartbeatWrites.length, 4, 'expected 0 writes after returning to steady all-clear state')
+
+  await harness.ctx.dispose()
+})
+
+
 

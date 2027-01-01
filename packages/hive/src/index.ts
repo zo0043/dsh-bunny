@@ -6,9 +6,16 @@
  * @module @dsh-bunny/hive
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { ConfigSchema, readConfig } from './config.js'
+import {
+  ConfigSchema,
+  DEFAULT_APPROVAL_RELAY_TIMEOUT_MS,
+  DEFAULT_INDEPENDENT_THINK_TOOL_ALLOWLIST,
+  DEFAULT_MAX_RETAINED_ROOMS,
+  DEFAULT_MAX_SEATS_PER_ROOM,
+  readConfig,
+} from './config.js'
 import { bunnyHiveDomainSpec, type BunnyHiveDomain } from './domain.js'
 import {
   BUILTIN_DELEGATION_TOOLS,
@@ -88,6 +95,27 @@ export const inject = [
 ]
 
 export const Config = ConfigSchema
+
+/** Strict DSH `per-record` table key pattern (`SAFE_KEY_RE`). */
+export const SAFE_ROOM_KEY_RE = /^[a-zA-Z0-9_-]+$/
+
+/** Check whether `key` is path-safe for DSH `layout: 'per-record'` storage tables. */
+export function isSafeRoomKey(key: string): boolean {
+  return typeof key === 'string' && key.length > 0 && SAFE_ROOM_KEY_RE.test(key)
+}
+
+/**
+ * Map a logical `roomId` to a deterministic path-safe `per-record` storage key.
+ * Generated Hive room IDs (`hive-<hex12>`) already satisfy `SAFE_ROOM_KEY_RE` and pass through unchanged;
+ * arbitrary external or custom room IDs are hashed to `'hroom_' + sha256(roomId).slice(0, 28)`.
+ */
+export function toRoomStorageKey(roomId: string): string {
+  if (isSafeRoomKey(roomId) && roomId.length <= 96 && !roomId.startsWith('hroom_')) {
+    return roomId
+  }
+  const digest = createHash('sha256').update(roomId).digest('hex').slice(0, 28)
+  return `hroom_${digest}`
+}
 
 interface ApprovalOutcome {
   readonly approved: boolean
@@ -282,10 +310,21 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
     }
   }
 
+  /** Logical `roomId -> path-safe storageKey` index so lookups/mutations never pass unsafe keys to `roomsTable`. */
+  const storageKeyByRoomId = new Map<string, string>()
+  /** Monotonic modification sequence per `roomId` for deterministic FIFO tie-breaking during same-ms GC. */
+  const roomSeqByRoomId = new Map<string, number>()
+  let nextRoomSeq = 0
+  let pruneChain: Promise<number> = Promise.resolve(0)
+
   const getCfg = (): ResolvedConfig => readConfig(config)
 
   // Hydrate indexes from persisted rooms (supports resume/restart).
-  for (const [, room] of roomsTable.entries()) {
+  for (const [storageKey, room] of roomsTable.entries()) {
+    if (isSafeRoomKey(storageKey)) {
+      storageKeyByRoomId.set(room.roomId, storageKey)
+    }
+    roomSeqByRoomId.set(room.roomId, ++nextRoomSeq)
     for (const seat of room.seats) {
       seatBySessionId.set(seat.childSessionId, {
         roomId: room.roomId,
@@ -298,6 +337,54 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
     for (const ticket of room.pendingApprovals) {
       ticketRoomIndex.set(ticket.ticketId, room.roomId)
     }
+  }
+
+  const getRoomStorageKeyForLookup = (roomId: string): string | undefined => {
+    if (typeof roomId !== 'string' || roomId.length === 0) return undefined
+    const indexed = storageKeyByRoomId.get(roomId)
+    if (indexed !== undefined && isSafeRoomKey(indexed)) return indexed
+    const candidate = toRoomStorageKey(roomId)
+    return isSafeRoomKey(candidate) ? candidate : undefined
+  }
+
+  const readRoomByLogicalId = (roomId: string): HiveRoomRecord | undefined => {
+    const storageKey = getRoomStorageKeyForLookup(roomId)
+    if (storageKey === undefined) return undefined
+    const record = roomsTable.get(storageKey)
+    if (record !== undefined && record.roomId === roomId) {
+      storageKeyByRoomId.set(roomId, storageKey)
+      return record
+    }
+    for (const [rawKey, room] of roomsTable.entries()) {
+      if (room.roomId === roomId) {
+        if (isSafeRoomKey(rawKey)) {
+          storageKeyByRoomId.set(roomId, rawKey)
+        }
+        return room
+      }
+    }
+    return undefined
+  }
+
+  const putRoomRecord = async (roomRecord: HiveRoomRecord): Promise<void> => {
+    const storageKey = storageKeyByRoomId.get(roomRecord.roomId) ?? toRoomStorageKey(roomRecord.roomId)
+    storageKeyByRoomId.set(roomRecord.roomId, storageKey)
+    roomSeqByRoomId.set(roomRecord.roomId, ++nextRoomSeq)
+    await roomsTable.put(storageKey, roomRecord)
+  }
+
+  const updateRoomRecord = async (
+    roomId: string,
+    updater: (current: HiveRoomRecord) => HiveRoomRecord,
+  ): Promise<void> => {
+    if (closed) return
+    if (!storageKeyByRoomId.has(roomId)) {
+      readRoomByLogicalId(roomId)
+    }
+    const storageKey = getRoomStorageKeyForLookup(roomId)
+    if (storageKey === undefined || roomsTable.get(storageKey) === undefined) return
+    roomSeqByRoomId.set(roomId, ++nextRoomSeq)
+    await roomsTable.update(storageKey, updater)
   }
 
   const disposeSessionWritableRoots = (sessionId: string): void => {
@@ -313,9 +400,121 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
     }
   }
 
+  const isRoomEligibleForGc = (
+    room: HiveRoomRecord,
+    livePendingRoomIds: ReadonlySet<string>,
+  ): boolean => {
+    if (livePendingRoomIds.has(room.roomId)) return false
+    if (room.seats.some(seat => seat.status === 'pending' || seat.status === 'running')) {
+      return false
+    }
+    if (room.pendingApprovals.some(ticket => ticket.status === 'pending')) {
+      return false
+    }
+    return true
+  }
+
+  const pruneCompletedRoomsInternal = async (): Promise<number> => {
+    if (closed) return 0
+    const maxRetained = getCfg().maxRetainedRooms
+    if (maxRetained <= 0) return 0
+    const totalRooms = roomsTable.size
+    if (totalRooms <= maxRetained) return 0
+
+    const livePendingRoomIds = new Set<string>()
+    for (const entry of pendingApprovals.values()) {
+      livePendingRoomIds.add(entry.ticket.roomId)
+    }
+
+    const eligible: Array<{
+      readonly storageKey: string
+      readonly room: HiveRoomRecord
+      readonly seq: number
+    }> = []
+
+    for (const [storageKey, room] of roomsTable.entries()) {
+      if (!isSafeRoomKey(storageKey)) continue
+      if (!isRoomEligibleForGc(room, livePendingRoomIds)) continue
+      eligible.push({
+        storageKey,
+        room,
+        seq: roomSeqByRoomId.get(room.roomId) ?? 0,
+      })
+    }
+
+    if (eligible.length === 0) return 0
+
+    eligible.sort((a, b) =>
+      a.room.updatedAt - b.room.updatedAt
+      || a.room.createdAt - b.room.createdAt
+      || a.seq - b.seq
+      || a.room.roomId.localeCompare(b.room.roomId),
+    )
+
+    const excessCount = totalRooms - maxRetained
+    const victims = eligible.slice(0, excessCount)
+    if (victims.length === 0) return 0
+
+    const victimStorageKeys = victims.map(v => v.storageKey)
+    const deletedCount = await roomsTable.deleteMany(victimStorageKeys)
+
+    for (const { storageKey, room } of victims) {
+      if (!closed && roomsTable.get(storageKey) !== undefined) continue
+      if (storageKeyByRoomId.get(room.roomId) === storageKey) {
+        storageKeyByRoomId.delete(room.roomId)
+      }
+      roomSeqByRoomId.delete(room.roomId)
+      for (const seat of room.seats) {
+        const currentBinding = seatBySessionId.get(seat.childSessionId)
+        if (!currentBinding || currentBinding.roomId === room.roomId) {
+          if (currentBinding) {
+            seatBySessionId.delete(seat.childSessionId)
+          }
+          cachedChildTaint.delete(seat.childSessionId)
+          disposeSessionWritableRoots(seat.childSessionId)
+        }
+      }
+      for (const ticket of room.pendingApprovals) {
+        if (ticketRoomIndex.get(ticket.ticketId) === room.roomId) {
+          ticketRoomIndex.delete(ticket.ticketId)
+        }
+      }
+      for (const [ticketId, mappedRoomId] of [...ticketRoomIndex.entries()]) {
+        if (mappedRoomId === room.roomId) {
+          ticketRoomIndex.delete(ticketId)
+        }
+      }
+    }
+
+    return deletedCount
+  }
+
+  const pruneCompletedRooms = (): Promise<number> => {
+    const next = pruneChain.then(
+      () => pruneCompletedRoomsInternal(),
+      () => pruneCompletedRoomsInternal(),
+    )
+    pruneChain = next.then(() => 0, () => 0)
+    return next
+  }
+
+  const maybePruneCompletedRooms = async (): Promise<number> => {
+    if (closed) return 0
+    const maxRetained = getCfg().maxRetainedRooms
+    if (maxRetained <= 0 || roomsTable.size <= maxRetained) return 0
+    try {
+      return await pruneCompletedRooms()
+    } catch (err) {
+      logger.warn('bunny-hive: room auto-GC failed: %s', String(err))
+      return 0
+    }
+  }
+
   ctx.effect(() => () => {
     closed = true
     cachedChildTaint.clear()
+    storageKeyByRoomId.clear()
+    roomSeqByRoomId.clear()
     for (const [ticketId, entry] of [...pendingApprovals.entries()]) {
       pendingApprovals.delete(ticketId)
       entry.cleanup()
@@ -630,7 +829,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
   const persistApprovalTicket = async (roomId: string, ticket: ApprovalTicket): Promise<void> => {
     if (closed) return
     ticketRoomIndex.set(ticket.ticketId, roomId)
-    await roomsTable.update(roomId, (current) => {
+    await updateRoomRecord(roomId, (current) => {
       const idx = current.pendingApprovals.findIndex(t => t.ticketId === ticket.ticketId)
       const nextApprovals = idx >= 0
         ? current.pendingApprovals.map((t, i) => (i === idx ? ticket : t))
@@ -652,7 +851,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
     if (closed) return undefined
     const resolvedAt = Date.now()
     let updatedTicket: ApprovalTicket | undefined
-    await roomsTable.update(roomId, (current) => {
+    await updateRoomRecord(roomId, (current) => {
       const nextApprovals = current.pendingApprovals.map((ticket) => {
         if (ticket.ticketId !== ticketId) return ticket
         updatedTicket = {
@@ -1094,7 +1293,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
   ): Promise<SeatSpec | undefined> => {
     if (closed) return undefined
     let updatedSeat: SeatSpec | undefined
-    await roomsTable.update(roomId, (current) => {
+    await updateRoomRecord(roomId, (current) => {
       const nextSeats = current.seats.map((s) => {
         if (s.seatId !== seatId) return s
         updatedSeat = { ...s, ...patch }
@@ -1121,7 +1320,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
 
   const service: BunnyHiveService = {
     getRoom(roomId: string): HiveRoomRecord | undefined {
-      return roomsTable.get(roomId)
+      return readRoomByLogicalId(roomId)
     },
 
     listRooms(filter?: { readonly leadSessionId?: string; readonly mode?: HiveRoomMode }): HiveRoomRecord[] {
@@ -1141,7 +1340,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
     listPendingApprovals(roomId?: string): ApprovalTicket[] {
       const tickets: ApprovalTicket[] = []
       if (roomId !== undefined) {
-        const room = roomsTable.get(roomId)
+        const room = readRoomByLogicalId(roomId)
         if (!room) return []
         for (const ticket of room.pendingApprovals) {
           if (ticket.status === 'pending') tickets.push(ticket)
@@ -1159,7 +1358,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
     getApprovalTicket(ticketId: string): ApprovalTicket | undefined {
       const roomId = ticketRoomIndex.get(ticketId)
       if (roomId !== undefined) {
-        return roomsTable.get(roomId)?.pendingApprovals.find(t => t.ticketId === ticketId)
+        return readRoomByLogicalId(roomId)?.pendingApprovals.find(t => t.ticketId === ticketId)
       }
       for (const [, room] of roomsTable.entries()) {
         const found = room.pendingApprovals.find(t => t.ticketId === ticketId)
@@ -1216,6 +1415,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
 
       // Persisted pending ticket without live deferred (e.g. after restart): settle persisted state cleanly.
       const updated = await updateTicketStatus(existing.roomId, ticketId, nextStatus, reason)
+      await maybePruneCompletedRooms()
       return {
         ticketId,
         roomId: existing.roomId,
@@ -1303,6 +1503,9 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
       }
 
       const roomId = `hive-${randomUUID().slice(0, 12)}`
+      if (!isSafeRoomKey(roomId)) {
+        throw new Error(`Generated roomId "${roomId}" is not path-safe`)
+      }
       const roomTag = roomId.slice(-6)
       const now = Date.now()
       leadAgentBySessionId.set(leadAgent.session.id, leadAgent)
@@ -1373,7 +1576,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
           seat,
         })
       }
-      await roomsTable.put(roomId, roomRecord)
+      await putRoomRecord(roomRecord)
 
       const wait = request.wait !== false
       if (wait) {
@@ -1506,8 +1709,10 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
         })
 
         if (!wait) {
-          // Let background settlement update roomsTable without unhandled rejection.
-          void Promise.all(settlePromises).catch(() => undefined)
+          // Let background settlement update roomsTable and trigger lazy GC without unhandled rejection.
+          void Promise.all(settlePromises)
+            .then(() => maybePruneCompletedRooms())
+            .catch(() => undefined)
           return {
             roomId,
             roomName,
@@ -1530,6 +1735,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
         }
 
         const settledSeats = await Promise.all(settlePromises)
+        await maybePruneCompletedRooms()
         return {
           roomId,
           roomName,
@@ -1589,6 +1795,9 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
       )
 
       const roomId = `hive-${randomUUID().slice(0, 12)}`
+      if (!isSafeRoomKey(roomId)) {
+        throw new Error(`Generated roomId "${roomId}" is not path-safe`)
+      }
       const roomTag = roomId.slice(-6)
       const now = Date.now()
       leadAgentBySessionId.set(leadAgent.session.id, leadAgent)
@@ -1638,7 +1847,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
           seat,
         })
       }
-      await roomsTable.put(roomId, roomRecord)
+      await putRoomRecord(roomRecord)
 
       const wait = request.wait !== false
       if (wait) {
@@ -1750,7 +1959,9 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
         })
 
         if (!wait) {
-          void Promise.all(settlePromises).catch(() => undefined)
+          void Promise.all(settlePromises)
+            .then(() => maybePruneCompletedRooms())
+            .catch(() => undefined)
           const perspectives: ThinkPerspectiveResult[] = activations.map(({ seat, spawnError }) => ({
             seatId: seat.seatId,
             angle: seat.angle ?? '',
@@ -1782,6 +1993,7 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
         }
 
         const settled = await Promise.all(settlePromises)
+        await maybePruneCompletedRooms()
         const synthesisMeta: ThinkSynthesisMeta = {
           totalSeats: settled.length,
           completedSeats: settled.filter(p => p.status === 'completed').length,
@@ -1806,6 +2018,10 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
         }
       }
     },
+
+    pruneRooms(): Promise<number> {
+      return pruneCompletedRooms()
+    },
   }
 
   // Register tools on `ctx.tools` (auto-disposed via `ctx.effect`).
@@ -1823,7 +2039,15 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
   ctx.provide('bunnyHive', service)
 }
 
-export { ConfigSchema, readConfig } from './config.js'
+export {
+  ConfigSchema,
+  DEFAULT_APPROVAL_RELAY_TIMEOUT_MS,
+  DEFAULT_INDEPENDENT_THINK_TOOL_ALLOWLIST,
+  DEFAULT_MAX_RETAINED_ROOMS,
+  DEFAULT_MAX_SEATS_PER_ROOM,
+  readConfig,
+  type RawConfig,
+} from './config.js'
 export {
   approvalTicketSchema,
   bunnyHiveDomainSpec,

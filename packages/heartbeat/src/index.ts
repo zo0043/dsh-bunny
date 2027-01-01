@@ -103,7 +103,8 @@ function disposeHandle(handle: DisposableHandle): void {
  */
 export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
   const runtimeCtx = ctx as unknown as HeartbeatContextLike
-  const getConfig = (): ResolvedConfig => readConfig(config)
+  let currentConfig: ConfigInput = config
+  const getConfig = (): ResolvedConfig => readConfig(currentConfig)
 
   let disposed = false
   let closed = false
@@ -121,9 +122,12 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
   const digestsTable = domain.table('digests')
   const customCollectors = new Map<string, HeartbeatCheckCollector>()
 
+  let inMemoryLastCheckAt = (globalHandle.get() ?? INITIAL_HEARTBEAT_GLOBAL_STATE).lastCheckAt
   let timer: ReturnType<typeof setInterval> | undefined
+  let activeTimerIntervalMs = 0
   let tickInFlight = false
   let opChain: Promise<void> = Promise.resolve()
+  let service!: BunnyHeartbeatService
 
   const serializeOp = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = opChain.then(fn, fn)
@@ -135,6 +139,43 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
     if (timer !== undefined) {
       clearInterval(timer)
       timer = undefined
+    }
+    activeTimerIntervalMs = 0
+  }
+
+  const syncTimer = (): void => {
+    const cfg = getConfig()
+    const desiredIntervalMs = (!disposed && !closed && cfg.enabled && cfg.intervalMs > 0)
+      ? cfg.intervalMs
+      : 0
+    if (desiredIntervalMs === activeTimerIntervalMs) {
+      return
+    }
+    stopTimer()
+    if (desiredIntervalMs <= 0) {
+      return
+    }
+    activeTimerIntervalMs = desiredIntervalMs
+    timer = setInterval(() => {
+      if (disposed || closed) {
+        stopTimer()
+        return
+      }
+      syncTimer()
+      if (timer === undefined || tickInFlight) return
+      if (!getConfig().enabled) return
+      tickInFlight = true
+      void service.runCheck()
+        .catch((error) => {
+          runtimeCtx.logger?.warn('bunny-heartbeat: background check failed: %s', String(error))
+        })
+        .finally(() => {
+          tickInFlight = false
+          syncTimer()
+        })
+    }, desiredIntervalMs)
+    if (typeof timer.unref === 'function') {
+      timer.unref()
     }
   }
 
@@ -153,16 +194,18 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
   }
 
   const getStatus = (now?: number | Date): HeartbeatStatus => {
+    syncTimer()
     const cfg = getConfig()
     const nowMs = resolveNowMs(now)
     const state = readGlobalState()
+    const lastCheckAt = closed ? 0 : Math.max(state.lastCheckAt, inMemoryLastCheckAt)
     const recent = pruneInterruptionTimestamps(state.interruptionTimestamps, nowMs)
     const budgetRemaining = Math.max(0, cfg.maxInterruptionsPerHour - recent.length)
     return {
       enabled: cfg.enabled,
       intervalMs: cfg.intervalMs,
       timerActive: timer !== undefined,
-      lastCheckAt: state.lastCheckAt,
+      lastCheckAt,
       lastSnapshotHash: state.lastSnapshotHash,
       maxInterruptionsPerHour: cfg.maxInterruptionsPerHour,
       interruptionsInLastHour: recent.length,
@@ -176,111 +219,129 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
     }
   }
 
+  const shouldPersistSilentState = (
+    prev: HeartbeatGlobalState,
+    nextSnapshotHash: string,
+    recentTimestamps: readonly number[],
+  ): boolean => (
+    prev.lastCheckAt === 0
+    || prev.lastSnapshotHash !== nextSnapshotHash
+    || recentTimestamps.length !== prev.interruptionTimestamps.length
+  )
+
   const runCheckInternal = async (options?: RunHeartbeatCheckOptions): Promise<HeartbeatCheckResult> => {
-    const cfg = getConfig()
-    const nowMs = resolveNowMs(options?.now)
-    const prev = readGlobalState()
-    const recentTimestamps = pruneInterruptionTimestamps(prev.interruptionTimestamps, nowMs)
-    const inQuietHours = isWithinQuietHours(cfg.quietHours, nowMs)
-    const budgetRemaining = Math.max(0, cfg.maxInterruptionsPerHour - recentTimestamps.length)
+    try {
+      const cfg = getConfig()
+      const nowMs = resolveNowMs(options?.now)
+      const prev = readGlobalState()
+      const recentTimestamps = pruneInterruptionTimestamps(prev.interruptionTimestamps, nowMs)
+      const inQuietHours = isWithinQuietHours(cfg.quietHours, nowMs)
+      const budgetRemaining = Math.max(0, cfg.maxInterruptionsPerHour - recentTimestamps.length)
 
-    if (closed) {
-      return {
-        action: 'silent',
-        reason: 'disposed',
-        snapshotHash: prev.lastSnapshotHash,
-        items: [],
-        queuedItems: [],
-        gateReasons: [],
-        interrupted: false,
-        imDelivered: false,
-        queuedDigestCount: 0,
-        budgetRemaining,
-        inQuietHours,
-        checkedAt: nowMs,
+      if (closed) {
+        return {
+          action: 'silent',
+          reason: 'disposed',
+          snapshotHash: prev.lastSnapshotHash,
+          items: [],
+          queuedItems: [],
+          gateReasons: [],
+          interrupted: false,
+          imDelivered: false,
+          queuedDigestCount: 0,
+          budgetRemaining,
+          inQuietHours,
+          checkedAt: nowMs,
+        }
       }
-    }
 
-    if (!cfg.enabled) {
-      return {
-        action: 'silent',
-        reason: 'disabled',
-        snapshotHash: prev.lastSnapshotHash,
-        items: [],
-        queuedItems: [],
-        gateReasons: [],
-        interrupted: false,
-        imDelivered: false,
-        queuedDigestCount: digestsTable.size,
-        budgetRemaining,
-        inQuietHours,
-        checkedAt: nowMs,
+      if (!cfg.enabled) {
+        return {
+          action: 'silent',
+          reason: 'disabled',
+          snapshotHash: prev.lastSnapshotHash,
+          items: [],
+          queuedItems: [],
+          gateReasons: [],
+          interrupted: false,
+          imDelivered: false,
+          queuedDigestCount: digestsTable.size,
+          budgetRemaining,
+          inQuietHours,
+          checkedAt: nowMs,
+        }
       }
-    }
 
-    const items = await collectAllEvidence(runtimeCtx, customCollectors, {
-      now: nowMs,
-      ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
-    })
-
-    const snapshotHash = computeSnapshotHash(items)
-
-    // Silent-by-Default rule #1: nothing requires attention.
-    if (items.length === 0) {
-      await globalHandle.set({
-        lastSnapshotHash: snapshotHash,
-        lastCheckAt: nowMs,
-        interruptionTimestamps: recentTimestamps,
+      const items = await collectAllEvidence(runtimeCtx, customCollectors, {
+        now: nowMs,
+        ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
       })
-      return {
-        action: 'silent',
-        reason: 'all-clear',
-        snapshotHash,
-        items: [],
-        queuedItems: [],
-        gateReasons: [],
-        interrupted: false,
-        imDelivered: false,
-        queuedDigestCount: digestsTable.size,
-        budgetRemaining,
-        inQuietHours,
-        checkedAt: nowMs,
+
+      const snapshotHash = computeSnapshotHash(items)
+
+      // Silent-by-Default rule #1: nothing requires attention.
+      if (items.length === 0) {
+        inMemoryLastCheckAt = nowMs
+        if (shouldPersistSilentState(prev, snapshotHash, recentTimestamps)) {
+          await globalHandle.set({
+            lastSnapshotHash: snapshotHash,
+            lastCheckAt: nowMs,
+            interruptionTimestamps: recentTimestamps,
+          })
+        }
+        return {
+          action: 'silent',
+          reason: 'all-clear',
+          snapshotHash,
+          items: [],
+          queuedItems: [],
+          gateReasons: [],
+          interrupted: false,
+          imDelivered: false,
+          queuedDigestCount: digestsTable.size,
+          budgetRemaining,
+          inQuietHours,
+          checkedAt: nowMs,
+        }
       }
-    }
 
-    // Silent-by-Default rule #2: exact same evidence snapshot as last check (and not forced).
-    if (snapshotHash === prev.lastSnapshotHash && options?.force !== true) {
-      await globalHandle.set({
-        lastSnapshotHash: prev.lastSnapshotHash,
-        lastCheckAt: nowMs,
-        interruptionTimestamps: recentTimestamps,
-      })
-      return {
-        action: 'silent',
-        reason: 'unchanged',
-        snapshotHash,
-        items: [],
-        queuedItems: [],
-        gateReasons: [],
-        interrupted: false,
-        imDelivered: false,
-        queuedDigestCount: digestsTable.size,
-        budgetRemaining,
-        inQuietHours,
-        checkedAt: nowMs,
+      // Silent-by-Default rule #2: exact same evidence snapshot as last check (and not forced).
+      if (snapshotHash === prev.lastSnapshotHash && options?.force !== true) {
+        inMemoryLastCheckAt = nowMs
+        if (shouldPersistSilentState(prev, prev.lastSnapshotHash, recentTimestamps)) {
+          await globalHandle.set({
+            lastSnapshotHash: prev.lastSnapshotHash,
+            lastCheckAt: nowMs,
+            interruptionTimestamps: recentTimestamps,
+          })
+        }
+        return {
+          action: 'silent',
+          reason: 'unchanged',
+          snapshotHash,
+          items: [],
+          queuedItems: [],
+          gateReasons: [],
+          interrupted: false,
+          imDelivered: false,
+          queuedDigestCount: digestsTable.size,
+          budgetRemaining,
+          inQuietHours,
+          checkedAt: nowMs,
+        }
       }
-    }
 
-    // Evaluate the 4-Check Interruption Gate (*Earn the Right to Interrupt*).
-    const gate = evaluateInterruptionGate(items, cfg, recentTimestamps, nowMs)
+      // Evaluate the 4-Check Interruption Gate (*Earn the Right to Interrupt*).
+      const gate = evaluateInterruptionGate(items, cfg, recentTimestamps, nowMs)
 
-    if (gate.passed) {
-      const nextTimestamps = [...recentTimestamps, nowMs]
-      await globalHandle.set({
-        lastSnapshotHash: snapshotHash,
-        lastCheckAt: nowMs,
-        interruptionTimestamps: nextTimestamps,
-      })
+      if (gate.passed) {
+        inMemoryLastCheckAt = nowMs
+        const nextTimestamps = [...recentTimestamps, nowMs]
+        await globalHandle.set({
+          lastSnapshotHash: snapshotHash,
+          lastCheckAt: nowMs,
+          interruptionTimestamps: nextTimestamps,
+        })
 
       let imDelivered = false
       const targetSessionId = options?.targetSessionId ?? options?.sessionId
@@ -364,26 +425,30 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
       queuedItems.push(item)
     }
 
-    await globalHandle.set({
-      lastSnapshotHash: snapshotHash,
-      lastCheckAt: nowMs,
-      interruptionTimestamps: recentTimestamps,
-    })
+      inMemoryLastCheckAt = nowMs
+      await globalHandle.set({
+        lastSnapshotHash: snapshotHash,
+        lastCheckAt: nowMs,
+        interruptionTimestamps: recentTimestamps,
+      })
 
-    return {
-      action: 'digest',
-      reason: gate.reasons[0] ?? 'routed_to_digest',
-      snapshotHash,
-      items,
-      queuedItems,
-      gateReasons: [...gate.reasons],
-      interrupted: false,
-      imDelivered: false,
-      queuedDigestCount: digestsTable.size,
-      budgetRemaining: gate.budgetRemaining,
-      inQuietHours: gate.inQuietHours,
-      checkedAt: nowMs,
-      gate,
+      return {
+        action: 'digest',
+        reason: gate.reasons[0] ?? 'routed_to_digest',
+        snapshotHash,
+        items,
+        queuedItems,
+        gateReasons: [...gate.reasons],
+        interrupted: false,
+        imDelivered: false,
+        queuedDigestCount: digestsTable.size,
+        budgetRemaining: gate.budgetRemaining,
+        inQuietHours: gate.inQuietHours,
+        checkedAt: nowMs,
+        gate,
+      }
+    } finally {
+      syncTimer()
     }
   }
 
@@ -441,7 +506,7 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
     }
   }
 
-  const service: BunnyHeartbeatService = {
+  service = {
     runCheck(options?: RunHeartbeatCheckOptions): Promise<HeartbeatCheckResult> {
       return serializeOp(() => runCheckInternal(options))
     },
@@ -452,8 +517,10 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
     },
     registerCheck,
     isTimerActive(): boolean {
+      syncTimer()
       return timer !== undefined
     },
+    syncTimer,
     getConfig,
   }
 
@@ -502,25 +569,72 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
     runtimeCtx.effect(() => () => disposeHandle(settingsFork), 'bunny-heartbeat:settings')
   }
 
-  // Optional background `.unref()`'d periodic check timer (disabled when intervalMs === 0).
-  const initialIntervalMs = getConfig().intervalMs
-  if (initialIntervalMs > 0) {
-    timer = setInterval(() => {
-      if (disposed || closed || tickInFlight) return
-      if (!getConfig().enabled) return
-      tickInFlight = true
-      void service.runCheck()
-        .catch((error) => {
-          runtimeCtx.logger?.warn('bunny-heartbeat: background check failed: %s', String(error))
-        })
-        .finally(() => {
-          tickInFlight = false
-        })
-    }, initialIntervalMs)
-    if (typeof timer.unref === 'function') {
-      timer.unref()
+  // Subscribe to live volatile config updates (`internal/update`, `loader/volatile-update`, and reactive handles).
+  const CONFIG_KEYS = Object.keys(DEFAULT_CONFIG)
+  const isHeartbeatConfigPayload = (value: unknown): value is ConfigInput => {
+    if (value === null || typeof value !== 'object') return false
+    const record = value as Record<string, unknown>
+    if (typeof record.get === 'function') return true
+    return CONFIG_KEYS.some(key => key in record)
+  }
+
+  const configWatchDisposers: Array<() => void> = []
+  if (typeof runtimeCtx.on === 'function') {
+    const offInternalUpdate = runtimeCtx.on('internal/update', (updatedConfig?: unknown) => {
+      if (isHeartbeatConfigPayload(updatedConfig)) {
+        currentConfig = updatedConfig
+      }
+      syncTimer()
+    })
+    if (typeof offInternalUpdate === 'function') {
+      configWatchDisposers.push(offInternalUpdate)
+    }
+    const offVolatileUpdate = runtimeCtx.on('loader/volatile-update', () => {
+      syncTimer()
+    })
+    if (typeof offVolatileUpdate === 'function') {
+      configWatchDisposers.push(offVolatileUpdate)
     }
   }
+
+  const subscribeIfReactive = (candidate: unknown): void => {
+    if (candidate === null || typeof candidate !== 'object') return
+    const sub = (candidate as { subscribe?: unknown }).subscribe
+    if (typeof sub !== 'function') return
+    try {
+      const handle = sub.call(candidate, () => {
+        syncTimer()
+      })
+      if (typeof handle === 'function') {
+        configWatchDisposers.push(handle as () => void)
+      } else if (handle && typeof (handle as { unsubscribe?: unknown }).unsubscribe === 'function') {
+        configWatchDisposers.push(() => (handle as { unsubscribe(): void }).unsubscribe())
+      } else if (handle && typeof (handle as { dispose?: unknown }).dispose === 'function') {
+        configWatchDisposers.push(() => (handle as { dispose(): void }).dispose())
+      }
+    } catch {
+      // Ignore non-standard subscribe signatures
+    }
+  }
+
+  subscribeIfReactive(config)
+  if (config !== null && typeof config === 'object') {
+    const record = config as Record<string, unknown>
+    subscribeIfReactive(record.intervalMs)
+    subscribeIfReactive(record.enabled)
+  }
+
+  if (configWatchDisposers.length > 0) {
+    runtimeCtx.effect(() => () => {
+      while (configWatchDisposers.length > 0) {
+        const off = configWatchDisposers.pop()
+        off?.()
+      }
+    }, 'bunny-heartbeat:config-watchers')
+  }
+
+  // Start optional background `.unref()`'d periodic check timer when enabled and intervalMs > 0.
+  syncTimer()
 }
 
 export { ConfigSchema, DEFAULT_CONFIG, readConfig, type RawConfig } from './config.js'

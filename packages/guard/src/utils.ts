@@ -49,6 +49,26 @@ export function sha256Hex(input: string | Uint8Array): string {
   return createHash('sha256').update(input).digest('hex')
 }
 
+/** Real DSH `storage-json` path-safe key pattern for `layout: 'per-record'` tables. */
+export const SAFE_PER_RECORD_STORAGE_KEY_RE = /^[a-zA-Z0-9_-]+$/
+
+/**
+ * Deterministic path-safe `per-record` storage key for an outbound receipt logical `opKey`.
+ * Always matches `/^[a-zA-Z0-9_-]+$/` (`rcpt_` + 28 hex chars).
+ */
+export function toReceiptStorageKey(opKey: string): string {
+  return `rcpt_${sha256Hex(opKey).slice(0, 28)}`
+}
+
+/**
+ * Deterministic path-safe `per-record` storage key for an MCP tool name
+ * (supporting dots in server/tool names such as `mcp__github.com__v1.create_issue`).
+ * Always matches `/^[a-zA-Z0-9_-]+$/` (`mcpfp_` + 28 hex chars).
+ */
+export function toMcpStorageKey(toolName: string): string {
+  return `mcpfp_${sha256Hex(toolName).slice(0, 28)}`
+}
+
 /**
  * Compute deterministic SHA-256 fingerprints over a tool definition's
  * `description`, `parameters`, and `output.schema` (or `outputSchema`).

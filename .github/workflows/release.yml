@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  release:
+    name: Build, Verify, Pack & Publish GitHub Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout dsh-bunny
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages
+        run: pnpm -r build
+
+      - name: Type-check packages
+        run: pnpm -r check
+
+      - name: Run unit and integration tests
+        run: pnpm -r test
+
+      - name: Run benchmark eval suite
+        run: pnpm eval
+
+      - name: Verify npm pack integrity
+        run: pnpm run verify:pack
+
+      - name: Pack all 7 publishable @dsh-bunny/* packages and generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+          PACKAGES=(
+            "@dsh-bunny/state"
+            "@dsh-bunny/guard"
+            "@dsh-bunny/steward"
+            "@dsh-bunny/verifier"
+            "@dsh-bunny/hive"
+            "@dsh-bunny/heartbeat"
+            "@dsh-bunny/bundle"
+          )
+          for pkg in "${PACKAGES[@]}"; do
+            pnpm --filter "${pkg}" pack --pack-destination release-assets
+          done
+          tgz_count="$(ls -1 release-assets/*.tgz | wc -l | tr -d ' ')"
+          if [ "${tgz_count}" -ne 7 ]; then
+            echo "Expected 7 packed tarballs in release-assets/, found ${tgz_count}" >&2
+            exit 1
+          fi
+          (
+            cd release-assets
+            sha256sum *.tgz > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          ls -lh release-assets
+
+      - name: Upload packed release assets as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-bunny-release-assets
+          path: |
+            release-assets/*.tgz
+            release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release on v* tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/*.tgz release-assets/SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" release-assets/*.tgz release-assets/SHA256SUMS.txt \
+              --title "${TAG}" \
+              --generate-notes
+          fi

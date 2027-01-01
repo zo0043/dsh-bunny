@@ -396,6 +396,7 @@ export interface FormatPersonalMemoryOptions {
   readonly cwd?: string
   readonly scope?: string
   readonly projectScopes?: readonly string[]
+  readonly goalQuery?: string
   readonly maxChars?: number
   readonly maxFacts?: number
   readonly maxProcedures?: number

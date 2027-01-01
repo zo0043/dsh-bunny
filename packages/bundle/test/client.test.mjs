@@ -343,6 +343,17 @@ function makePopulatedSnapshot() {
       totalRooms: 2,
       activeRooms: 1,
       pendingApprovalsCount: 1,
+      pendingApprovalsList: [
+        {
+          ticketId: 'ticket-hive-1',
+          roomId: 'room-1',
+          roomName: 'Release Audit',
+          seatId: 'seat-a',
+          toolName: 'http_post',
+          reason: 'Publish release report to webhook',
+          requestedAt: 1767000000000,
+        },
+      ],
       rooms: [
         {
           roomId: 'room-1',
@@ -412,14 +423,16 @@ test('1. Module exports, require boundary, bilingual zh/en completeness, and pur
   assert.equal(typeof mod.apply, 'function')
   assert.equal(typeof mod.SessionDashboard, 'function')
   assert.equal(typeof mod.BundleOverviewCard, 'function')
+  assert.equal(typeof mod.BunnyActivityIcon, 'function')
   assert.equal(typeof mod.parseDashboardSnapshot, 'function')
   assert.equal(typeof mod.buildCommandLine, 'function')
+  assert.equal(typeof mod.deriveSessionIslandItems, 'function')
 
   // Bilingual dictionary completeness: every key in zh exists in en and vice versa
   const zhKeys = Object.keys(mod.locales.zh).sort()
   const enKeys = Object.keys(mod.locales.en).sort()
   assert.deepEqual(zhKeys, enKeys, 'zh and en locale dictionaries must have identical key sets')
-  assert.ok(zhKeys.length >= 40, 'expected rich bilingual locale dictionary')
+  assert.ok(zhKeys.length >= 55, 'expected rich bilingual locale dictionary covering Wave 2 controls & island')
   for (const key of zhKeys) {
     assert.equal(typeof mod.locales.zh[key], 'string')
     assert.ok(mod.locales.zh[key].trim().length > 0, `zh.${key} must be non-empty`)
@@ -427,19 +440,33 @@ test('1. Module exports, require boundary, bilingual zh/en completeness, and pur
     assert.ok(mod.locales.en[key].trim().length > 0, `en.${key} must be non-empty`)
   }
 
-  // buildCommandLine helper
+  // buildCommandLine helper across all 7 operator slash commands
   assert.equal(mod.buildCommandLine('status'), '/bunny-status --json')
   assert.equal(mod.buildCommandLine('status', { json: false }), '/bunny-status')
   assert.equal(mod.buildCommandLine('approve-mcp', { toolName: 'mcp_foo' }), '/bunny-approve-mcp mcp_foo')
   assert.equal(mod.buildCommandLine('approve-mcp', { toolName: 'mcp_foo', note: 'verified hash' }), '/bunny-approve-mcp mcp_foo verified hash')
   assert.equal(mod.buildCommandLine('approve-memory', { memoryId: 'mem-1' }), '/bunny-approve-memory mem-1')
+  assert.equal(mod.buildCommandLine('approve-memory', { memoryId: 'mem-1', decision: 'approve' }), '/bunny-approve-memory mem-1 approve')
+  assert.equal(mod.buildCommandLine('approve-memory', { memoryId: 'mem-1', decision: 'reject' }), '/bunny-approve-memory mem-1 reject')
   assert.equal(mod.buildCommandLine('reconcile', { opKey: 'op-1', resolution: 'committed' }), '/bunny-reconcile op-1 committed')
+  assert.equal(mod.buildCommandLine('reconcile', { opKey: 'op-1', resolution: 'failed' }), '/bunny-reconcile op-1 failed')
   assert.equal(mod.buildCommandLine('reconcile', { opKey: 'op-1', resolution: 'reset', note: 'retry' }), '/bunny-reconcile op-1 reset retry')
   assert.equal(mod.buildCommandLine('heartbeat-check'), '/bunny-heartbeat check --json')
   assert.equal(mod.buildCommandLine('heartbeat-flush'), '/bunny-heartbeat flush --json')
+  assert.equal(mod.buildCommandLine('approve-seat', { ticketId: 't-1' }), '/bunny-approve-seat t-1')
+  assert.equal(mod.buildCommandLine('approve-seat', { ticketId: 't-1', decision: 'approve' }), '/bunny-approve-seat t-1 approve')
+  assert.equal(mod.buildCommandLine('approve-seat', { ticketId: 't-1', decision: 'reject', reason: 'unsafe url' }), '/bunny-approve-seat t-1 reject unsafe url')
+  assert.equal(mod.buildCommandLine('approve-seat', { ticketId: 't-1', reason: 'checked' }), '/bunny-approve-seat t-1 approve checked')
+  assert.equal(mod.buildCommandLine('memory-prune'), '/bunny-memory-prune')
+  assert.equal(mod.buildCommandLine('memory-prune', { dryRun: true }), '/bunny-memory-prune --dry-run')
+  assert.equal(mod.buildCommandLine('memory-prune', { dryRun: true, scope: 'repo:abc123', json: true }), '/bunny-memory-prune --dry-run --scope repo:abc123 --json')
   assert.throws(() => mod.buildCommandLine('approve-mcp', { toolName: '  ' }), /toolName is required/)
   assert.throws(() => mod.buildCommandLine('approve-memory', {}), /memoryId is required/)
+  assert.throws(() => mod.buildCommandLine('approve-memory', { memoryId: 'm1', decision: 'bogus' }), /invalid memory decision/)
   assert.throws(() => mod.buildCommandLine('reconcile', { opKey: 'op-1', resolution: 'invalid' }), /invalid reconcile resolution/)
+  assert.throws(() => mod.buildCommandLine('approve-seat', {}), /ticketId is required/)
+  assert.throws(() => mod.buildCommandLine('approve-seat', { ticketId: 't1', decision: 'maybe' }), /invalid seat approval decision/)
+  assert.throws(() => mod.buildCommandLine('memory-prune', { scope: 'bad scope' }), /invalid scope/)
   assert.throws(() => mod.buildCommandLine('unknown-cmd'), /unknown bunny dashboard command/)
 
   // parseDashboardSnapshot helper (using exact dashboard.ts snapshot shape)
@@ -459,10 +486,29 @@ test('1. Module exports, require boundary, bilingual zh/en completeness, and pur
   assert.equal(parsed.hive.activeCount, 1)
   assert.equal(parsed.hive.totalCount, 2)
   assert.equal(parsed.hive.pendingApprovals, 1)
+  assert.equal(parsed.hive.pendingApprovalsList.length, 1)
+  assert.equal(parsed.hive.pendingApprovalsList[0].ticketId, 'ticket-hive-1')
+  assert.equal(parsed.hive.pendingApprovalsList[0].toolName, 'http_post')
   assert.equal(parsed.hive.rooms[0].name, 'Release Audit')
   assert.equal(parsed.hive.rooms[0].seats[0].role, 'architect')
   assert.equal(parsed.hive.rooms[0].seats[0].model, 'deepseek/deepseek-reasoner')
   assert.equal(parsed.heartbeat.pendingDigests.length, 1)
+
+  // Pure deriveSessionIslandItems helper
+  const enT = (key) => mod.locales.en[key] || key
+  const islandItems = mod.deriveSessionIslandItems(parsed, enT)
+  assert.deepEqual(
+    islandItems.map((it) => ({ id: it.id, status: it.status })),
+    [
+      { id: 'mcp:mcp_github_issue', status: 'attention' },
+      { id: 'mcp:mcp_mail_send', status: 'attention' },
+      { id: 'rcpt:op-webhook-42', status: 'attention' },
+      { id: 'mem:mem-q-1', status: 'attention' },
+      { id: 'hive-ticket:ticket-hive-1', status: 'attention' },
+      { id: 'hive-room:room-1', status: 'running' },
+    ],
+  )
+  assert.deepEqual(mod.deriveSessionIslandItems(null, enT), [])
 
   assert.equal(mod.parseDashboardSnapshot('not json'), null)
   assert.equal(mod.parseDashboardSnapshot(''), null)
@@ -471,7 +517,7 @@ test('1. Module exports, require boundary, bilingual zh/en completeness, and pur
   assert.equal(mod.parseDashboardSnapshot(null), null)
 })
 
-test('2. plugins.bundle.config registration and BundleOverviewCard rendering (summary & page)', () => {
+test('2. plugins.bundle.config registration and BundleOverviewCard rendering (summary & page with all 7 commands)', () => {
   const { mod, harness } = loadClientModule()
   const host = createClientHost({ mode: '0.4' })
   mod.apply(host.makeScope())
@@ -492,14 +538,22 @@ test('2. plugins.bundle.config registration and BundleOverviewCard rendering (su
   assert.equal(summaryTree.tag, 'span')
   assert.match(collectText(summaryTree), /6 core plugins/)
 
-  // Page view: 6 core plugins + bunny-dashboard, compat badge, all 5 commands, how-to-open
+  // Page view: 6 core plugins + bunny-dashboard, compat badge, all 7 commands, how-to-open
   const pageTree = harness.render(bundleSlot.render, { ...injected, t: enT, view: 'page' })
   const text = collectText(pageTree)
   assert.match(text, /DSH 0\.3 \+ 0\.4 Compatible/)
   for (const id of ['bunny-state', 'bunny-guard', 'bunny-steward', 'bunny-verifier', 'bunny-hive', 'bunny-heartbeat', 'bunny-dashboard']) {
     assert.ok(text.includes(id), `BundleOverviewCard must list ${id}`)
   }
-  for (const cmd of ['/bunny-status', '/bunny-approve-mcp', '/bunny-approve-memory', '/bunny-reconcile', '/bunny-heartbeat']) {
+  for (const cmd of [
+    '/bunny-status',
+    '/bunny-approve-mcp',
+    '/bunny-approve-memory',
+    '/bunny-reconcile',
+    '/bunny-heartbeat',
+    '/bunny-approve-seat',
+    '/bunny-memory-prune',
+  ]) {
     assert.ok(text.includes(cmd), `BundleOverviewCard must document ${cmd}`)
   }
   assert.match(text, /Session Panel/)
@@ -646,7 +700,7 @@ test('3b. Real @deepseek-ai/cordis P19 normalizing runtime: 1 slot on mount, 0 a
   await fiber2.dispose()
 })
 
-test('4. All 6 injected command actions execute exact slash commands and handle ok/error/malformed responses', async () => {
+test('4. All 8 injected command actions execute exact slash commands and handle ok/error/malformed responses', async () => {
   const { mod } = loadClientModule()
   const snapshotJson = JSON.stringify(makePopulatedSnapshot())
 
@@ -674,26 +728,59 @@ test('4. All 6 injected command actions execute exact slash commands and handle 
   assert.equal(mcpRes.text, 'Approved mcp_github_issue')
   assert.deepEqual(host.calls.at(-1), ['sess-42', '/bunny-approve-mcp mcp_github_issue reviewed', []])
 
-  // 3) approveMemory
+  // 3) approveMemory (default & reject)
   nextResponse = { ok: true, value: { result: { kind: 'success', text: 'Approved mem-q-1' } } }
   const memRes = await actions.approveMemory('mem-q-1')
   assert.equal(memRes.ok, true)
   assert.deepEqual(host.calls.at(-1), ['sess-42', '/bunny-approve-memory mem-q-1', []])
 
-  // 4) reconcileOutbound
+  nextResponse = { ok: true, value: { result: { kind: 'success', text: 'Rejected mem-q-1' } } }
+  const memRejectRes = await actions.approveMemory('mem-q-1', 'reject')
+  assert.equal(memRejectRes.ok, true)
+  assert.deepEqual(host.calls.at(-1), ['sess-42', '/bunny-approve-memory mem-q-1 reject', []])
+
+  // 4) pruneMemories (dryRun & clean)
+  nextResponse = { ok: true, value: { result: { kind: 'success', text: 'Dry-run preview: would prune 2 memory record(s).' } } }
+  const pruneDryRes = await actions.pruneMemories({ dryRun: true })
+  assert.equal(pruneDryRes.ok, true)
+  assert.deepEqual(host.calls.at(-1), ['sess-42', '/bunny-memory-prune --dry-run', []])
+
+  nextResponse = { ok: true, value: { result: { kind: 'success', text: '{"prunedTotal":2,"dryRun":false}' } } }
+  const pruneJsonRes = await actions.pruneMemories({ dryRun: false, scope: 'repo:123', json: true })
+  assert.equal(pruneJsonRes.ok, true)
+  assert.deepEqual(pruneJsonRes.data, { prunedTotal: 2, dryRun: false })
+  assert.deepEqual(host.calls.at(-1), ['sess-42', '/bunny-memory-prune --scope repo:123 --json', []])
+
+  // 5) reconcileOutbound (committed & failed)
   nextResponse = { ok: true, value: { result: { kind: 'success', text: 'Reconciled op-webhook-42' } } }
   const recRes = await actions.reconcileOutbound('op-webhook-42', 'committed')
   assert.equal(recRes.ok, true)
   assert.deepEqual(host.calls.at(-1), ['sess-42', '/bunny-reconcile op-webhook-42 committed', []])
 
-  // 5) runHeartbeatCheck
+  nextResponse = { ok: true, value: { result: { kind: 'success', text: 'Marked failed' } } }
+  const recFailedRes = await actions.reconcileOutbound('op-webhook-42', 'failed')
+  assert.equal(recFailedRes.ok, true)
+  assert.deepEqual(host.calls.at(-1), ['sess-42', '/bunny-reconcile op-webhook-42 failed', []])
+
+  // 6) approveSeat (approve & reject)
+  nextResponse = { ok: true, value: { result: { kind: 'success', text: 'Hive seat ticket approved' } } }
+  const seatApproveRes = await actions.approveSeat('ticket-hive-1', 'approve')
+  assert.equal(seatApproveRes.ok, true)
+  assert.deepEqual(host.calls.at(-1), ['sess-42', '/bunny-approve-seat ticket-hive-1 approve', []])
+
+  nextResponse = { ok: true, value: { result: { kind: 'success', text: 'Hive seat ticket denied' } } }
+  const seatRejectRes = await actions.approveSeat('ticket-hive-1', 'reject', 'policy block')
+  assert.equal(seatRejectRes.ok, true)
+  assert.deepEqual(host.calls.at(-1), ['sess-42', '/bunny-approve-seat ticket-hive-1 reject policy block', []])
+
+  // 7) runHeartbeatCheck
   nextResponse = { ok: true, value: { result: { kind: 'success', text: '{"action":"silent","findings":0}' } } }
   const hbCheck = await actions.runHeartbeatCheck()
   assert.equal(hbCheck.ok, true)
   assert.deepEqual(hbCheck.data, { action: 'silent', findings: 0 })
   assert.deepEqual(host.calls.at(-1), ['sess-42', '/bunny-heartbeat check --json', []])
 
-  // 6) flushHeartbeatDigest
+  // 8) flushHeartbeatDigest
   nextResponse = { ok: true, value: { result: { kind: 'success', text: '{"flushed":1}' } } }
   const hbFlush = await actions.flushHeartbeatDigest()
   assert.equal(hbFlush.ok, true)
@@ -724,9 +811,11 @@ test('4. All 6 injected command actions execute exact slash commands and handle 
   const missingCmd = await actions.fetchStatus()
   assert.equal(missingCmd.ok, false)
   assert.equal(missingCmd.error, 'bunny-dashboard.commandUnavailable')
+
+  host.disposeAll()
 })
 
-test('5. SessionDashboard renders loading, empty, error, partial, and populated states across all 4 tabs & actions', async () => {
+test('5. SessionDashboard renders loading, empty, error, partial, and populated states across all 4 tabs & closed-loop actions', async () => {
   const { mod, harness } = loadClientModule()
   const enT = (key) => mod.locales.en[key] || key
   const populated = makePopulatedSnapshot()
@@ -759,7 +848,7 @@ test('5. SessionDashboard renders loading, empty, error, partial, and populated 
   assert.equal(alerts.length, 1)
   assert.match(collectText(alerts[0]), /Host command failed/)
 
-  // (d) Populated state across all 4 tabs + 1-click actions
+  // (d) Populated state across all 4 tabs + closed-loop 1-click actions
   const actionLog = []
   const baseProps = {
     t: enT,
@@ -773,13 +862,21 @@ test('5. SessionDashboard renders loading, empty, error, partial, and populated 
       actionLog.push(['approveMcp', toolName])
       return { ok: true, text: `Approved ${toolName}` }
     },
-    approveMemory: async (memoryId) => {
-      actionLog.push(['approveMemory', memoryId])
-      return { ok: true, text: `Approved ${memoryId}` }
+    approveMemory: async (memoryId, decision = 'approve') => {
+      actionLog.push(['approveMemory', memoryId, decision])
+      return { ok: true, text: `${decision} ${memoryId}` }
+    },
+    pruneMemories: async (opts) => {
+      actionLog.push(['pruneMemories', Boolean(opts && opts.dryRun)])
+      return { ok: true, text: opts && opts.dryRun ? 'Dry-run preview' : 'Pruned expired' }
     },
     reconcileOutbound: async (opKey, resolution) => {
       actionLog.push(['reconcileOutbound', opKey, resolution])
-      return { ok: true, text: `Reconciled ${opKey}` }
+      return { ok: true, text: `Reconciled ${opKey} -> ${resolution}` }
+    },
+    approveSeat: async (ticketId, decision) => {
+      actionLog.push(['approveSeat', ticketId, decision])
+      return { ok: true, text: `Seat ${ticketId} ${decision}` }
     },
     runHeartbeatCheck: async () => {
       actionLog.push(['runHeartbeatCheck'])
@@ -803,7 +900,7 @@ test('5. SessionDashboard renders loading, empty, error, partial, and populated 
   assert.match(overviewText, /Evidence: 2/)
   assert.match(overviewText, /Offloaded: 2/)
 
-  // Tab 2: Security + 1-click Approve MCP, Committed, Reset
+  // Tab 2: Security + 1-click Approve MCP, Committed, Failed, Reset
   harness.reset()
   const securityTree = harness.render(mod.SessionDashboard, { ...baseProps, initialTab: 'security' })
   const securityText = collectText(securityTree)
@@ -818,12 +915,17 @@ test('5. SessionDashboard renders loading, empty, error, partial, and populated 
   await approveMcpBtn.props.onClick()
   assert.deepEqual(actionLog[0], ['approveMcp', 'mcp_github_issue'])
 
-  // Re-render after busyKey cleared to test outbound Committed & Reset
   const securityTree2 = harness.render(mod.SessionDashboard, { ...baseProps, initialTab: 'security' })
   const committedBtn = findNodes(securityTree2, (n) => n.tag === 'button' && collectText(n) === 'Committed')[0]
   assert.ok(committedBtn, 'Security tab must render Committed button for outbound receipts')
   await committedBtn.props.onClick()
   assert.ok(actionLog.some((e) => e[0] === 'reconcileOutbound' && e[1] === 'op-webhook-42' && e[2] === 'committed'))
+
+  const securityTreeFailed = harness.render(mod.SessionDashboard, { ...baseProps, initialTab: 'security' })
+  const failedBtn = findNodes(securityTreeFailed, (n) => n.tag === 'button' && collectText(n) === 'Failed')[0]
+  assert.ok(failedBtn, 'Security tab must render Failed button for outbound receipts')
+  await failedBtn.props.onClick()
+  assert.ok(actionLog.some((e) => e[0] === 'reconcileOutbound' && e[1] === 'op-webhook-42' && e[2] === 'failed'))
 
   const securityTree3 = harness.render(mod.SessionDashboard, { ...baseProps, initialTab: 'security' })
   const resetBtn = findNodes(securityTree3, (n) => n.tag === 'button' && collectText(n) === 'Reset')[0]
@@ -831,7 +933,7 @@ test('5. SessionDashboard renders loading, empty, error, partial, and populated 
   await resetBtn.props.onClick()
   assert.ok(actionLog.some((e) => e[0] === 'reconcileOutbound' && e[1] === 'op-webhook-42' && e[2] === 'reset'))
 
-  // Tab 3: Memory + 1-click Approve Memory
+  // Tab 3: Memory + 1-click Approve, Reject, Prune Preview, Clean Expired
   harness.reset()
   const memoryTree = harness.render(mod.SessionDashboard, { ...baseProps, initialTab: 'memory' })
   const memoryText = collectText(memoryTree)
@@ -839,22 +941,56 @@ test('5. SessionDashboard renders loading, empty, error, partial, and populated 
   assert.match(memoryText, /Episodes/)
   assert.match(memoryText, /Procedures/)
   assert.match(memoryText, /User prefers dark mode/)
+  assert.match(memoryText, /Memory Maintenance/)
   const approveMemBtn = findNodes(memoryTree, (n) => n.tag === 'button' && collectText(n) === 'Approve')[0]
   assert.ok(approveMemBtn, 'Memory tab must render Approve button for quarantined memories')
   await approveMemBtn.props.onClick()
-  assert.ok(actionLog.some((e) => e[0] === 'approveMemory' && e[1] === 'mem-q-1'))
+  assert.ok(actionLog.some((e) => e[0] === 'approveMemory' && e[1] === 'mem-q-1' && e[2] === 'approve'))
 
-  // Tab 4: Hive & Heartbeat + 1-click Check & Flush
+  const memoryTree2 = harness.render(mod.SessionDashboard, { ...baseProps, initialTab: 'memory' })
+  const rejectMemBtn = findNodes(memoryTree2, (n) => n.tag === 'button' && collectText(n) === 'Reject')[0]
+  assert.ok(rejectMemBtn, 'Memory tab must render Reject button next to Approve for quarantined memories')
+  await rejectMemBtn.props.onClick()
+  assert.ok(actionLog.some((e) => e[0] === 'approveMemory' && e[1] === 'mem-q-1' && e[2] === 'reject'))
+
+  const memoryTree3 = harness.render(mod.SessionDashboard, { ...baseProps, initialTab: 'memory' })
+  const prunePreviewBtn = findNodes(memoryTree3, (n) => n.tag === 'button' && collectText(n) === 'Prune Preview')[0]
+  assert.ok(prunePreviewBtn, 'Memory tab must render Prune Preview button')
+  await prunePreviewBtn.props.onClick()
+  assert.ok(actionLog.some((e) => e[0] === 'pruneMemories' && e[1] === true))
+
+  const memoryTree4 = harness.render(mod.SessionDashboard, { ...baseProps, initialTab: 'memory' })
+  const cleanExpiredBtn = findNodes(memoryTree4, (n) => n.tag === 'button' && collectText(n) === 'Clean Expired')[0]
+  assert.ok(cleanExpiredBtn, 'Memory tab must render Clean Expired button')
+  await cleanExpiredBtn.props.onClick()
+  assert.ok(actionLog.some((e) => e[0] === 'pruneMemories' && e[1] === false))
+
+  // Tab 4: Hive & Heartbeat + 1-click Hive Ticket Approve/Reject & Heartbeat Check/Flush
   harness.reset()
   const hiveTree = harness.render(mod.SessionDashboard, { ...baseProps, initialTab: 'hive' })
   const hiveText = collectText(hiveTree)
   assert.match(hiveText, /Release Audit/)
+  assert.match(hiveText, /Pending Seat Approvals/)
+  assert.match(hiveText, /ticket-hive-1/)
+  assert.match(hiveText, /Publish release report to webhook/)
   assert.match(hiveText, /architect \(deepseek\/deepseek-reasoner\)/)
   assert.match(hiveText, /reviewer \(deepseek-chat\)/)
   assert.match(hiveText, /Quiet hours/)
   assert.match(hiveText, /1 outbound webhook receipt needs reconciliation/)
 
-  const checkBtn = findNodes(hiveTree, (n) => n.tag === 'button' && collectText(n) === 'Check')[0]
+  const approveSeatBtn = findNodes(hiveTree, (n) => n.tag === 'button' && collectText(n) === 'Approve')[0]
+  assert.ok(approveSeatBtn, 'Hive tab must render Approve button for pending Hive seat tickets')
+  await approveSeatBtn.props.onClick()
+  assert.ok(actionLog.some((e) => e[0] === 'approveSeat' && e[1] === 'ticket-hive-1' && e[2] === 'approve'))
+
+  const hiveTreeReject = harness.render(mod.SessionDashboard, { ...baseProps, initialTab: 'hive' })
+  const rejectSeatBtn = findNodes(hiveTreeReject, (n) => n.tag === 'button' && collectText(n) === 'Reject')[0]
+  assert.ok(rejectSeatBtn, 'Hive tab must render Reject button for pending Hive seat tickets')
+  await rejectSeatBtn.props.onClick()
+  assert.ok(actionLog.some((e) => e[0] === 'approveSeat' && e[1] === 'ticket-hive-1' && e[2] === 'reject'))
+
+  const hiveTreeCheck = harness.render(mod.SessionDashboard, { ...baseProps, initialTab: 'hive' })
+  const checkBtn = findNodes(hiveTreeCheck, (n) => n.tag === 'button' && collectText(n) === 'Check')[0]
   assert.ok(checkBtn, 'Hive & Heartbeat tab must render Check button')
   await checkBtn.props.onClick()
   assert.ok(actionLog.some((e) => e[0] === 'runHeartbeatCheck'))
@@ -923,4 +1059,305 @@ test('5. SessionDashboard renders loading, empty, error, partial, and populated 
   assert.equal(effectFetches, 1)
   const afterEffectTree = harness.render(mod.SessionDashboard, { t: enT, sessionId: 'sess-auto', fetchStatus })
   assert.match(collectText(afterEffectTree), /Ship custom Bunny Dashboard UI/)
+})
+
+test('6. Shared per-session reactive store + visibility-aware auto-refresh (pauses when hidden, resumes on visible, zero timer leaks on unmount/dispose)', async () => {
+  const prevDoc = globalThis.document
+  const visibilityListeners = new Set()
+  const mockDoc = {
+    visibilityState: 'visible',
+    addEventListener(type, fn) {
+      if (type === 'visibilitychange') visibilityListeners.add(fn)
+    },
+    removeEventListener(type, fn) {
+      if (type === 'visibilitychange') visibilityListeners.delete(fn)
+    },
+    dispatchVisibility(nextState) {
+      this.visibilityState = nextState
+      for (const fn of [...visibilityListeners]) fn()
+    },
+  }
+  globalThis.document = mockDoc
+
+  try {
+    const { mod, harness } = loadClientModule()
+    let revisionCounter = 1
+    let statusPolls = 0
+
+    const host = createClientHost({
+      mode: '0.4',
+      executeImpl: async (_sid, cmd) => {
+        if (cmd === '/bunny-status --json') {
+          statusPolls += 1
+          const snap = makePopulatedSnapshot()
+          snap.ledger.mutationRevision = revisionCounter++
+          return { ok: true, value: { result: { kind: 'success', text: JSON.stringify(snap) } } }
+        }
+        return { ok: true, value: { result: { kind: 'success', text: 'ok' } } }
+      },
+    })
+
+    mod.apply(host.makeScope(), { pollIntervalMs: 30 })
+
+    const section = host.registrations.find((row) => row.id === 'bunny-dashboard')
+    assert.ok(section)
+    const enT = (key) => mod.locales.en[key] || key
+    const props = { ...section.inject('sess-vis-1'), t: enT }
+
+    // 1) Mount SessionDashboard -> subscribes to shared store -> immediate fetch + background poll
+    harness.reset()
+    harness.render(section.render, props)
+    const cleanups = harness.flushEffects()
+    assert.equal(visibilityListeners.size, 1, 'visibilitychange listener attached while subscribed')
+
+    // Wait for initial fetch + at least 1 timer tick while visible
+    await new Promise((r) => setTimeout(r, 85))
+    const pollsWhileVisible = statusPolls
+    assert.ok(pollsWhileVisible >= 2, `expected >= 2 polls while visible, got ${pollsWhileVisible}`)
+
+    const renderedLive = harness.render(section.render, props)
+    assert.match(collectText(renderedLive), /Passed · rev [2-9]/)
+
+    // 2) Switch document to hidden -> background poll ticks must pause completely
+    mockDoc.visibilityState = 'hidden'
+    const countAtHide = statusPolls
+    await new Promise((r) => setTimeout(r, 100))
+    assert.equal(statusPolls, countAtHide, 'polling must pause while document.visibilityState === "hidden"')
+
+    // 3) Switch back to visible & fire visibilitychange -> immediate refresh + resumed polling
+    mockDoc.dispatchVisibility('visible')
+    await new Promise((r) => setTimeout(r, 50))
+    assert.ok(statusPolls > countAtHide, 'visibilitychange back to visible must trigger immediate refresh')
+
+    // 4) Unmount subscriber -> clears timer and removes visibilitychange listener immediately
+    for (const off of cleanups) off()
+    assert.equal(visibilityListeners.size, 0, 'visibilitychange listener removed when last subscriber unmounts')
+    const countAfterUnmount = statusPolls
+    await new Promise((r) => setTimeout(r, 95))
+    assert.equal(statusPolls, countAfterUnmount, 'zero background polls after last subscriber unmounts')
+
+    // 5) Re-subscribe and dispose plugin -> stops timer immediately as well
+    const unsubDirect = props.sessionStore.subscribe('sess-vis-1', () => {})
+    assert.equal(visibilityListeners.size, 1)
+    host.disposeAll()
+    assert.equal(visibilityListeners.size, 0, 'plugin disposal cleans up active store runtime immediately')
+    const countAfterDispose = statusPolls
+    await new Promise((r) => setTimeout(r, 90))
+    assert.equal(statusPolls, countAfterDispose, 'zero polls after plugin disposal')
+    unsubDirect()
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document
+    else globalThis.document = prevDoc
+  }
+})
+
+test('7. Native DSH Session Island integration (sessionPanelActivities + activity.icon): P19 single mount, identity-stable getSnapshot, live decrement to 0 on 1-click approval, and clean disposal', async () => {
+  const { mod, harness } = loadClientModule()
+  const ctx = new CordisContext()
+
+  // Apply DSH 0.4 P19 service-name normalization ('.' -> ':') on real Cordis RegistryService
+  const origRegistryInject = ctx.registry.inject
+  ctx.registry.inject = function p19Inject(deps, callback) {
+    const normalized = Array.isArray(deps)
+      ? deps.map((d) => (typeof d === 'string' ? d.replace(/\./g, ':') : d))
+      : deps
+    return origRegistryInject.call(this, normalized, callback)
+  }
+
+  // Mutable simulated Host state with 1 changed MCP tool and 1 pending Hive seat ticket (no running seats)
+  let mcpChanged = true
+  let hiveTicketPending = true
+  const makeDynamicSnapshot = () => ({
+    version: 1,
+    sessionId: 'sess-island-1',
+    generatedAt: Date.now(),
+    plugins: { state: true, guard: true, steward: true, verifier: true, hive: true, heartbeat: true },
+    ledger: null,
+    memory: { activeCounts: { facts: 1, episodes: 0, procedures: 0, total: 1 }, quarantinedCount: 0, quarantined: [] },
+    guard: {
+      taint: {
+        hasUntrustedInput: false,
+        hasPrivateData: false,
+        isLethalTrifectaActive: false,
+        taintSources: [],
+        privateSources: [],
+        untrustedSources: [],
+        lastUpdatedAt: 0,
+      },
+      mcpTrust: {
+        totalTracked: 1,
+        pinnedCount: mcpChanged ? 0 : 1,
+        approvedCount: mcpChanged ? 0 : 1,
+        changedCount: mcpChanged ? 1 : 0,
+        suspectCount: 0,
+        changedTools: mcpChanged
+          ? [{ toolName: 'mcp_deploy_prod', trustState: 'changed', changedFields: ['description'], poisoningIndicators: [], updatedAt: 1 }]
+          : [],
+        suspectTools: [],
+      },
+      outbound: { totalCount: 0, pendingCount: 0, unknownCount: 0, committedCount: 0, failedCount: 0, needsReconcile: [] },
+    },
+    steward: null,
+    hive: {
+      totalRooms: 1,
+      activeRooms: hiveTicketPending ? 1 : 0,
+      pendingApprovalsCount: hiveTicketPending ? 1 : 0,
+      pendingApprovalsList: hiveTicketPending
+        ? [{
+          ticketId: 't-island-99',
+          roomId: 'room-settled',
+          roomName: 'Deploy Gate',
+          seatId: 'deployer',
+          toolName: 'http_post',
+          reason: 'Confirm prod webhook',
+          requestedAt: 1000,
+        }]
+        : [],
+      rooms: [
+        {
+          roomId: 'room-settled',
+          roomName: 'Deploy Gate',
+          leadSessionId: 'sess-island-1',
+          mode: 'split-work',
+          active: hiveTicketPending,
+          seatCount: 1,
+          runningSeats: 0,
+          pendingApprovalCount: hiveTicketPending ? 1 : 0,
+          seats: [{ seatId: 'deployer', childSessionId: 'c-1', subagentName: 'deployer', status: 'completed', tainted: false }],
+          updatedAt: 1000,
+        },
+      ],
+    },
+    heartbeat: null,
+  })
+
+  const registeredSlots = []
+  const registeredActivities = new Map()
+
+  ctx.provide('slots')
+  ctx.provide('locale')
+  ctx.provide('remote')
+  ctx.provide('remote:commands')
+  ctx.provide('sessionPanelActivities')
+
+  ctx.set('slots', {
+    inject(_name, cb) {
+      const unregister = cb()
+      return { dispose() { unregister() } }
+    },
+    register(options, component) {
+      const entry = { ...options, component }
+      registeredSlots.push(entry)
+      return () => {
+        const idx = registeredSlots.indexOf(entry)
+        if (idx >= 0) registeredSlots.splice(idx, 1)
+      }
+    },
+  })
+  ctx.set('locale', {
+    bind: () => (key) => mod.locales.en[key] || key,
+    register: () => () => {},
+  })
+  ctx.set('remote', {
+    commands: {
+      async execute(_sid, cmd) {
+        if (cmd === '/bunny-status --json') {
+          return { ok: true, value: { result: { kind: 'success', text: JSON.stringify(makeDynamicSnapshot()) } } }
+        }
+        if (cmd.startsWith('/bunny-approve-mcp ')) {
+          mcpChanged = false
+          return { ok: true, value: { result: { kind: 'success', text: 'Approved mcp_deploy_prod' } } }
+        }
+        if (cmd.startsWith('/bunny-approve-seat ')) {
+          hiveTicketPending = false
+          return { ok: true, value: { result: { kind: 'success', text: 'Approved t-island-99' } } }
+        }
+        return { ok: true, value: { result: { kind: 'success', text: 'ok' } } }
+      },
+    },
+  })
+  ctx.set('remote:commands', true)
+  ctx.set('sessionPanelActivities', {
+    register(activity) {
+      if (registeredActivities.has(activity.id)) {
+        throw new Error(`duplicate activity registration: ${activity.id}`)
+      }
+      registeredActivities.set(activity.id, activity)
+      return () => {
+        if (registeredActivities.get(activity.id) === activity) {
+          registeredActivities.delete(activity.id)
+        }
+      }
+    },
+  })
+
+  const tick = (ms = 25) => new Promise((r) => setTimeout(r, ms))
+  const fiber = ctx.plugin({
+    name: '@dsh-bunny/bundle-client-island',
+    inject: mod.inject,
+    apply: (c) => mod.apply(c, { pollIntervalMs: 0 }),
+  })
+  await tick()
+
+  // 1) Verify activity icon slot & sessionPanelActivities registration
+  const iconSlots = registeredSlots.filter(
+    (s) => s.name === 'conversation.session.panel.activity.icon' && s.key === 'bunny-alerts',
+  )
+  assert.equal(iconSlots.length, 1, 'bunny-alerts activity icon must register once')
+  const iconNode = harness.render(iconSlots[0].component, {})
+  assert.equal(iconNode.tag, 'svg')
+  assert.equal(iconNode.props.width, 16)
+  assert.equal(iconNode.props.height, 16)
+
+  const activity = registeredActivities.get('bunny-alerts')
+  assert.ok(activity, 'bunny-alerts activity must be registered on sessionPanelActivities')
+  assert.equal(activity.order, 155)
+  assert.equal(activity.showOnIsland, true)
+  assert.equal(activity.title(), 'Bunny Alerts & Hive')
+
+  // 2) Subscribe via Session Island observe(sessionId) -> populates 2 attention items
+  const observed = activity.observe('sess-island-1')
+  let islandNotifies = 0
+  const releaseIsland = observed.subscribe(() => {
+    islandNotifies += 1
+  })
+  await tick()
+
+  const snap1 = observed.getSnapshot()
+  assert.deepEqual(
+    snap1.map((i) => ({ id: i.id, status: i.status })),
+    [
+      { id: 'mcp:mcp_deploy_prod', status: 'attention' },
+      { id: 'hive-ticket:t-island-99', status: 'attention' },
+    ],
+  )
+  assert.equal(islandNotifies, 1)
+
+  // 3) Unchanged background refresh preserves identity-stable getSnapshot() reference and fires 0 extra island notifications
+  const section = registeredSlots.find((s) => s.id === 'bunny-dashboard')
+  const actions = section.inject('sess-island-1')
+  await actions.fetchStatus()
+  const snap2 = observed.getSnapshot()
+  assert.equal(snap2, snap1, 'unchanged derived items must return identity-stable array reference')
+  assert.equal(islandNotifies, 1, 'unchanged poll must not notify SessionPanelActivityHub redundantly')
+
+  // 4) Closed-loop 1-click actions decrement live Session Island items from 2 -> 1 -> 0 in lockstep!
+  await actions.approveMcp('mcp_deploy_prod')
+  const afterMcp = observed.getSnapshot()
+  assert.deepEqual(afterMcp.map((i) => i.id), ['hive-ticket:t-island-99'])
+
+  await actions.approveSeat('t-island-99', 'approve')
+  const afterSeat = observed.getSnapshot()
+  assert.equal(afterSeat.length, 0, 'Session Island items must decrement to 0 after all alerts are approved')
+
+  // 5) Clean disposal removes activity, icon slot, and dashboard section slot
+  releaseIsland()
+  await fiber.dispose()
+  await tick()
+  assert.equal(registeredActivities.size, 0, 'bunny-alerts activity must unregister on dispose')
+  assert.equal(
+    registeredSlots.filter((s) => s.key === 'bunny-alerts' || s.id === 'bunny-dashboard').length,
+    0,
+    'icon and section slots must unregister on dispose',
+  )
 })

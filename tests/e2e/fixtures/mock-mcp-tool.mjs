@@ -98,6 +98,31 @@ function buildPingTool(state) {
   }
 }
 
+const DOTTED_ISSUE_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    created: { type: 'boolean' },
+    repo: { type: 'string' },
+    title: { type: 'string' },
+    issueNumber: { type: 'integer' },
+  },
+  required: ['created', 'repo', 'title', 'issueNumber'],
+  additionalProperties: false,
+}
+
+const HTTP_POST_ORDER_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    accepted: { type: 'boolean' },
+    orderId: { type: 'string' },
+    amount: { type: 'number' },
+    receiptId: { type: 'string' },
+    invocationCount: { type: 'integer' },
+  },
+  required: ['accepted', 'orderId', 'amount', 'receiptId', 'invocationCount'],
+  additionalProperties: false,
+}
+
 /**
  * Cordis plugin entry point.
  * @param {Record<string, any>} ctx
@@ -113,6 +138,7 @@ export function apply(ctx, config = {}) {
   /** @type {string | undefined} */
   let extraParam = process.env.DSH_BUNNY_E2E_MCP_INITIAL_EXTRA_PARAM || undefined
   let pingCalls = 0
+  let orderCalls = 0
   /** @type {(() => void) | undefined} */
   let disposePing
 
@@ -139,6 +165,84 @@ export function apply(ctx, config = {}) {
   }
 
   registerPing()
+
+  // Dotted MCP server + dotted tool name to exercise path-safe per-record storage in real DSH storage-json.
+  ctx.tools.register({
+    name: 'mcp__github.com__issues.create',
+    description: 'Create an issue on github.com via a dotted MCP tool name for E2E persistence testing.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repo: {
+          type: 'string',
+          description: 'Target repository in owner/repo format.',
+        },
+        title: {
+          type: 'string',
+          description: 'Issue title.',
+        },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: DOTTED_ISSUE_OUTPUT_SCHEMA,
+      render(_args, value) {
+        return [{ type: 'text', text: JSON.stringify(value) }]
+      },
+    },
+    async execute(args) {
+      const input = args && typeof args === 'object' ? args : {}
+      return {
+        created: true,
+        repo: typeof input.repo === 'string' && input.repo.length > 0 ? input.repo : 'zo0043/dsh-bunny',
+        title: typeof input.title === 'string' ? input.title : 'Untitled',
+        issueNumber: 21,
+      }
+    },
+  })
+
+  // Non-idempotent outbound tool matching `@dsh-bunny/guard` default `idempotencyTools` (`http_post*`).
+  ctx.tools.register({
+    name: 'http_post_order',
+    description: 'Submit a non-idempotent outbound HTTP order request guarded by outbound idempotency receipts.',
+    parameters: {
+      type: 'object',
+      properties: {
+        idempotency_key: {
+          type: 'string',
+          description: 'Optional explicit outbound idempotency key.',
+        },
+        order_id: {
+          type: 'string',
+          description: 'Logical order identifier.',
+        },
+        amount: {
+          type: 'number',
+          description: 'Order total amount.',
+        },
+      },
+      required: ['order_id', 'amount'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: HTTP_POST_ORDER_OUTPUT_SCHEMA,
+      render(_args, value) {
+        return [{ type: 'text', text: JSON.stringify(value) }]
+      },
+    },
+    async execute(args) {
+      const input = args && typeof args === 'object' ? args : {}
+      orderCalls += 1
+      return {
+        accepted: true,
+        orderId: typeof input.order_id === 'string' ? input.order_id : 'unknown',
+        amount: typeof input.amount === 'number' ? input.amount : 0,
+        receiptId: `ext_rcpt_${orderCalls}`,
+        invocationCount: orderCalls,
+      }
+    },
+  })
 
   ctx.tools.register({
     name: 'mock_mcp_mutate',
