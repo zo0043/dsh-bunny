@@ -175,6 +175,7 @@ export interface HeartbeatContextLike {
   readonly tools: ToolsServiceLike
   readonly logger?: LoggerLike
   readonly fiber?: unknown
+  on?(event: string, listener: (...args: any[]) => any, options?: { prepend?: boolean }): () => void
   effect(
     callback: () => void | (() => void | Promise<void>) | Generator<(() => void | Promise<void>) | void, void, unknown>,
     label?: string,
@@ -458,6 +459,9 @@ export interface BunnyHeartbeatService {
 
   /** Return whether the background periodic `.unref()`'d timer is currently active. */
   isTimerActive(): boolean
+
+  /** Synchronize the background periodic `.unref()`'d timer with live `.volatile()` `enabled` and `intervalMs` values. */
+  syncTimer(): void
 
   /** Return the live-resolved configuration snapshot. */
   getConfig(): ResolvedConfig

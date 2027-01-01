@@ -23,6 +23,8 @@ import {
   defineDomain,
   domainTable,
   DomainError,
+  SAFE_PER_RECORD_KEY_RE,
+  assertSafePerRecordKey,
   volatile,
   isVolatileLike,
   snapshot,
@@ -267,6 +269,71 @@ describe('createInMemoryDomainFacility', () => {
     assert.deepEqual(reopened.table('items').get('good'), { title: 'ok', count: 12 })
     assert.deepEqual(reopened.global.get(), { revision: 5 })
     await reopened.close()
+  })
+
+  test('enforces SAFE_PER_RECORD_KEY_RE on per-record layout writes while allowing arbitrary keys on single layout', async () => {
+    assert.equal(SAFE_PER_RECORD_KEY_RE.test('rcpt_0123456789abcdef_AZ-09'), true)
+    assert.equal(SAFE_PER_RECORD_KEY_RE.test('sess:http_post:hash:abc'), false)
+    assert.equal(SAFE_PER_RECORD_KEY_RE.test('mcp__srv__v1.search'), false)
+    assert.equal(SAFE_PER_RECORD_KEY_RE.test('a/b'), false)
+    assert.throws(
+      () => assertSafePerRecordKey('bunny_test_domain', 'a/b'),
+      /unit 'bunny_test_domain': per-record key 'a\/b' is not path-safe \(must match \/\^\[a-zA-Z0-9_-\]\+\$\/\)/,
+    )
+
+    const facility = createInMemoryDomainFacility()
+    const perRecordDomain = await facility.open(spec)
+    const perRecordItems = perRecordDomain.table('items')
+    await perRecordItems.put('valid_key-1', { title: 'safe', count: 1 })
+
+    const unsafeKeys = [
+      'sess:http_post:hash:0123456789abcdef',
+      'mcp__srv__v1.search',
+      'a/b',
+    ]
+    for (const unsafeKey of unsafeKeys) {
+      await assert.rejects(
+        () => perRecordItems.put(unsafeKey, { title: 'bad', count: 1 }),
+        err => err instanceof Error && err.message === `unit 'bunny_test_domain': per-record key '${unsafeKey}' is not path-safe (must match /^[a-zA-Z0-9_-]+$/)`,
+      )
+      await assert.rejects(
+        () => perRecordItems.update(unsafeKey, cur => cur),
+        err => err instanceof Error && err.message === `unit 'bunny_test_domain': per-record key '${unsafeKey}' is not path-safe (must match /^[a-zA-Z0-9_-]+$/)`,
+      )
+      await assert.rejects(
+        () => perRecordItems.delete(unsafeKey),
+        err => err instanceof Error && err.message === `unit 'bunny_test_domain': per-record key '${unsafeKey}' is not path-safe (must match /^[a-zA-Z0-9_-]+$/)`,
+      )
+      await assert.rejects(
+        () => perRecordItems.deleteMany(['valid_key-1', unsafeKey]),
+        err => err instanceof Error && err.message === `unit 'bunny_test_domain': per-record key '${unsafeKey}' is not path-safe (must match /^[a-zA-Z0-9_-]+$/)`,
+      )
+    }
+    // Atomic rejection in deleteMany left valid_key-1 intact
+    assert.deepEqual(perRecordItems.get('valid_key-1'), { title: 'safe', count: 1 })
+    await perRecordDomain.close()
+
+    // 'single' layout (and default layout) still permits arbitrary colon/dot/slash keys
+    const singleSpec = defineDomain({
+      name: 'bunny_single_domain',
+      version: 1,
+      layout: 'single',
+      tables: {
+        items: domainTable(zod.object({ title: zod.string(), count: zod.number() })),
+      },
+    })
+    const singleDomain = await facility.open(singleSpec)
+    const singleItems = singleDomain.table('items')
+    for (const key of unsafeKeys) {
+      await singleItems.put(key, { title: key, count: 1 })
+      assert.equal(singleItems.get(key)?.count, 1)
+      await singleItems.update(key, cur => ({ ...cur, count: 2 }))
+      assert.equal(singleItems.get(key)?.count, 2)
+    }
+    assert.equal(await singleItems.delete(unsafeKeys[0]), true)
+    assert.equal(await singleItems.deleteMany(unsafeKeys.slice(1)), 2)
+    assert.equal(singleItems.size, 0)
+    await singleDomain.close()
   })
 })
 

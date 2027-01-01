@@ -194,6 +194,14 @@ test('cordis.patch.yml mounts all 6 core plugins + bunny-dashboard in dependency
   }
 
   // Validate every entry resolves to its real workspace package and core configs pass Schemastery Config()
+  const expectedVolatileFieldCounts = {
+    '@dsh-bunny/state': 16,
+    '@dsh-bunny/guard': 14,
+    '@dsh-bunny/steward': 8,
+    '@dsh-bunny/verifier': 12,
+    '@dsh-bunny/hive': 6,
+    '@dsh-bunny/heartbeat': 6,
+  }
   const expectedNewFieldsByPlugin = {
     '@dsh-bunny/state': [
       'minPruneSavingsChars',
@@ -207,10 +215,15 @@ test('cordis.patch.yml mounts all 6 core plugins + bunny-dashboard in dependency
       'memoryEmbeddingWeight',
       'memoryConflictStrategy',
     ],
-    '@dsh-bunny/guard': ['requireHumanApprovalForAdminTools', 'reconcileRequiredNeverExpires', 'enforceLethalTrifecta'],
+    '@dsh-bunny/guard': [
+      'requireHumanApprovalForAdminTools',
+      'reconcileRequiredNeverExpires',
+      'enforceLethalTrifecta',
+      'maxRetainedReceipts',
+    ],
     '@dsh-bunny/steward': ['enableSessionAllowlist', 'maxInterruptionsPerHour'],
     '@dsh-bunny/verifier': ['blindToAssistantProse', 'reworkOnSeverity', 'runChecksInParallel'],
-    '@dsh-bunny/hive': ['maxSeatsPerRoom', 'enforceSeatWriteScope'],
+    '@dsh-bunny/hive': ['maxSeatsPerRoom', 'enforceSeatWriteScope', 'maxRetainedRooms'],
     '@dsh-bunny/heartbeat': [
       'enabled',
       'intervalMs',
@@ -235,7 +248,11 @@ test('cordis.patch.yml mounts all 6 core plugins + bunny-dashboard in dependency
 
     // Every live-editable Config field must declare `.volatile()` for DSH volatileForm(Config)
     const schemaDict = mod.Config.dict ?? {}
-    assert.ok(Object.keys(schemaDict).length > 0, `expected non-empty Config.dict for ${entry.name}`)
+    assert.equal(
+      Object.keys(schemaDict).length,
+      expectedVolatileFieldCounts[entry.name],
+      `unexpected volatile Config field count for ${entry.name}`,
+    )
     for (const [fieldName, fieldSchema] of Object.entries(schemaDict)) {
       assert.equal(
         fieldSchema?.meta?.volatile,
@@ -248,7 +265,7 @@ test('cordis.patch.yml mounts all 6 core plugins + bunny-dashboard in dependency
     const parsed = mod.Config(entry.config ?? {})
     assert.ok(parsed && typeof parsed === 'object', `Config() failed for ${entry.name}`)
 
-    // Confirm Phase 1 + Phase 2 + Phase 3 upgraded fields exist on the parsed Config
+    // Confirm Phase 1 + Phase 2 + Phase 3 + Wave 1 upgraded fields exist on the parsed Config
     for (const fieldName of expectedNewFieldsByPlugin[entry.name] ?? []) {
       assert.ok(fieldName in parsed, `expected upgraded field "${fieldName}" on ${entry.name} Config`)
     }

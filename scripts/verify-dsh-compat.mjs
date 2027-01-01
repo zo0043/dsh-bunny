@@ -370,6 +370,11 @@ async function main() {
     `${clientDistPath}: missing window.__ModuleLoader__.load registration for @dsh-bunny/bundle`,
   )
   assert.ok(
+    clientDistSource.includes('sessionPanelActivities')
+      && clientDistSource.includes('conversation.session.panel.activity.icon'),
+    `${clientDistPath}: missing sessionPanelActivities / conversation.session.panel.activity.icon Session Island integration`,
+  )
+  assert.ok(
     !clientDistSource.includes('/home/antigravity'),
     `${clientDistPath}: contains forbidden hardcoded path "/home/antigravity"`,
   )
@@ -381,6 +386,10 @@ async function main() {
   }
 
   // 3. Validate every core plugin's Schemastery Config + upstream volatileForm / plainConfig / isVolatilePath
+  const EXPECTED_VOLATILE_COUNTS = {
+    '@dsh-bunny/guard': 14,
+    '@dsh-bunny/hive': 6,
+  }
   const { volatileForm, plainConfig, isVolatilePath } = loadUpstreamSettingsValidators(dshRoot)
   const volatileSummary = []
   for (const entry of patchEntries) {
@@ -407,6 +416,13 @@ async function main() {
     assert.ok(form, `${spec.pkg}: upstream volatileForm(Config) returned undefined`)
     const volatileFields = Object.keys(form.dict ?? {})
     assert.ok(volatileFields.length > 0, `${spec.pkg}: volatileForm(Config) has 0 live-editable fields`)
+    if (EXPECTED_VOLATILE_COUNTS[spec.pkg] !== undefined) {
+      assert.equal(
+        volatileFields.length,
+        EXPECTED_VOLATILE_COUNTS[spec.pkg],
+        `${spec.pkg}: expected ${EXPECTED_VOLATILE_COUNTS[spec.pkg]} volatile fields, found ${volatileFields.length} (${volatileFields.join(', ')})`,
+      )
+    }
     for (const field of volatileFields) {
       assert.equal(
         isVolatilePath(mod.Config, [field]),
@@ -457,11 +473,27 @@ async function main() {
     domainSummary.push(`${spec.name} [${tableNames.join(', ')}]`)
   }
 
-  // 5. Mount full 7-plugin suite (6 core + bunny-dashboard) & validate EVERY registered tool against upstream DSH validators
+  // 5. Mount full 7-plugin suite (6 core + bunny-dashboard) & validate EVERY registered tool + 7 operator commands
+  const EXPECTED_OPERATOR_COMMANDS = [
+    'bunny-status',
+    'bunny-approve-mcp',
+    'bunny-approve-memory',
+    'bunny-reconcile',
+    'bunny-heartbeat',
+    'bunny-approve-seat',
+    'bunny-memory-prune',
+  ]
   const { assertToolDefinition, assertSupportedJsonSchema, assertObjectJsonSchema } =
     loadUpstreamToolValidators(dshRoot)
   const testUtils = await importBuiltPackage('test-utils')
   const harness = testUtils.createFullMockHarness()
+  const registeredCommands = []
+  harness.ctx.provide('commands', {
+    register(def) {
+      registeredCommands.push(def)
+      return () => {}
+    },
+  })
 
   const validatedTools = []
   try {
@@ -473,6 +505,17 @@ async function main() {
       const { mod } = builtPlugins.get(entry.name)
       const parsedConfig = mod.Config(entry.config ?? {})
       await mod.apply(harness.ctx, parsedConfig)
+    }
+
+    const commandNames = registeredCommands.map(c => c?.name)
+    assert.deepEqual(
+      commandNames,
+      EXPECTED_OPERATOR_COMMANDS,
+      `expected 7 operator slash commands ${JSON.stringify(EXPECTED_OPERATOR_COMMANDS)}, got ${JSON.stringify(commandNames)}`,
+    )
+    for (const cmd of registeredCommands) {
+      assert.equal(cmd.recordInput, false, `operator command "/${cmd.name}" must set recordInput: false`)
+      assert.equal(typeof cmd.handler, 'function', `operator command "/${cmd.name}" missing handler()`)
     }
 
     const registeredTools = harness.tools.getAll()
@@ -516,7 +559,8 @@ async function main() {
   console.log(`  DSH version:       app-boot=${runtimeVersion}${cliVersion ? `, cli=${cliVersion}` : ''}`)
   console.log(`  Compat loader:     ${compatMode} (0 native addons loaded)`)
   console.log(`  Manifests checked: ${PUBLISHABLE_DIRS.length}/7 (checkout + ${COMPAT_PASS_VERSIONS.length} pass / ${COMPAT_REJECT_VERSIONS.length} reject matrix)`)
-  console.log(`  Bundle patch:      ${patchEntries.length}/7 rows (6 core + bunny-dashboard) + dsh.client (platform=web, dist/client.js)`)
+  console.log(`  Bundle patch:      ${patchEntries.length}/7 rows (6 core + bunny-dashboard) + dsh.client (platform=web, dist/client.js + sessionPanelActivities)`)
+  console.log(`  Operator commands: ${registeredCommands.length}/7 — ${registeredCommands.map(c => `/${c.name}`).join(', ')}`)
   console.log(`  Volatile configs:  ${volatileSummary.length}/6 — ${volatileSummary.join(', ')}`)
   console.log(`  Storage domains:   ${domainSummary.length}/6 — ${domainSummary.join('; ')}`)
   console.log(`  Tools validated:   ${validatedTools.length} (all host="independent", upstream assertToolDefinition + JSON Schema subset PASS)`)

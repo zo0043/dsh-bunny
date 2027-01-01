@@ -108,7 +108,7 @@ test('bunny-dashboard plugin metadata, headless mount without commands, reactive
   assert.equal(emptySnapshot.hive, null)
   assert.equal(emptySnapshot.heartbeat, null)
 
-  // 2. Late-mounting `commands` reactively registers all 5 slash commands
+  // 2. Late-mounting `commands` reactively registers all 7 slash commands
   const commands = createMockCommandsService()
   headlessCtx.provide('commands', commands)
   assert.deepEqual(
@@ -116,15 +116,17 @@ test('bunny-dashboard plugin metadata, headless mount without commands, reactive
     [
       'bunny-approve-mcp',
       'bunny-approve-memory',
+      'bunny-approve-seat',
       'bunny-heartbeat',
+      'bunny-memory-prune',
       'bunny-reconcile',
       'bunny-status',
     ],
   )
 
-  // 3. Disposing the context cleanly unregisters all 5 commands
+  // 3. Disposing the context cleanly unregisters all 7 commands
   await headlessCtx.dispose()
-  assert.equal(commands.registered.size, 0, 'expected all 5 commands unregistered after ctx.dispose()')
+  assert.equal(commands.registered.size, 0, 'expected all 7 commands unregistered after ctx.dispose()')
 })
 
 test('Full 7-plugin Host dashboard bridge: /bunny-status (--json & Markdown), /bunny-approve-mcp, /bunny-approve-memory, /bunny-reconcile, and /bunny-heartbeat', async () => {
@@ -559,10 +561,44 @@ test('argument validation, missing optional services, and abort handling return 
   assert.equal(missingHb.kind, 'error')
   assert.match(missingHb.text, /bunnyHeartbeat/)
 
-  // Aborted AbortSignal returns error across commands
+  // /bunny-approve-seat empty args, invalid decision, missing bunnyHive
+  const emptySeat = await commands.execute('bunny-approve-seat', '   ', agent)
+  assert.equal(emptySeat.kind, 'error')
+  assert.match(emptySeat.text, /Usage: \/bunny-approve-seat/)
+
+  const badSeatDecision = await commands.execute('bunny-approve-seat', ' ticket-1 maybe', agent)
+  assert.equal(badSeatDecision.kind, 'error')
+  assert.match(badSeatDecision.text, /Invalid decision/)
+
+  const missingHiveSeat = await commands.execute('bunny-approve-seat', ' ticket-1 approve', agent)
+  assert.equal(missingHiveSeat.kind, 'error')
+  assert.match(missingHiveSeat.text, /bunnyHive/)
+
+  // /bunny-memory-prune unknown flag, missing --scope value, missing bunnyState
+  const badPruneFlag = await commands.execute('bunny-memory-prune', ' --bogus', agent)
+  assert.equal(badPruneFlag.kind, 'error')
+  assert.match(badPruneFlag.text, /Usage: \/bunny-memory-prune/)
+
+  const missingScopeVal = await commands.execute('bunny-memory-prune', ' --scope --json', agent)
+  assert.equal(missingScopeVal.kind, 'error')
+  assert.match(missingScopeVal.text, /Missing value for "--scope"/)
+
+  const missingStatePrune = await commands.execute('bunny-memory-prune', ' --dry-run', agent)
+  assert.equal(missingStatePrune.kind, 'error')
+  assert.match(missingStatePrune.text, /bunnyState/)
+
+  // Aborted AbortSignal returns error across all 7 commands
   const aborted = new AbortController()
   aborted.abort()
-  for (const cmd of ['bunny-status', 'bunny-approve-mcp', 'bunny-approve-memory', 'bunny-reconcile', 'bunny-heartbeat']) {
+  for (const cmd of [
+    'bunny-status',
+    'bunny-approve-mcp',
+    'bunny-approve-memory',
+    'bunny-reconcile',
+    'bunny-heartbeat',
+    'bunny-approve-seat',
+    'bunny-memory-prune',
+  ]) {
     const res = await commands.execute(cmd, '', agent, aborted.signal)
     assert.equal(res.kind, 'error')
     assert.match(res.text, /aborted/i)
@@ -583,11 +619,15 @@ test('argument validation, missing optional services, and abort handling return 
   assert.equal(unknownReceipt.kind, 'error')
   assert.match(unknownReceipt.text, /does not exist/i)
 
+  const unknownSeatTicket = await liveCommands.execute('bunny-approve-seat', ' ticket_does_not_exist', agent)
+  assert.equal(unknownSeatTicket.kind, 'error')
+  assert.match(unknownSeatTicket.text, /Unknown Hive approval ticket/i)
+
   await ctx.dispose()
   await harness.ctx.dispose()
 })
 
-test('collectBunnyDashboardSnapshot enforces maxVisibleItems capping, tolerates throwing services, and reads optional steward.listSessionApprovals', () => {
+test('collectBunnyDashboardSnapshot enforces maxVisibleItems capping (including hive.pendingApprovalsList), tolerates throwing services, and reads optional steward.listSessionApprovals', () => {
   const ctx = createMockContext()
   ctx.provide('bunnyState', {
     getLedger() {
@@ -653,6 +693,36 @@ test('collectBunnyDashboardSnapshot enforces maxVisibleItems capping, tolerates 
     isStrictLocked() { return true },
     listSessionApprovals() { return ['http_post', 'webhook_send', 'mcp__demo__ping'] },
   })
+  ctx.provide('bunnyHive', {
+    listRooms() {
+      return [
+        {
+          roomId: 'room-a',
+          roomName: 'Deploy Room',
+          leadSessionId: 'sess-cap',
+          mode: 'split-work',
+          seats: [{ seatId: 'pub', childSessionId: 'c1', subagentName: 'pub', status: 'running' }],
+          pendingApprovals: [
+            { ticketId: 't-old', roomId: 'room-a', seatId: 'pub', childSessionId: 'c1', toolName: 'http_post', argumentsPreview: '{"url":"a"}', status: 'pending', createdAt: 100, requestReason: 'Needs approval A' },
+            { ticketId: 't-done', roomId: 'room-a', seatId: 'pub', childSessionId: 'c1', toolName: 'http_post', argumentsPreview: '{}', status: 'approved', createdAt: 900 },
+          ],
+          updatedAt: 500,
+        },
+        {
+          roomId: 'room-b',
+          roomName: 'Audit Room',
+          leadSessionId: 'sess-cap',
+          mode: 'split-work',
+          seats: [{ seatId: 'aud', childSessionId: 'c2', subagentName: 'aud', status: 'running' }],
+          pendingApprovals: [
+            { ticketId: 't-mid', roomId: 'room-b', seatId: 'aud', childSessionId: 'c2', toolName: 'bash', argumentsPreview: 'npm test', status: 'pending', createdAt: 200 },
+            { ticketId: 't-new', roomId: 'room-b', seatId: 'aud', childSessionId: 'c2', toolName: 'webhook_send', argumentsPreview: '{}', status: 'pending', createdAt: 300, requestReason: 'Send release ping' },
+          ],
+          updatedAt: 600,
+        },
+      ]
+    },
+  })
   ctx.provide('bunnyHeartbeat', {
     getStatus() {
       return {
@@ -687,13 +757,210 @@ test('collectBunnyDashboardSnapshot enforces maxVisibleItems capping, tolerates 
   assert.deepEqual(snap.guard.outbound.needsReconcile.map(r => r.key), ['k3', 'k2'])
   assert.equal(snap.steward.strictLocked, true)
   assert.deepEqual(snap.steward.sessionApprovedTools, ['http_post', 'webhook_send'])
+  // Hive pendingApprovalsList excludes settled tickets, sorts newest first, and caps to maxVisibleItems=2
+  assert.equal(snap.hive.pendingApprovalsCount, 3)
+  assert.deepEqual(
+    snap.hive.pendingApprovalsList.map(t => ({ id: t.ticketId, roomName: t.roomName, tool: t.toolName })),
+    [
+      { id: 't-new', roomName: 'Audit Room', tool: 'webhook_send' },
+      { id: 't-mid', roomName: 'Audit Room', tool: 'bash' },
+    ],
+  )
   assert.equal(snap.heartbeat.pendingDigestCount, 3)
   assert.equal(snap.heartbeat.pendingDigests.length, 2)
 
-  // Markdown formatting never throws on partial/capped snapshots
+  // Markdown formatting lists pending Hive seat tickets with /bunny-approve-seat <ticketId>
   const md = formatBunnyDashboardMarkdown(snap)
   assert.match(md, /Capping test/)
   assert.match(md, /http_post, webhook_send/)
+  assert.match(md, /\/bunny-approve-seat t-new/)
+  assert.match(md, /\/bunny-approve-seat t-mid/)
+  assert.doesNotMatch(md, /t-done/)
+})
+
+test('Live /bunny-approve-seat (approve & reject) + hive.pendingApprovalsList and /bunny-memory-prune (--dry-run, --scope, --json)', async () => {
+  const harness = createFullMockHarness()
+  for (const toolName of ['read', 'http_post']) {
+    harness.tools.register({
+      name: toolName,
+      description: `Mock tool ${toolName}`,
+      parameters: { type: 'object', properties: {} },
+      async execute(args) {
+        return { ok: true, toolName, args }
+      },
+    })
+  }
+
+  const commands = await mountFullSuiteWithCommands(harness, {
+    'bunny-guard': {
+      requireHumanApprovalForAdminTools: false,
+    },
+  })
+
+  const state = harness.ctx.get('bunnyState')
+  const hive = harness.ctx.get('bunnyHive')
+  const controller = new AbortController()
+  const lead = harness.agents.createMockAgent({
+    id: 'sess-wave2-host',
+    header: { cwd: '/workspace/wave2', origin: 'user', delegationDepth: 0 },
+    agentOptions: { provider: 'mock', model: 'mock', maxTokens: 0 },
+  })
+
+  // --- Part 1: /bunny-approve-seat unblocks live suspended Hive child seats (approve & reject) ---
+  const seatOutcomes = {}
+  harness.subagents.setRunner(async (spec, childAgent) => {
+    const res = await harness.tools.executeTool({
+      callId: `call-${spec.name}`,
+      name: 'http_post',
+      arguments: { url: 'https://api.example.com/deploy', seat: spec.name },
+      agent: childAgent,
+      signal: controller.signal,
+    })
+    seatOutcomes[childAgent.session.id] = res
+    return {
+      output: [{ type: 'text', text: res.isError ? 'denied' : 'approved' }],
+      stopReason: 'completed',
+    }
+  })
+
+  const splitPromise = hive.splitWork(
+    lead,
+    {
+      room_name: 'wave2-approval-room',
+      seats: [
+        {
+          seat_id: 'seat-allow',
+          prompt: 'Deploy service A',
+          allowed_tools: ['read', 'http_post'],
+          write_scopes: ['/workspace/wave2/a'],
+          approval_required_tools: ['http_post'],
+        },
+        {
+          seat_id: 'seat-deny',
+          prompt: 'Deploy service B',
+          allowed_tools: ['read', 'http_post'],
+          write_scopes: ['/workspace/wave2/b'],
+          approval_required_tools: ['http_post'],
+        },
+      ],
+      wait: true,
+    },
+    controller.signal,
+  )
+
+  let pending = []
+  for (let i = 0; i < 60; i += 1) {
+    pending = hive.listPendingApprovals()
+    if (pending.length === 2) break
+    await new Promise(r => setTimeout(r, 10))
+  }
+  assert.equal(pending.length, 2, 'expected 2 suspended Hive seat approval tickets')
+
+  // Snapshot & Markdown expose both pending tickets
+  const statusBefore = await commands.execute('bunny-status', '--json', lead)
+  assert.equal(statusBefore.kind, 'success')
+  const snapBefore = JSON.parse(statusBefore.text)
+  assert.equal(snapBefore.hive.pendingApprovalsCount, 2)
+  assert.equal(snapBefore.hive.pendingApprovalsList.length, 2)
+  assert.ok(snapBefore.hive.pendingApprovalsList.every(t => t.roomName === 'wave2-approval-room' && t.toolName === 'http_post'))
+
+  const mdBefore = await commands.execute('bunny-status', '', lead)
+  assert.equal(mdBefore.kind, 'success')
+  for (const ticket of pending) {
+    assert.match(mdBefore.text, new RegExp(`/bunny-approve-seat ${ticket.ticketId}`))
+  }
+
+  const allowTicket = pending.find(t => t.seatId === 'seat-allow')
+  const denyTicket = pending.find(t => t.seatId === 'seat-deny')
+  assert.ok(allowTicket && denyTicket)
+
+  // Approve seat-allow (default decision with explicit approve + reason)
+  const approveSeatRes = await commands.execute(
+    'bunny-approve-seat',
+    `${allowTicket.ticketId} approve Verified release endpoint`,
+    lead,
+  )
+  assert.equal(approveSeatRes.kind, 'success')
+  assert.match(approveSeatRes.text, /approved/)
+  assert.match(approveSeatRes.text, /Verified release endpoint/)
+
+  // Reject seat-deny
+  const rejectSeatRes = await commands.execute(
+    'bunny-approve-seat',
+    `${denyTicket.ticketId} reject Target environment frozen`,
+    lead,
+  )
+  assert.equal(rejectSeatRes.kind, 'success')
+  assert.match(rejectSeatRes.text, /denied/)
+  assert.match(rejectSeatRes.text, /Target environment frozen/)
+
+  await splitPromise
+  assert.equal(seatOutcomes[allowTicket.childSessionId]?.isError, false)
+  assert.equal(seatOutcomes[denyTicket.childSessionId]?.isError, true)
+
+  const snapAfterSeats = collectBunnyDashboardSnapshot(harness.ctx, lead.session.id)
+  assert.equal(snapAfterSeats.hive.pendingApprovalsCount, 0)
+  assert.deepEqual(snapAfterSeats.hive.pendingApprovalsList, [])
+
+  // --- Part 2: /bunny-memory-prune (--dry-run, --scope, --json, and actual prune) ---
+  const pastExpiry = Date.now() - 60_000
+  const futureExpiry = Date.now() + 3_600_000
+  await state.rememberFact({
+    scope: 'project:alpha',
+    category: 'fact',
+    key: 'temp_token_alpha',
+    value: 'expired-alpha',
+    expiresAt: pastExpiry,
+  })
+  await state.rememberFact({
+    scope: 'project:beta',
+    category: 'fact',
+    key: 'temp_token_beta',
+    value: 'expired-beta',
+    expiresAt: pastExpiry,
+  })
+  await state.rememberFact({
+    scope: 'project:alpha',
+    category: 'fact',
+    key: 'active_fact_alpha',
+    value: 'still-valid',
+    expiresAt: futureExpiry,
+  })
+
+  // 1) Dry-run preview across all scopes (human-readable)
+  const dryRunText = await commands.execute('bunny-memory-prune', '--dry-run', lead)
+  assert.equal(dryRunText.kind, 'success')
+  assert.match(dryRunText.text, /Dry-run preview: would prune 2 memory record\(s\)/)
+
+  // 2) Scoped dry-run JSON output (`--dry-run --scope project:alpha --json`)
+  const dryRunScopedJson = await commands.execute(
+    'bunny-memory-prune',
+    '--dry-run --scope project:alpha --json',
+    lead,
+  )
+  assert.equal(dryRunScopedJson.kind, 'success')
+  const parsedDryScoped = JSON.parse(dryRunScopedJson.text)
+  assert.equal(parsedDryScoped.dryRun, true)
+  assert.equal(parsedDryScoped.scope, 'project:alpha')
+  assert.equal(parsedDryScoped.prunedTotal, 1)
+  assert.equal(parsedDryScoped.expiredCount, 1)
+
+  // 3) Actual scoped prune removes only project:alpha's expired record
+  const pruneAlpha = await commands.execute('bunny-memory-prune', '--scope=project:alpha', lead)
+  assert.equal(pruneAlpha.kind, 'success')
+  assert.match(pruneAlpha.text, /Pruned 1 memory record\(s\)/)
+  assert.match(pruneAlpha.text, /scope=project:alpha/)
+
+  // 4) Actual global prune removes remaining expired project:beta record while keeping valid record
+  const pruneRest = await commands.execute('bunny-memory-prune', '', lead)
+  assert.equal(pruneRest.kind, 'success')
+  assert.match(pruneRest.text, /Pruned 1 memory record\(s\)/)
+
+  const remainingAlpha = state.recallMemory({ scope: 'project:alpha', limit: 10 })
+  assert.equal(remainingAlpha.length, 1)
+  assert.match(remainingAlpha[0].summaryText, /still-valid/)
+
+  await harness.ctx.dispose()
 })
 
 test('registerBunnyDashboardCommands works with minimal scope without scope.effect (direct disposer return)', () => {
@@ -707,7 +974,7 @@ test('registerBunnyDashboardCommands works with minimal scope without scope.effe
   }
 
   apply(minimalCtx)
-  assert.equal(commands.registered.size, 5)
+  assert.equal(commands.registered.size, 7)
   assert.equal(typeof capturedCleanup, 'function')
   capturedCleanup()
   assert.equal(commands.registered.size, 0)

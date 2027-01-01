@@ -306,6 +306,7 @@ export interface ResolvedConfig {
   readonly mcpPinOnFirstSeen: boolean
   readonly idempotencyTools: readonly string[]
   readonly idempotencyWindowMs: number
+  readonly maxRetainedReceipts: number
   readonly warnShellOutboundPatterns: boolean
   readonly requireHumanApprovalForAdminTools: boolean
   readonly reconcileRequiredNeverExpires: boolean
@@ -323,6 +324,7 @@ export interface Config {
   mcpPinOnFirstSeen: Volatile<boolean>
   idempotencyTools: Volatile<string[]>
   idempotencyWindowMs: Volatile<number>
+  maxRetainedReceipts: Volatile<number>
   warnShellOutboundPatterns: Volatile<boolean>
   requireHumanApprovalForAdminTools: Volatile<boolean>
   reconcileRequiredNeverExpires: Volatile<boolean>
@@ -483,6 +485,13 @@ export interface BunnyGuardService {
     resolution: OutboundReconcileResolution,
     externalRef?: string,
   ): Promise<OutboundReceiptRecord | undefined>
+
+  /**
+   * Garbage-collect expired and excess terminal (`committed` / `failed`) outbound receipts
+   * while strictly preserving all `pending`, `unknown`, and in-flight receipts.
+   * Returns the number of evicted receipts.
+   */
+  pruneReceipts(now?: number): Promise<number>
 
   /** Check whether `toolName` is classified as a delegation tool under the live configuration. */
   isDelegationTool(toolName: string): boolean

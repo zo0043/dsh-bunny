@@ -25,6 +25,9 @@ export const DEFAULT_IDEMPOTENCY_TOOLS: readonly string[] = Object.freeze([
 /** Default outbound idempotency deduplication & reconciliation window (1 hour). */
 export const DEFAULT_IDEMPOTENCY_WINDOW_MS = 3_600_000
 
+/** Default maximum number of settled (`committed` / `failed`) outbound receipts retained before GC. */
+export const DEFAULT_MAX_RETAINED_RECEIPTS = 500
+
 /** Default wildcard tool patterns whose successful outputs mark a session as having ingested untrusted input. */
 export const DEFAULT_UNTRUSTED_TOOL_PATTERNS: readonly string[] = Object.freeze([
   'web_fetch*',
@@ -82,6 +85,7 @@ export interface RawConfig {
   mcpPinOnFirstSeen?: boolean
   idempotencyTools?: string[]
   idempotencyWindowMs?: number
+  maxRetainedReceipts?: number
   warnShellOutboundPatterns?: boolean
   requireHumanApprovalForAdminTools?: boolean
   reconcileRequiredNeverExpires?: boolean
@@ -127,6 +131,12 @@ export const ConfigSchema: z<RawConfig, Config> = z.object({
     .default(DEFAULT_IDEMPOTENCY_WINDOW_MS)
     .volatile()
     .description('Time window in milliseconds for committed outbound idempotency deduplication.'),
+  maxRetainedReceipts: z.number()
+    .step(1)
+    .min(0)
+    .default(DEFAULT_MAX_RETAINED_RECEIPTS)
+    .volatile()
+    .description('Maximum number of terminal (committed or failed) outbound receipts retained before oldest settled receipts are garbage-collected (0 disables count cap; pending and unknown receipts are never evicted).'),
   warnShellOutboundPatterns: z.boolean()
     .default(true)
     .volatile()
@@ -164,6 +174,11 @@ export function readConfig(raw: ConfigInput | undefined): ResolvedConfig {
   const rawWindowMs = unwrap<number>(source.idempotencyWindowMs, DEFAULT_IDEMPOTENCY_WINDOW_MS)
   const idempotencyWindowMs = Number.isFinite(rawWindowMs) && rawWindowMs >= 0 ? rawWindowMs : DEFAULT_IDEMPOTENCY_WINDOW_MS
 
+  const rawMaxRetained = unwrap<number>(source.maxRetainedReceipts, DEFAULT_MAX_RETAINED_RECEIPTS)
+  const maxRetainedReceipts = Number.isFinite(rawMaxRetained) && rawMaxRetained >= 0
+    ? Math.floor(rawMaxRetained)
+    : DEFAULT_MAX_RETAINED_RECEIPTS
+
   return {
     enforceOneLevelDelegation: Boolean(unwrap<boolean>(source.enforceOneLevelDelegation, true)),
     maxDelegationDepth,
@@ -172,6 +187,7 @@ export function readConfig(raw: ConfigInput | undefined): ResolvedConfig {
     mcpPinOnFirstSeen: Boolean(unwrap<boolean>(source.mcpPinOnFirstSeen, true)),
     idempotencyTools: unwrapStringArray(source.idempotencyTools, DEFAULT_IDEMPOTENCY_TOOLS),
     idempotencyWindowMs,
+    maxRetainedReceipts,
     warnShellOutboundPatterns: Boolean(unwrap<boolean>(source.warnShellOutboundPatterns, true)),
     requireHumanApprovalForAdminTools: Boolean(unwrap<boolean>(source.requireHumanApprovalForAdminTools, true)),
     reconcileRequiredNeverExpires: Boolean(unwrap<boolean>(source.reconcileRequiredNeverExpires, true)),

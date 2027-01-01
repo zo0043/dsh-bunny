@@ -14,7 +14,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { resolve as resolvePath } from 'node:path'
 import { z as zod } from 'zod'
-import { dedupeStrings, truncateSafely } from './schema.js'
+import { dedupeStrings, toSafeStorageKey, truncateSafely } from './schema.js'
 import type {
   ApproveQuarantinedResult,
   Bm25Document,
@@ -99,6 +99,13 @@ export const BM25_K1 = 1.2
 /** Standard BM25 document-length normalization parameter `b`. */
 export const BM25_B = 0.75
 
+/** Maximum number of tokenized document/query entries cached for BM25 scoring. */
+export const BM25_TOKEN_CACHE_MAX_ENTRIES = 2048
+
+const BM25_TOKEN_CACHE_MAX_TEXT_CHARS = 16_384
+const REPO_SCOPE_CACHE_MAX_ENTRIES = 256
+const PROMPT_CONTEXT_CACHE_MAX_ENTRIES = 32
+const PRUNE_CHECK_THROTTLE_MS = 60_000
 const RECENCY_DECAY_DAYS = 30
 const MS_PER_DAY = 86_400_000
 
@@ -235,6 +242,8 @@ export const BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC: PersonalMemoryDomainSpec = {
 // Pure Scope, Key Normalization, BM25, Cosine, EMA & Formatting Helpers
 // ---------------------------------------------------------------------------
 
+const repoScopeCache = new Map<string, string>()
+
 /**
  * Derive a deterministic repository memory scope from `cwd`.
  * Returns `'repo:' + sha256(path.resolve(cwd)).slice(0, 12)` when `cwd` is a
@@ -244,9 +253,27 @@ export function deriveRepoScope(cwd?: string): string {
   if (typeof cwd !== 'string') return 'global'
   const trimmed = cwd.trim()
   if (trimmed.length === 0) return 'global'
-  const normalized = resolvePath(trimmed)
+  const isCleanAbsolute =
+    trimmed.startsWith('/')
+    && trimmed.length > 1
+    && !trimmed.endsWith('/')
+    && !trimmed.includes('/.')
+    && !trimmed.includes('//')
+  const normalized = isCleanAbsolute ? trimmed : resolvePath(trimmed)
+  const hit = repoScopeCache.get(normalized)
+  if (hit !== undefined) {
+    repoScopeCache.delete(normalized)
+    repoScopeCache.set(normalized, hit)
+    return hit
+  }
   const digest = createHash('sha256').update(normalized).digest('hex').slice(0, 12)
-  return `repo:${digest}`
+  const scope = `repo:${digest}`
+  if (repoScopeCache.size >= REPO_SCOPE_CACHE_MAX_ENTRIES) {
+    const oldest = repoScopeCache.keys().next().value
+    if (oldest !== undefined) repoScopeCache.delete(oldest)
+  }
+  repoScopeCache.set(normalized, scope)
+  return scope
 }
 
 /**
@@ -401,14 +428,23 @@ export function updateUtilityScoreEma(
 
 const BM25_SEGMENT_RE = /([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+)|([\p{L}\p{N}]+)/gu
 
-/**
- * Zero-dependency BM25 tokenizer handling English/code identifiers (including
- * camelCase and snake_case/kebab-case splitting) as well as CJK unigrams and
- * bigrams so both English and Chinese queries rank accurately.
- * Preserves term frequency (does not deduplicate).
- */
-export function tokenizeForBm25(text: string): string[] {
-  if (typeof text !== 'string' || text.length === 0) return []
+interface CachedBm25DocTokens {
+  readonly tokens: readonly string[]
+  readonly tf: ReadonlyMap<string, number>
+  readonly dl: number
+  readonly lowerText: string
+}
+
+const EMPTY_BM25_DOC_TOKENS: CachedBm25DocTokens = {
+  tokens: [],
+  tf: new Map<string, number>(),
+  dl: 0,
+  lowerText: '',
+}
+
+const bm25TokenCache = new Map<string, CachedBm25DocTokens>()
+
+function tokenizeUncachedForBm25(text: string): string[] {
   const splitCamel = text
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
@@ -437,6 +473,55 @@ export function tokenizeForBm25(text: string): string[] {
   return tokens
 }
 
+function getCachedBm25DocTokens(text: string): CachedBm25DocTokens {
+  if (typeof text !== 'string' || text.length === 0) return EMPTY_BM25_DOC_TOKENS
+
+  const canCache = text.length <= BM25_TOKEN_CACHE_MAX_TEXT_CHARS
+  if (canCache) {
+    const hit = bm25TokenCache.get(text)
+    if (hit !== undefined) {
+      bm25TokenCache.delete(text)
+      bm25TokenCache.set(text, hit)
+      return hit
+    }
+  }
+
+  const tokens = tokenizeUncachedForBm25(text)
+  const tf = new Map<string, number>()
+  for (const token of tokens) {
+    tf.set(token, (tf.get(token) ?? 0) + 1)
+  }
+  const entry: CachedBm25DocTokens = {
+    tokens,
+    tf,
+    dl: tokens.length,
+    lowerText: text.toLowerCase(),
+  }
+
+  if (canCache) {
+    if (bm25TokenCache.size >= BM25_TOKEN_CACHE_MAX_ENTRIES) {
+      const oldestKey = bm25TokenCache.keys().next().value
+      if (oldestKey !== undefined) {
+        bm25TokenCache.delete(oldestKey)
+      }
+    }
+    bm25TokenCache.set(text, entry)
+  }
+
+  return entry
+}
+
+/**
+ * Zero-dependency BM25 tokenizer handling English/code identifiers (including
+ * camelCase and snake_case/kebab-case splitting) as well as CJK unigrams and
+ * bigrams so both English and Chinese queries rank accurately.
+ * Preserves term frequency (does not deduplicate).
+ */
+export function tokenizeForBm25(text: string): string[] {
+  if (typeof text !== 'string' || text.length === 0) return []
+  return [...getCachedBm25DocTokens(text).tokens]
+}
+
 /**
  * Compute normalized Okapi BM25 scores in `[0, 1]` with Lucene non-negative IDF
  * (`ln(1 + (N - df + 0.5) / (df + 0.5))`), standard `k1 = 1.2`, `b = 0.75`,
@@ -457,7 +542,8 @@ export function computeBm25Scores(
     for (const doc of documents) scores.set(doc.id, 0)
     return scores
   }
-  const normalizedQuery = trimmedQuery.toLowerCase()
+  const queryTokens = getCachedBm25DocTokens(trimmedQuery)
+  const normalizedQuery = queryTokens.lowerText
 
   const k1 = options.k1 !== undefined && Number.isFinite(options.k1) && options.k1 >= 0
     ? options.k1
@@ -466,12 +552,12 @@ export function computeBm25Scores(
     ? clamp(0, 1, options.b)
     : BM25_B
 
-  const queryTerms = dedupeStrings(tokenizeForBm25(trimmedQuery))
+  const queryTerms = Array.from(queryTokens.tf.keys())
   const n = documents.length
 
   interface IndexedDoc {
     readonly id: string
-    readonly tf: Map<string, number>
+    readonly tf: ReadonlyMap<string, number>
     readonly dl: number
     readonly exactSubstring: boolean
     readonly primaryMatch: boolean
@@ -482,22 +568,17 @@ export function computeBm25Scores(
   let totalDl = 0
 
   for (const doc of documents) {
-    const tokens = tokenizeForBm25(doc.text)
-    const tf = new Map<string, number>()
-    for (const token of tokens) {
-      tf.set(token, (tf.get(token) ?? 0) + 1)
-    }
-    for (const term of tf.keys()) {
+    const cached = getCachedBm25DocTokens(doc.text)
+    for (const term of cached.tf.keys()) {
       df.set(term, (df.get(term) ?? 0) + 1)
     }
-    totalDl += tokens.length
-    const lowerText = doc.text.toLowerCase()
+    totalDl += cached.dl
     const lowerPrimary = typeof doc.primaryText === 'string' ? doc.primaryText.toLowerCase() : ''
     indexed.push({
       id: doc.id,
-      tf,
-      dl: tokens.length,
-      exactSubstring: lowerText.includes(normalizedQuery),
+      tf: cached.tf,
+      dl: cached.dl,
+      exactSubstring: cached.lowerText.includes(normalizedQuery),
       primaryMatch: lowerPrimary.length > 0 && lowerPrimary.includes(normalizedQuery),
     })
   }
@@ -750,6 +831,12 @@ function compareRankedItems(a: RecalledMemoryItem, b: RecalledMemoryItem): numbe
  * when no memory records have changed, repeated calls across steps or hours
  * produce byte-identical output (protecting provider KV prefix caches).
  * Quarantined records are unconditionally excluded.
+ *
+ * When `options.goalQuery` is non-empty and candidate memories exceed the
+ * configured `maxFacts` / `maxProcedures` / `maxEpisodes` or `maxChars` budget,
+ * candidate utility is boosted by `record.utilityScore * (1 + bm25GoalScore)` so
+ * task-relevant facts, rules, and episodes surface ahead of unrelated memories
+ * of equal utility while preserving base utility when `bm25GoalScore === 0`.
  */
 export function formatPersonalMemoryContextFromRecords(
   records: {
@@ -763,8 +850,12 @@ export function formatPersonalMemoryContextFromRecords(
     readonly maxFacts?: number
     readonly maxProcedures?: number
     readonly maxEpisodes?: number
+    readonly goalQuery?: string
   },
 ): string {
+  const maxCharsLimit = Math.max(0, Math.floor(options.maxChars))
+  if (maxCharsLimit === 0) return ''
+
   const scopedFacts = records.facts.filter(f => !f.quarantined && options.allowedScopes.has(f.scope))
   const scopedProcedures = records.procedures.filter(p => !p.quarantined && options.allowedScopes.has(p.scope))
   const scopedEpisodes = records.episodes.filter(e => !e.quarantined && options.allowedScopes.has(e.scope))
@@ -778,68 +869,138 @@ export function formatPersonalMemoryContextFromRecords(
   for (const p of scopedProcedures) if (p.updatedAt > refNow) refNow = p.updatedAt
   for (const e of scopedEpisodes) if (e.timestamp > refNow) refNow = e.timestamp
 
-  const rankValue = (timestamp: number, utilityScore: number): number => {
-    const ageDays = Math.max(0, refNow - timestamp) / MS_PER_DAY
-    return round4(computeRecencyDecay(ageDays) * clamp(MIN_UTILITY_SCORE, MAX_UTILITY_SCORE, utilityScore))
-  }
-
   const maxFacts = options.maxFacts !== undefined && options.maxFacts > 0 ? Math.floor(options.maxFacts) : 8
   const maxProcedures = options.maxProcedures !== undefined && options.maxProcedures > 0 ? Math.floor(options.maxProcedures) : 6
   const maxEpisodes = options.maxEpisodes !== undefined && options.maxEpisodes > 0 ? Math.floor(options.maxEpisodes) : 4
 
-  const rankedFacts = [...scopedFacts]
-    .sort((a, b) => {
-      const diff = rankValue(b.updatedAt, b.utilityScore) - rankValue(a.updatedAt, a.utilityScore)
-      if (diff !== 0) return diff
-      if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-    })
-    .slice(0, maxFacts)
+  const renderWithGoalScores = (
+    factGoalScores?: ReadonlyMap<string, number>,
+    procGoalScores?: ReadonlyMap<string, number>,
+    epGoalScores?: ReadonlyMap<string, number>,
+  ): string => {
+    const rankValue = (timestamp: number, utilityScore: number, bm25GoalScore = 0): number => {
+      const ageDays = Math.max(0, refNow - timestamp) / MS_PER_DAY
+      const baseUtility = clamp(MIN_UTILITY_SCORE, MAX_UTILITY_SCORE, utilityScore)
+      const effectiveUtility = baseUtility * (1 + bm25GoalScore)
+      return round4(computeRecencyDecay(ageDays) * effectiveUtility)
+    }
 
-  const rankedProcedures = [...scopedProcedures]
-    .sort((a, b) => {
-      const diff = rankValue(b.updatedAt, b.utilityScore) - rankValue(a.updatedAt, a.utilityScore)
-      if (diff !== 0) return diff
-      if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-    })
-    .slice(0, maxProcedures)
+    const rankedFacts = [...scopedFacts]
+      .sort((a, b) => {
+        const goalA = factGoalScores?.get(a.id) ?? 0
+        const goalB = factGoalScores?.get(b.id) ?? 0
+        const diff = rankValue(b.updatedAt, b.utilityScore, goalB) - rankValue(a.updatedAt, a.utilityScore, goalA)
+        if (diff !== 0) return diff
+        if (goalB !== goalA) return goalB - goalA
+        if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+      })
+      .slice(0, maxFacts)
 
-  const rankedEpisodes = [...scopedEpisodes]
-    .sort((a, b) => {
-      const diff = rankValue(b.timestamp, b.utilityScore) - rankValue(a.timestamp, a.utilityScore)
-      if (diff !== 0) return diff
-      if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-    })
-    .slice(0, maxEpisodes)
+    const rankedProcedures = [...scopedProcedures]
+      .sort((a, b) => {
+        const goalA = procGoalScores?.get(a.id) ?? 0
+        const goalB = procGoalScores?.get(b.id) ?? 0
+        const diff = rankValue(b.updatedAt, b.utilityScore, goalB) - rankValue(a.updatedAt, a.utilityScore, goalA)
+        if (diff !== 0) return diff
+        if (goalB !== goalA) return goalB - goalA
+        if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+      })
+      .slice(0, maxProcedures)
 
-  const lines: string[] = ['## Personal Memory (Bunny State)']
+    const rankedEpisodes = [...scopedEpisodes]
+      .sort((a, b) => {
+        const goalA = epGoalScores?.get(a.id) ?? 0
+        const goalB = epGoalScores?.get(b.id) ?? 0
+        const diff = rankValue(b.timestamp, b.utilityScore, goalB) - rankValue(a.timestamp, a.utilityScore, goalA)
+        if (diff !== 0) return diff
+        if (goalB !== goalA) return goalB - goalA
+        if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+      })
+      .slice(0, maxEpisodes)
 
-  if (rankedFacts.length > 0) {
-    lines.push('### Profile Facts')
-    for (const fact of rankedFacts) {
-      const scopeTag = fact.scope === 'global' ? 'global' : fact.scope
-      lines.push(`- [${fact.category}] ${fact.key}: ${fact.value} (${scopeTag})`)
+    const lines: string[] = ['## Personal Memory (Bunny State)']
+
+    if (rankedFacts.length > 0) {
+      lines.push('### Profile Facts')
+      for (const fact of rankedFacts) {
+        const scopeTag = fact.scope === 'global' ? 'global' : fact.scope
+        lines.push(`- [${fact.category}] ${fact.key}: ${fact.value} (${scopeTag})`)
+      }
+    }
+
+    if (rankedProcedures.length > 0) {
+      lines.push('### Procedural Rules')
+      for (const proc of rankedProcedures) {
+        const verifiedTag = proc.verified ? ' [verified]' : ''
+        lines.push(`- When ${proc.triggerPattern}: ${proc.ruleText}${verifiedTag}`)
+      }
+    }
+
+    if (rankedEpisodes.length > 0) {
+      lines.push('### Recent Episodes')
+      for (const ep of rankedEpisodes) {
+        lines.push(`- ${summarizeEpisode(ep)}`)
+      }
+    }
+
+    return lines.join('\n')
+  }
+
+  const trimmedGoal = typeof options.goalQuery === 'string' ? options.goalQuery.trim() : ''
+  if (trimmedGoal.length === 0) {
+    return truncateSafely(renderWithGoalScores(), options.maxChars)
+  }
+
+  const exceedsCountCap =
+    scopedFacts.length > maxFacts
+    || scopedProcedures.length > maxProcedures
+    || scopedEpisodes.length > maxEpisodes
+
+  if (!exceedsCountCap) {
+    const unboosted = renderWithGoalScores()
+    if (unboosted.length <= maxCharsLimit) {
+      return unboosted
     }
   }
 
-  if (rankedProcedures.length > 0) {
-    lines.push('### Procedural Rules')
-    for (const proc of rankedProcedures) {
-      const verifiedTag = proc.verified ? ' [verified]' : ''
-      lines.push(`- When ${proc.triggerPattern}: ${proc.ruleText}${verifiedTag}`)
-    }
-  }
+  const factGoalScores = scopedFacts.length > 1
+    ? computeBm25Scores(
+      trimmedGoal,
+      scopedFacts.map(f => ({
+        id: f.id,
+        text: factSearchText(f),
+        primaryText: `${f.category} ${f.key}`,
+      })),
+    )
+    : undefined
+  const procGoalScores = scopedProcedures.length > 1
+    ? computeBm25Scores(
+      trimmedGoal,
+      scopedProcedures.map(p => ({
+        id: p.id,
+        text: procedureSearchText(p),
+        primaryText: p.triggerPattern,
+      })),
+    )
+    : undefined
+  const epGoalScores = scopedEpisodes.length > 1
+    ? computeBm25Scores(
+      trimmedGoal,
+      scopedEpisodes.map(e => ({
+        id: e.id,
+        text: episodeSearchText(e),
+        primaryText: e.summary,
+      })),
+    )
+    : undefined
 
-  if (rankedEpisodes.length > 0) {
-    lines.push('### Recent Episodes')
-    for (const ep of rankedEpisodes) {
-      lines.push(`- ${summarizeEpisode(ep)}`)
-    }
-  }
-
-  return truncateSafely(lines.join('\n'), options.maxChars)
+  return truncateSafely(
+    renderWithGoalScores(factGoalScores, procGoalScores, epGoalScores),
+    options.maxChars,
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,9 +1266,9 @@ export function createPersonalMemoryStore(options: {
   readonly getBunnyGuard?: () => DshBunnyGuardServiceLike | undefined
 }): PersonalMemoryStore {
   const {
-    profileFactsTable,
-    episodesTable,
-    proceduresTable,
+    profileFactsTable: rawProfileFactsTable,
+    episodesTable: rawEpisodesTable,
+    proceduresTable: rawProceduresTable,
     getConfig,
     getBunnyGuard,
   } = options
@@ -1116,6 +1277,80 @@ export function createPersonalMemoryStore(options: {
   let closed = false
   let embedder: MemoryEmbedder | undefined
   let lazyPruneInFlight = false
+  let memoryRevision = 0
+  let lastPruneCheckRevision = -1
+  let lastPruneCheckAt = -Infinity
+  let lastPruneCheckTtlDays = -1
+  let lastPruneCheckMaxPerScope = -1
+  let nextEarliestExpiresAt = Infinity
+  const promptContextCache = new Map<string, string>()
+
+  const bumpMemoryRevision = (): void => {
+    memoryRevision += 1
+    promptContextCache.clear()
+  }
+
+  const wrapPathSafeTable = <T extends { readonly id: string }>(
+    rawTable: DshKvTable<string, T>,
+    prefix: string,
+  ): DshKvTable<string, T> => ({
+    get(logicalId: string): T | undefined {
+      const sk = toSafeStorageKey(prefix, logicalId)
+      const record = rawTable.get(sk)
+      if (record === undefined) return undefined
+      return sk === logicalId || record.id === logicalId ? record : undefined
+    },
+    *entries(): IterableIterator<[string, T]> {
+      for (const [, record] of rawTable.entries()) {
+        yield [record.id, record]
+      }
+    },
+    *keys(): IterableIterator<string> {
+      for (const [, record] of rawTable.entries()) {
+        yield record.id
+      }
+    },
+    get size(): number {
+      return rawTable.size
+    },
+    async put(logicalId: string, value: T): Promise<void> {
+      await rawTable.put(toSafeStorageKey(prefix, logicalId), value)
+      bumpMemoryRevision()
+    },
+    async delete(logicalId: string): Promise<boolean> {
+      const sk = toSafeStorageKey(prefix, logicalId)
+      const existing = rawTable.get(sk)
+      if (existing !== undefined && sk !== logicalId && existing.id !== logicalId) {
+        return false
+      }
+      const deleted = await rawTable.delete(sk)
+      if (deleted) bumpMemoryRevision()
+      return deleted
+    },
+    async deleteMany(logicalIds: readonly string[]): Promise<number> {
+      if (logicalIds.length === 0) return 0
+      const safeKeys: string[] = []
+      for (const id of logicalIds) {
+        const sk = toSafeStorageKey(prefix, id)
+        const existing = rawTable.get(sk)
+        if (existing !== undefined && sk !== id && existing.id !== id) continue
+        safeKeys.push(sk)
+      }
+      if (safeKeys.length === 0) return 0
+      const deletedCount = await rawTable.deleteMany(safeKeys)
+      if (deletedCount > 0) bumpMemoryRevision()
+      return deletedCount
+    },
+    async update(logicalId: string, fn: (current: T) => T): Promise<T> {
+      const updated = await rawTable.update(toSafeStorageKey(prefix, logicalId), fn)
+      bumpMemoryRevision()
+      return updated
+    },
+  })
+
+  const profileFactsTable = wrapPathSafeTable(rawProfileFactsTable, 'fact')
+  const episodesTable = wrapPathSafeTable(rawEpisodesTable, 'ep')
+  const proceduresTable = wrapPathSafeTable(rawProceduresTable, 'proc')
 
   const enqueueWrite = <T>(task: () => Promise<T>): Promise<T> => {
     const next = writeQueue.then(task, task)
@@ -1134,6 +1369,7 @@ export function createPersonalMemoryStore(options: {
 
   const setMemoryEmbedder = (nextEmbedder: MemoryEmbedder | undefined): void => {
     embedder = nextEmbedder
+    bumpMemoryRevision()
   }
 
   const computeEmbeddingAsync = async (
@@ -1226,7 +1462,19 @@ export function createPersonalMemoryStore(options: {
     readonly expiredIds: string[]
     readonly evictedIds: string[]
     readonly allIds: string[]
-    readonly allIdSet: Set<string>
+    readonly allIdSet: ReadonlySet<string>
+    readonly earliestExpiresAt: number
+  }
+
+  const EMPTY_PRUNE_PLAN: PrunePlan = {
+    profileIds: [],
+    procedureIds: [],
+    episodeIds: [],
+    expiredIds: [],
+    evictedIds: [],
+    allIds: [],
+    allIdSet: new Set<string>(),
+    earliestExpiresAt: Infinity,
   }
 
   const computePrunePlan = (
@@ -1246,6 +1494,7 @@ export function createPersonalMemoryStore(options: {
     const profileIds: string[] = []
     const procedureIds: string[] = []
     const episodeIds: string[] = []
+    let earliestExpiresAt = Infinity
 
     const planTable = <T extends {
       readonly id: string
@@ -1268,6 +1517,24 @@ export function createPersonalMemoryStore(options: {
           expiredIds.push(record.id)
           targetBucket.push(record.id)
           continue
+        }
+        if (
+          record.expiresAt !== undefined
+          && Number.isFinite(record.expiresAt)
+          && record.expiresAt < earliestExpiresAt
+        ) {
+          earliestExpiresAt = record.expiresAt
+        }
+        if (
+          ttlDays > 0
+          && record.pinned !== true
+          && !(record.provenance === 'user_explicit' && record.utilityScore >= 2.0)
+        ) {
+          const refTs = record.updatedAt ?? record.timestamp ?? now
+          const ttlDeadline = refTs + ttlDays * MS_PER_DAY
+          if (ttlDeadline < earliestExpiresAt) {
+            earliestExpiresAt = ttlDeadline
+          }
         }
         if (maxPerScope > 0) {
           let group = survivingByScope.get(record.scope)
@@ -1326,7 +1593,34 @@ export function createPersonalMemoryStore(options: {
       evictedIds,
       allIds,
       allIdSet: new Set(allIds),
+      earliestExpiresAt,
     }
+  }
+
+  const getOrComputePrunePlan = (now: number, hasExplicitNow: boolean): PrunePlan => {
+    if (hasExplicitNow) {
+      return computePrunePlan(now)
+    }
+    const cfg = getConfig()
+    if (
+      lastPruneCheckRevision === memoryRevision
+      && lastPruneCheckTtlDays === cfg.memoryTtlDays
+      && lastPruneCheckMaxPerScope === cfg.memoryMaxEntriesPerScope
+      && now < nextEarliestExpiresAt
+      && now >= lastPruneCheckAt
+      && now - lastPruneCheckAt < PRUNE_CHECK_THROTTLE_MS
+    ) {
+      return EMPTY_PRUNE_PLAN
+    }
+    const plan = computePrunePlan(now)
+    if (plan.allIds.length === 0) {
+      lastPruneCheckRevision = memoryRevision
+      lastPruneCheckAt = now
+      lastPruneCheckTtlDays = cfg.memoryTtlDays
+      lastPruneCheckMaxPerScope = cfg.memoryMaxEntriesPerScope
+      nextEarliestExpiresAt = plan.earliestExpiresAt
+    }
+    return plan
   }
 
   const pruneExpiredMemories = (opts: MemoryPruneOptions = {}): Promise<MemoryPruneResult> => {
@@ -2281,14 +2575,13 @@ export function createPersonalMemoryStore(options: {
 
   const recallMemory = (query: RecallMemoryQuery = {}): readonly RecalledMemoryItem[] => {
     if (closed) return []
-    const now = typeof query.now === 'number' && Number.isFinite(query.now)
-      ? query.now
-      : Date.now()
+    const hasExplicitNow = typeof query.now === 'number' && Number.isFinite(query.now)
+    const now = hasExplicitNow ? query.now! : Date.now()
     const limit = typeof query.limit === 'number' && Number.isInteger(query.limit) && query.limit > 0
       ? query.limit
       : DEFAULT_RECALL_LIMIT
 
-    const prunePlan = computePrunePlan(now)
+    const prunePlan = getOrComputePrunePlan(now, hasExplicitNow)
     if (prunePlan.allIds.length > 0) {
       scheduleLazyPrune(now)
     }
@@ -2320,14 +2613,13 @@ export function createPersonalMemoryStore(options: {
 
   const recallMemoryAsync = async (query: RecallMemoryQuery = {}): Promise<readonly RecalledMemoryItem[]> => {
     if (closed) return []
-    const now = typeof query.now === 'number' && Number.isFinite(query.now)
-      ? query.now
-      : Date.now()
+    const hasExplicitNow = typeof query.now === 'number' && Number.isFinite(query.now)
+    const now = hasExplicitNow ? query.now! : Date.now()
     const limit = typeof query.limit === 'number' && Number.isInteger(query.limit) && query.limit > 0
       ? query.limit
       : DEFAULT_RECALL_LIMIT
 
-    const prunePlan = computePrunePlan(now)
+    const prunePlan = getOrComputePrunePlan(now, hasExplicitNow)
     if (prunePlan.allIds.length > 0) {
       await pruneExpiredMemories({ now })
     }
@@ -3027,11 +3319,10 @@ export function createPersonalMemoryStore(options: {
     const maxChars = opts.maxChars !== undefined && Number.isFinite(opts.maxChars) && opts.maxChars > 0
       ? Math.floor(opts.maxChars)
       : cfg.maxMemoryContextChars
-    const now = typeof opts.now === 'number' && Number.isFinite(opts.now)
-      ? opts.now
-      : Date.now()
+    const hasExplicitNow = typeof opts.now === 'number' && Number.isFinite(opts.now)
+    const now = hasExplicitNow ? opts.now! : Date.now()
 
-    const prunePlan = computePrunePlan(now)
+    const prunePlan = getOrComputePrunePlan(now, hasExplicitNow)
     if (prunePlan.allIds.length > 0) {
       scheduleLazyPrune(now)
     }
@@ -3041,6 +3332,35 @@ export function createPersonalMemoryStore(options: {
       scope: opts.scope,
       projectScopes: opts.projectScopes,
     })
+
+    const effectiveMaxFacts = opts.maxFacts !== undefined && opts.maxFacts > 0 ? Math.floor(opts.maxFacts) : 8
+    const effectiveMaxProcedures = opts.maxProcedures !== undefined && opts.maxProcedures > 0 ? Math.floor(opts.maxProcedures) : 6
+    const effectiveMaxEpisodes = opts.maxEpisodes !== undefined && opts.maxEpisodes > 0 ? Math.floor(opts.maxEpisodes) : 4
+    const normalizedGoalQuery = typeof opts.goalQuery === 'string'
+      ? opts.goalQuery.trim().replace(/\s+/g, ' ')
+      : ''
+
+    const canUseCache = prunePlan.allIds.length === 0
+    let cacheKey = ''
+    if (canUseCache) {
+      cacheKey = JSON.stringify([
+        memoryRevision,
+        cfg.memoryTtlDays,
+        cfg.memoryMaxEntriesPerScope,
+        Array.from(allowedScopes).sort(),
+        normalizedGoalQuery,
+        maxChars,
+        effectiveMaxFacts,
+        effectiveMaxProcedures,
+        effectiveMaxEpisodes,
+      ])
+      const cached = promptContextCache.get(cacheKey)
+      if (cached !== undefined) {
+        promptContextCache.delete(cacheKey)
+        promptContextCache.set(cacheKey, cached)
+        return cached
+      }
+    }
 
     const facts: ProfileFact[] = []
     for (const [, f] of profileFactsTable.entries()) {
@@ -3055,16 +3375,29 @@ export function createPersonalMemoryStore(options: {
       if (!prunePlan.allIdSet.has(e.id)) episodes.push(e)
     }
 
-    return formatPersonalMemoryContextFromRecords(
+    const formatted = formatPersonalMemoryContextFromRecords(
       { facts, procedures, episodes },
       {
         allowedScopes,
         maxChars,
-        ...(opts.maxFacts === undefined ? {} : { maxFacts: opts.maxFacts }),
-        ...(opts.maxProcedures === undefined ? {} : { maxProcedures: opts.maxProcedures }),
-        ...(opts.maxEpisodes === undefined ? {} : { maxEpisodes: opts.maxEpisodes }),
+        maxFacts: effectiveMaxFacts,
+        maxProcedures: effectiveMaxProcedures,
+        maxEpisodes: effectiveMaxEpisodes,
+        ...(normalizedGoalQuery.length > 0 ? { goalQuery: normalizedGoalQuery } : {}),
       },
     )
+
+    if (canUseCache) {
+      if (promptContextCache.size >= PROMPT_CONTEXT_CACHE_MAX_ENTRIES) {
+        const oldestKey = promptContextCache.keys().next().value
+        if (oldestKey !== undefined) {
+          promptContextCache.delete(oldestKey)
+        }
+      }
+      promptContextCache.set(cacheKey, formatted)
+    }
+
+    return formatted
   }
 
   return {

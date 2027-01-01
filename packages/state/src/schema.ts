@@ -5,6 +5,7 @@
  * @module @dsh-bunny/state/schema
  */
 
+import { createHash } from 'node:crypto'
 import { z as zod } from 'zod'
 import type {
   ContextArtifact,
@@ -27,6 +28,34 @@ export const CONTEXT_ARTIFACTS_DOMAIN_NAME = 'bunny_context_artifacts'
 
 /** Default maximum number of artifact index entries rendered in `formatWorkLedgerContext`. */
 export const DEFAULT_MAX_ARTIFACT_INDEX_ENTRIES = 16
+
+/** Strict DSH `per-record` filename key pattern enforced by `storage-json`. */
+export const SAFE_PER_RECORD_KEY_RE = /^[a-zA-Z0-9_-]+$/
+
+/** Maximum raw key length preserved verbatim before hashing for `per-record` storage. */
+export const MAX_SAFE_STORAGE_KEY_LENGTH = 96
+
+/**
+ * Map an arbitrary logical identifier (`sessionId`, `artifactId`, custom memory `id`)
+ * to a deterministic path-safe `per-record` storage key matching `/^[a-zA-Z0-9_-]+$/`.
+ *
+ * Path-safe IDs up to 96 chars that do not collide with the `${prefix}_h_` hash
+ * namespace are preserved verbatim for backward compatibility; all other IDs map
+ * deterministically to `${prefix}_h_${sha256(logicalId).slice(0, 28)}`.
+ */
+export function toSafeStorageKey(prefix: string, logicalId: string): string {
+  const hashPrefix = `${prefix}_h_`
+  if (
+    logicalId.length > 0
+    && logicalId.length <= MAX_SAFE_STORAGE_KEY_LENGTH
+    && SAFE_PER_RECORD_KEY_RE.test(logicalId)
+    && !logicalId.startsWith(hashPrefix)
+  ) {
+    return logicalId
+  }
+  const digest = createHash('sha256').update(logicalId).digest('hex').slice(0, 28)
+  return `${hashPrefix}${digest}`
+}
 
 /** Zod schema for a single Work Ledger plan step. */
 export const PlanStepStatusSchema = zod.enum(['pending', 'in_progress', 'done', 'blocked'])

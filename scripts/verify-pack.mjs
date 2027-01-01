@@ -245,6 +245,11 @@ function checkBundlePackage(tarballPath, entries, manifest) {
     clientJs.includes('__ModuleLoader__') && clientJs.includes('@dsh-bunny/bundle'),
     '@dsh-bunny/bundle: package/dist/client.js missing __ModuleLoader__ registration for @dsh-bunny/bundle',
   )
+  assert.ok(
+    clientJs.includes('sessionPanelActivities')
+      && clientJs.includes('conversation.session.panel.activity.icon'),
+    '@dsh-bunny/bundle: package/dist/client.js missing sessionPanelActivities / activity.icon Session Island integration',
+  )
 
   const patchYaml = runCommand('tar', ['-xOf', tarballPath, 'package/cordis.patch.yml'], REPO_ROOT)
   const patchEntries = extractPatchPluginEntries(patchYaml)

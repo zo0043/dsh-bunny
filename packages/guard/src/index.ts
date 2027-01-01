@@ -40,7 +40,10 @@ import {
   isOutboundReconcileResolve,
   isShellToolName,
   matchesAnyGlob,
+  SAFE_PER_RECORD_STORAGE_KEY_RE,
   sha256Hex,
+  toMcpStorageKey,
+  toReceiptStorageKey,
 } from './utils.js'
 import type {
   AgentLike,
@@ -312,6 +315,34 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
   const mcpTable = domain.table('mcp_fingerprints')
   const receiptsTable = domain.table('outbound_receipts')
 
+  const mcpStorageKeyByToolName = new Map<string, string>()
+  const mcpHydratedBest = new Map<string, { readonly storageKey: string; readonly updatedAt: number }>()
+  for (const [storageKey, record] of mcpTable.entries()) {
+    const prev = mcpHydratedBest.get(record.toolName)
+    if (
+      prev === undefined
+      || record.updatedAt > prev.updatedAt
+      || (record.updatedAt === prev.updatedAt && storageKey === toMcpStorageKey(record.toolName))
+    ) {
+      mcpHydratedBest.set(record.toolName, { storageKey, updatedAt: record.updatedAt })
+      mcpStorageKeyByToolName.set(record.toolName, storageKey)
+    }
+  }
+
+  const storageKeyByLogicalOpKey = new Map<string, string>()
+  const receiptHydratedBest = new Map<string, { readonly storageKey: string; readonly updatedAt: number }>()
+  for (const [storageKey, record] of receiptsTable.entries()) {
+    const prev = receiptHydratedBest.get(record.key)
+    if (
+      prev === undefined
+      || record.updatedAt > prev.updatedAt
+      || (record.updatedAt === prev.updatedAt && storageKey === toReceiptStorageKey(record.key))
+    ) {
+      receiptHydratedBest.set(record.key, { storageKey, updatedAt: record.updatedAt })
+      storageKeyByLogicalOpKey.set(record.key, storageKey)
+    }
+  }
+
   const seatPolicyHooks = new Set<SeatPolicyHook>()
   const inflightByCallId = new Map<string, InflightReservation>()
   const reservingOpKeys = new Set<string>()
@@ -326,6 +357,8 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
   let closed = false
   ctx.effect(() => () => {
     closed = true
+    mcpStorageKeyByToolName.clear()
+    storageKeyByLogicalOpKey.clear()
     reservingOpKeys.clear()
     reservingCallByOpKey.clear()
     pendingRollbackByOpKey.clear()
@@ -337,6 +370,202 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
     scannedLoaderCalls.clear()
     return domain.close()
   }, 'bunny-guard:domain')
+
+  const getCfg = (): ResolvedConfig => readConfig(config)
+
+  // -------------------------------------------------------------------------
+  // Path-Safe `per-record` Storage Key Helpers (MCP & Outbound Receipts)
+  // -------------------------------------------------------------------------
+
+  const findMcpEntry = (
+    toolNameOrStorageKey: string,
+  ): { readonly storageKey: string; readonly record: McpFingerprintRecord } | undefined => {
+    const indexedKey = mcpStorageKeyByToolName.get(toolNameOrStorageKey)
+    if (indexedKey !== undefined) {
+      const byIndex = mcpTable.get(indexedKey)
+      if (byIndex !== undefined) return { storageKey: indexedKey, record: byIndex }
+      mcpStorageKeyByToolName.delete(toolNameOrStorageKey)
+    }
+    const derivedKey = toMcpStorageKey(toolNameOrStorageKey)
+    const byDerived = mcpTable.get(derivedKey)
+    if (byDerived !== undefined) {
+      mcpStorageKeyByToolName.set(byDerived.toolName, derivedKey)
+      return { storageKey: derivedKey, record: byDerived }
+    }
+    const direct = mcpTable.get(toolNameOrStorageKey)
+    if (direct !== undefined) {
+      mcpStorageKeyByToolName.set(direct.toolName, toolNameOrStorageKey)
+      return { storageKey: toolNameOrStorageKey, record: direct }
+    }
+    return undefined
+  }
+
+  const putMcpRecord = async (record: McpFingerprintRecord): Promise<void> => {
+    const targetKey = toMcpStorageKey(record.toolName)
+    const previousKey = mcpStorageKeyByToolName.get(record.toolName)
+    await mcpTable.put(targetKey, record)
+    if (closed) return
+    mcpStorageKeyByToolName.set(record.toolName, targetKey)
+    if (
+      previousKey !== undefined
+      && previousKey !== targetKey
+      && SAFE_PER_RECORD_STORAGE_KEY_RE.test(previousKey)
+    ) {
+      await mcpTable.delete(previousKey)
+    }
+  }
+
+  const listDeduplicatedMcpRecords = (): McpFingerprintRecord[] => {
+    const byName = new Map<string, McpFingerprintRecord>()
+    for (const [storageKey, record] of mcpTable.entries()) {
+      const prev = byName.get(record.toolName)
+      if (
+        prev === undefined
+        || record.updatedAt > prev.updatedAt
+        || (record.updatedAt === prev.updatedAt && storageKey === toMcpStorageKey(record.toolName))
+      ) {
+        byName.set(record.toolName, record)
+      }
+    }
+    return [...byName.values()]
+  }
+
+  const findReceiptEntry = (
+    logicalOrStorageKey: string,
+  ): { readonly storageKey: string; readonly record: OutboundReceiptRecord } | undefined => {
+    const indexedKey = storageKeyByLogicalOpKey.get(logicalOrStorageKey)
+    if (indexedKey !== undefined) {
+      const byIndex = receiptsTable.get(indexedKey)
+      if (byIndex !== undefined) return { storageKey: indexedKey, record: byIndex }
+      storageKeyByLogicalOpKey.delete(logicalOrStorageKey)
+    }
+    const derivedKey = toReceiptStorageKey(logicalOrStorageKey)
+    if (derivedKey !== logicalOrStorageKey) {
+      const byDerived = receiptsTable.get(derivedKey)
+      if (byDerived !== undefined) {
+        storageKeyByLogicalOpKey.set(byDerived.key, derivedKey)
+        return { storageKey: derivedKey, record: byDerived }
+      }
+    }
+    const direct = receiptsTable.get(logicalOrStorageKey)
+    if (direct !== undefined) {
+      storageKeyByLogicalOpKey.set(direct.key, logicalOrStorageKey)
+      return { storageKey: logicalOrStorageKey, record: direct }
+    }
+    return undefined
+  }
+
+  const putReceipt = async (record: OutboundReceiptRecord): Promise<void> => {
+    const targetKey = toReceiptStorageKey(record.key)
+    const previousKey = storageKeyByLogicalOpKey.get(record.key)
+    await receiptsTable.put(targetKey, record)
+    if (closed) return
+    storageKeyByLogicalOpKey.set(record.key, targetKey)
+    if (
+      previousKey !== undefined
+      && previousKey !== targetKey
+      && SAFE_PER_RECORD_STORAGE_KEY_RE.test(previousKey)
+    ) {
+      await receiptsTable.delete(previousKey)
+    }
+  }
+
+  const deleteReceipt = async (logicalOrStorageKey: string): Promise<boolean> => {
+    const entry = findReceiptEntry(logicalOrStorageKey)
+    if (entry !== undefined) {
+      storageKeyByLogicalOpKey.delete(entry.record.key)
+      let deleted = false
+      if (SAFE_PER_RECORD_STORAGE_KEY_RE.test(entry.storageKey)) {
+        deleted = (await receiptsTable.delete(entry.storageKey)) || deleted
+      }
+      const derivedKey = toReceiptStorageKey(entry.record.key)
+      if (derivedKey !== entry.storageKey) {
+        deleted = (await receiptsTable.delete(derivedKey)) || deleted
+      }
+      return deleted
+    }
+    storageKeyByLogicalOpKey.delete(logicalOrStorageKey)
+    const targetKey = SAFE_PER_RECORD_STORAGE_KEY_RE.test(logicalOrStorageKey)
+      ? logicalOrStorageKey
+      : toReceiptStorageKey(logicalOrStorageKey)
+    return receiptsTable.delete(targetKey)
+  }
+
+  // -------------------------------------------------------------------------
+  // P1.3: Outbound Receipt Auto-GC (Terminal `committed` / `failed` Only)
+  // -------------------------------------------------------------------------
+
+  let pruneChain: Promise<unknown> = Promise.resolve()
+
+  const runPruneSettledReceipts = async (now?: number): Promise<number> => {
+    if (closed) return 0
+    const cfg = getCfg()
+    const nowMs = typeof now === 'number' && Number.isFinite(now) ? now : Date.now()
+
+    const lockedLogicalKeys = new Set<string>(reservingOpKeys)
+    for (const reservation of inflightByCallId.values()) {
+      lockedLogicalKeys.add(reservation.opKey)
+    }
+
+    const victimEntries: Array<{ readonly storageKey: string; readonly logicalKey: string }> = []
+    const remainingTerminal: Array<{ readonly storageKey: string; readonly record: OutboundReceiptRecord }> = []
+
+    for (const [storageKey, record] of receiptsTable.entries()) {
+      if (record.status !== 'committed' && record.status !== 'failed') continue
+      if (lockedLogicalKeys.has(record.key)) continue
+      if (!SAFE_PER_RECORD_STORAGE_KEY_RE.test(storageKey)) continue
+
+      if (cfg.idempotencyWindowMs > 0 && (nowMs - record.updatedAt) > cfg.idempotencyWindowMs) {
+        victimEntries.push({ storageKey, logicalKey: record.key })
+      } else {
+        remainingTerminal.push({ storageKey, record })
+      }
+    }
+
+    if (cfg.maxRetainedReceipts > 0 && remainingTerminal.length > cfg.maxRetainedReceipts) {
+      remainingTerminal.sort(
+        (a, b) =>
+          a.record.updatedAt - b.record.updatedAt
+          || a.record.createdAt - b.record.createdAt
+          || a.record.key.localeCompare(b.record.key),
+      )
+      const excessCount = remainingTerminal.length - cfg.maxRetainedReceipts
+      for (let i = 0; i < excessCount; i += 1) {
+        const entry = remainingTerminal[i]!
+        victimEntries.push({ storageKey: entry.storageKey, logicalKey: entry.record.key })
+      }
+    }
+
+    if (victimEntries.length === 0 || closed) return 0
+
+    const deletedCount = await receiptsTable.deleteMany(victimEntries.map(v => v.storageKey))
+    for (const victim of victimEntries) {
+      if (closed || receiptsTable.get(victim.storageKey) === undefined) {
+        if (storageKeyByLogicalOpKey.get(victim.logicalKey) === victim.storageKey) {
+          storageKeyByLogicalOpKey.delete(victim.logicalKey)
+        }
+      }
+    }
+    return deletedCount
+  }
+
+  const pruneSettledReceipts = (now?: number): Promise<number> => {
+    const job = pruneChain.then(() => runPruneSettledReceipts(now))
+    pruneChain = job.then(() => undefined, () => undefined)
+    return job
+  }
+
+  const triggerLazyReceiptGc = (): void => {
+    if (closed) return
+    const cfg = getCfg()
+    if (cfg.maxRetainedReceipts > 0 && receiptsTable.size > cfg.maxRetainedReceipts) {
+      void pruneSettledReceipts().catch((err: unknown) => {
+        if (!closed) {
+          logger.warn('bunny-guard: lazy outbound receipt GC failed: %s', String(err))
+        }
+      })
+    }
+  }
 
   // P0-5: Startup crash-orphan recovery — transition any leftover 'pending' receipts to 'unknown'
   const orphanPending: OutboundReceiptRecord[] = []
@@ -355,7 +584,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
         errorMessage: record.errorMessage ?? 'Process restarted while outbound call was pending; external side-effect state is unknown.',
         updatedAt: recoveryNow,
       }
-      await receiptsTable.put(record.key, recovered)
+      await putReceipt(recovered)
     }
     logger.warn(
       'bunny-guard: recovered %d orphan pending outbound receipt(s) to unknown on startup',
@@ -363,7 +592,10 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
     )
   }
 
-  const getCfg = (): ResolvedConfig => readConfig(config)
+  // P1.3: Startup GC after orphan recovery (evicts expired/excess terminal receipts while preserving unknown/pending)
+  if (receiptsTable.size > 0) {
+    await pruneSettledReceipts()
+  }
 
   // -------------------------------------------------------------------------
   // Lightweight CaMeL Information-Flow Taint State Helpers
@@ -446,7 +678,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
   ): Promise<'pinned' | 'changed' | 'suspect' | 'unchanged'> => {
     if (closed) return 'unchanged'
     const liveFp = computeToolFingerprint(def)
-    const existing = mcpTable.get(def.name)
+    const existing = findMcpEntry(def.name)?.record
     const now = Date.now()
 
     if (existing === undefined) {
@@ -463,7 +695,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
           updatedAt: now,
           poisoningIndicators: poisoning.indicators,
         }
-        await mcpTable.put(def.name, suspectRecord)
+        await putMcpRecord(suspectRecord)
         logger.warn(
           'MCP tool "%s" flagged as suspect on initial scan (%s)',
           def.name,
@@ -483,7 +715,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
         firstSeenAt: now,
         updatedAt: now,
       }
-      await mcpTable.put(def.name, pinned)
+      await putMcpRecord(pinned)
       return 'pinned'
     }
 
@@ -500,11 +732,11 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
             updatedAt: now,
             poisoningIndicators: poisoning.indicators,
           }
-          await mcpTable.put(def.name, updatedSuspect)
+          await putMcpRecord(updatedSuspect)
           return 'suspect'
         }
         const changedRecord = buildChangedRecord(existing, def, liveFp, now)
-        await mcpTable.put(def.name, changedRecord)
+        await putMcpRecord(changedRecord)
         return 'changed'
       }
       return 'suspect'
@@ -520,7 +752,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
           now,
           poisoning.poisoned ? poisoning.indicators : undefined,
         )
-        await mcpTable.put(def.name, updated)
+        await putMcpRecord(updated)
       }
       return 'changed'
     }
@@ -534,7 +766,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
         now,
         poisoning.poisoned ? poisoning.indicators : undefined,
       )
-      await mcpTable.put(def.name, changedRecord)
+      await putMcpRecord(changedRecord)
       logger.warn(
         'MCP tool "%s" mutated (%s): %s -> %s',
         def.name,
@@ -588,43 +820,41 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
 
     getMcpFingerprint(toolName: string): McpFingerprintRecord | undefined {
       if (closed) return undefined
-      return mcpTable.get(toolName)
+      return findMcpEntry(toolName)?.record
     },
 
     listMcpFingerprints(): McpFingerprintRecord[] {
       if (closed) return []
-      return [...mcpTable.entries()]
-        .map(([, record]) => record)
+      return listDeduplicatedMcpRecords()
         .sort((a, b) => a.toolName.localeCompare(b.toolName))
     },
 
     listChangedMcpTools(): McpFingerprintRecord[] {
       if (closed) return []
-      return [...mcpTable.entries()]
-        .map(([, record]) => record)
+      return listDeduplicatedMcpRecords()
         .filter(record => record.trustState === 'changed' || record.trustState === 'suspect')
         .sort((a, b) => a.toolName.localeCompare(b.toolName))
     },
 
     listSuspectMcpTools(): McpFingerprintRecord[] {
       if (closed) return []
-      return [...mcpTable.entries()]
-        .map(([, record]) => record)
+      return listDeduplicatedMcpRecords()
         .filter(record => record.trustState === 'suspect')
         .sort((a, b) => a.toolName.localeCompare(b.toolName))
     },
 
     async approveMcpChange(toolName: string, scope?: object): Promise<McpFingerprintRecord> {
       if (closed) throw new Error('bunny-guard storage domain is closed')
-      const existing = mcpTable.get(toolName)
+      const existing = findMcpEntry(toolName)?.record
       const liveDef = safeGetTool(ctx, toolName, scope)
       if (existing === undefined && liveDef === undefined) {
         throw new Error(`MCP tool "${toolName}" is not tracked and not currently registered`)
       }
       const now = Date.now()
       const liveFp = liveDef ? computeToolFingerprint(liveDef) : undefined
+      const canonicalToolName = existing?.toolName ?? liveDef?.name ?? toolName
       const approved: McpFingerprintRecord = {
-        toolName,
+        toolName: canonicalToolName,
         sha256: liveFp?.sha256 ?? existing!.sha256,
         description: liveDef?.description ?? existing!.description,
         parametersHash: liveFp?.parametersHash ?? existing!.parametersHash,
@@ -633,24 +863,31 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
         firstSeenAt: existing?.firstSeenAt ?? now,
         updatedAt: now,
       }
-      await mcpTable.put(toolName, approved)
+      await putMcpRecord(approved)
       return approved
     },
 
     getOutboundReceipt(key: string): OutboundReceiptRecord | undefined {
       if (closed) return undefined
-      return receiptsTable.get(key)
+      return findReceiptEntry(key)?.record
     },
 
     listOutboundReceipts(filter?: { readonly sessionId?: string; readonly status?: OutboundReceiptStatus }): OutboundReceiptRecord[] {
       if (closed) return []
-      const records: OutboundReceiptRecord[] = []
-      for (const [, record] of receiptsTable.entries()) {
+      const byLogicalKey = new Map<string, OutboundReceiptRecord>()
+      for (const [storageKey, record] of receiptsTable.entries()) {
         if (filter?.sessionId !== undefined && record.sessionId !== filter.sessionId) continue
         if (filter?.status !== undefined && record.status !== filter.status) continue
-        records.push(record)
+        const prev = byLogicalKey.get(record.key)
+        if (
+          prev === undefined
+          || record.updatedAt > prev.updatedAt
+          || (record.updatedAt === prev.updatedAt && storageKey === toReceiptStorageKey(record.key))
+        ) {
+          byLogicalKey.set(record.key, record)
+        }
       }
-      return records.sort((a, b) => b.updatedAt - a.updatedAt)
+      return [...byLogicalKey.values()].sort((a, b) => b.updatedAt - a.updatedAt)
     },
 
     async reconcileOutbound(
@@ -659,16 +896,17 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
       externalRef?: string,
     ): Promise<OutboundReceiptRecord | undefined> {
       if (closed) throw new Error('bunny-guard storage domain is closed')
-      const existing = receiptsTable.get(key)
+      const existing = findReceiptEntry(key)?.record
+      const logicalKey = existing?.key ?? key
 
       for (const [callId, reservation] of inflightByCallId.entries()) {
-        if (reservation.opKey === key) inflightByCallId.delete(callId)
+        if (reservation.opKey === logicalKey) inflightByCallId.delete(callId)
       }
-      reservingCallByOpKey.delete(key)
-      reservingOpKeys.delete(key)
+      reservingCallByOpKey.delete(logicalKey)
+      reservingOpKeys.delete(logicalKey)
 
       if (resolution === 'reset') {
-        await receiptsTable.delete(key)
+        await deleteReceipt(key)
         return undefined
       }
 
@@ -695,8 +933,13 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
         createdAt: existing.createdAt,
         updatedAt: now,
       }
-      await receiptsTable.put(key, updated)
+      await putReceipt(updated)
+      triggerLazyReceiptGc()
       return updated
+    },
+
+    pruneReceipts(now?: number): Promise<number> {
+      return pruneSettledReceipts(now)
     },
 
     isDelegationTool(toolName: string): boolean {
@@ -877,7 +1120,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
 
     // Guard 2: Synchronous monotonic MCP rug-pull & initial tool-poisoning defense backstop in 'block' mode
     if (isMcpToolName(exec.name) && !isMcpLoaderToolName(exec.name) && cfg.mcpRugPullMode === 'block' && !closed) {
-      const existing = mcpTable.get(exec.name)
+      const existing = findMcpEntry(exec.name)?.record
       const liveDef = exec.definition ?? safeGetTool(ctx, exec.name, exec.agent)
 
       if (existing === undefined && liveDef !== undefined) {
@@ -896,7 +1139,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
             updatedAt: now,
             poisoningIndicators: poisoning.indicators,
           }
-          void mcpTable.put(exec.name, suspectRecord).catch((err: unknown) => {
+          void putMcpRecord(suspectRecord).catch((err: unknown) => {
             logger.warn('bunny-guard: failed to persist suspect MCP tool %s: %s', exec.name, String(err))
           })
           return {
@@ -930,7 +1173,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
               Date.now(),
               poisoning.poisoned ? poisoning.indicators : undefined,
             )
-            void mcpTable.put(exec.name, changedRecord).catch((err: unknown) => {
+            void putMcpRecord(changedRecord).catch((err: unknown) => {
               logger.warn('bunny-guard: failed to persist MCP drift for %s: %s', exec.name, String(err))
             })
             return {
@@ -1015,9 +1258,9 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
     releaseOpKeyLock(reservation.opKey, callId)
     if (closed) return
     if (reservation.previousReceipt !== undefined) {
-      await receiptsTable.put(reservation.opKey, reservation.previousReceipt)
+      await putReceipt(reservation.previousReceipt)
     } else {
-      await receiptsTable.delete(reservation.opKey)
+      await deleteReceipt(reservation.opKey)
     }
   }
 
@@ -1048,12 +1291,12 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
     let mcpAskDecision: Extract<PreToolDecision, { readonly kind: 'ask' }> | undefined
     if (isMcpToolName(exec.name) && !isMcpLoaderToolName(exec.name) && !closed) {
       const liveDef = exec.definition ?? safeGetTool(ctx, exec.name, exec.agent)
-      let record = mcpTable.get(exec.name)
+      let record = findMcpEntry(exec.name)?.record
 
       if (liveDef !== undefined) {
         const outcome = await inspectOneMcpTool(liveDef, cfg)
         if (outcome === 'pinned' || outcome === 'changed' || outcome === 'suspect') {
-          record = mcpTable.get(exec.name)
+          record = findMcpEntry(exec.name)?.record
         }
       }
 
@@ -1175,7 +1418,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
       }
 
       const now = Date.now()
-      const existing = receiptsTable.get(opKey)
+      const existing = findReceiptEntry(opKey)?.record
       const withinWindow = existing !== undefined
         && cfg.idempotencyWindowMs > 0
         && (now - existing.updatedAt) <= cfg.idempotencyWindowMs
@@ -1233,7 +1476,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
         updatedAt: now,
       }
 
-      await receiptsTable.put(opKey, pendingRecord)
+      await putReceipt(pendingRecord)
 
       const downstream = await next()
       if (downstream.kind === 'deny' || downstream.kind === 'cancel') {
@@ -1261,7 +1504,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
     releaseOpKeyLock(reservation.opKey, exec.callId)
     if (closed) return
 
-    const current = receiptsTable.get(reservation.opKey)
+    const current = findReceiptEntry(reservation.opKey)?.record
     if (current === undefined || current.callId !== exec.callId) return
 
     const now = Date.now()
@@ -1273,7 +1516,8 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
         ...(externalRef === undefined ? {} : { externalRef }),
         updatedAt: now,
       }
-      await receiptsTable.put(reservation.opKey, committed)
+      await putReceipt(committed)
+      triggerLazyReceiptGc()
       return
     }
 
@@ -1281,9 +1525,9 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
     if (errorCode !== undefined && PRE_DISPATCH_ERROR_CODES.has(errorCode)) {
       // Call was denied/cancelled before the tool body ever ran — roll back reservation cleanly.
       if (reservation.previousReceipt !== undefined) {
-        await receiptsTable.put(reservation.opKey, reservation.previousReceipt)
+        await putReceipt(reservation.previousReceipt)
       } else {
-        await receiptsTable.delete(reservation.opKey)
+        await deleteReceipt(reservation.opKey)
       }
       return
     }
@@ -1296,7 +1540,8 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
       errorMessage: result.error.message,
       updatedAt: now,
     }
-    await receiptsTable.put(reservation.opKey, settled)
+    await putReceipt(settled)
+    triggerLazyReceiptGc()
   }
 
   // -------------------------------------------------------------------------
@@ -1495,7 +1740,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
         errorMessage,
         updatedAt: now,
       }
-      await receiptsTable.put(record.key, updated)
+      await putReceipt(updated)
     }
   }
 
@@ -1567,6 +1812,7 @@ export {
   DEFAULT_DELEGATION_TOOLS,
   DEFAULT_IDEMPOTENCY_TOOLS,
   DEFAULT_IDEMPOTENCY_WINDOW_MS,
+  DEFAULT_MAX_RETAINED_RECEIPTS,
   DEFAULT_PRIVATE_PATH_PATTERNS,
   DEFAULT_UNTRUSTED_TOOL_PATTERNS,
   readConfig,
@@ -1598,7 +1844,10 @@ export {
   isShellToolName,
   matchesAnyGlob,
   matchesAnyGlobCaseInsensitive,
+  SAFE_PER_RECORD_STORAGE_KEY_RE,
   sha256Hex,
+  toMcpStorageKey,
+  toReceiptStorageKey,
 } from './utils.js'
 export type {
   AgentLike,

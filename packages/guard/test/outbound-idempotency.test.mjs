@@ -1,12 +1,25 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   createFullMockHarness,
   emitRequestError,
   emitRequestFinish,
+  SAFE_PER_RECORD_KEY_RE,
   volatile,
 } from '@dsh-bunny/test-utils'
-import { apply, bunnyGuardDomainSpec } from '../dist/index.js'
+import {
+  apply,
+  bunnyGuardDomainSpec,
+  Config,
+  DEFAULT_MAX_RETAINED_RECEIPTS,
+  readConfig,
+  SAFE_PER_RECORD_STORAGE_KEY_RE,
+  toReceiptStorageKey,
+} from '../dist/index.js'
 
 function makeTool(toolName, execute) {
   return {
@@ -530,7 +543,7 @@ describe('Guard 3 — Non-Idempotent Outbound Idempotency, Reconciliation & Retr
     const orphanKey = 'sess-crash:http_post_wire:orphan-1'
     const oldCommittedKey = 'sess-crash:http_post_wire:old-committed-1'
 
-    await preReceipts.put(orphanKey, {
+    await preReceipts.put(toReceiptStorageKey(orphanKey), {
       key: orphanKey,
       sessionId: 'sess-crash',
       toolName: 'http_post_wire',
@@ -540,7 +553,7 @@ describe('Guard 3 — Non-Idempotent Outbound Idempotency, Reconciliation & Retr
       createdAt: staleTimestamp,
       updatedAt: staleTimestamp,
     })
-    await preReceipts.put(oldCommittedKey, {
+    await preReceipts.put(toReceiptStorageKey(oldCommittedKey), {
       key: oldCommittedKey,
       sessionId: 'sess-crash',
       toolName: 'http_post_wire',
@@ -589,7 +602,7 @@ describe('Guard 3 — Non-Idempotent Outbound Idempotency, Reconciliation & Retr
     // Seed an expired unknown receipt by setting window to 1ms and waiting briefly, or directly testing our recovered one after 2ms
     const shortWindowCtx = createFullMockHarness()
     const seedDomain = await shortWindowCtx.storageDomain.open(bunnyGuardDomainSpec)
-    await seedDomain.table('outbound_receipts').put(oldUnknownKey, {
+    await seedDomain.table('outbound_receipts').put(toReceiptStorageKey(oldUnknownKey), {
       key: oldUnknownKey,
       sessionId: 'sess-crash',
       toolName: 'http_post_wire',
@@ -870,6 +883,342 @@ describe('Guard 3 — Non-Idempotent Outbound Idempotency, Reconciliation & Retr
         assert.equal(res03.turn1ErrorCode, 'ERROR')
         assert.equal(res03.turn1ErrorMessage, 'Request ended with "error" while outbound call was pending')
       }
+    }
+  })
+
+  it('P0 per-record: persists colon/dot/slash opKeys via toReceiptStorageKey while keeping logical record.key and legacy lookup/reconcile', async () => {
+    const { ctx, tools, agents, storageDomain } = createFullMockHarness()
+
+    // Pre-seed a legacy path-safe record key directly on disk to verify startup index migration
+    const legacyKey = 'legacy_safe_receipt_1'
+    storageDomain.seed('bunny_guard_state', {
+      tables: {
+        outbound_receipts: {
+          [legacyKey]: {
+            key: legacyKey,
+            sessionId: 'sess:tenant.1/alpha',
+            toolName: 'http_post_order',
+            callId: 'legacy-call-1',
+            canonicalArgsHash: 'hash-legacy',
+            status: 'unknown',
+            errorCode: 'ETIMEDOUT',
+            createdAt: Date.now() - 1000,
+            updatedAt: Date.now() - 1000,
+          },
+        },
+      },
+    })
+
+    let mode = 'timeout'
+    tools.register(makeTool('http_post_order', async () => {
+      if (mode === 'timeout') {
+        const err = new Error('timed out')
+        err.code = 'TOOL_TIMEOUT'
+        throw err
+      }
+      return { ok: true, id: 'ext-path-safe-1' }
+    }))
+
+    await apply(ctx, { requireHumanApprovalForAdminTools: false })
+    const agentHandle = await agents.create({ sessionId: 'sess:tenant.1/alpha' })
+
+    // Verify legacy record hydrated and migrates cleanly without duplicates
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(legacyKey)?.status, 'unknown')
+    await ctx.bunnyGuard.reconcileOutbound(legacyKey, 'committed', 'legacy-ext-1')
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(legacyKey)?.status, 'committed')
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(toReceiptStorageKey(legacyKey))?.key, legacyKey)
+
+    // Custom idempotency_key containing ':', '/', '.' inside a sessionId containing ':' and '/'
+    const customIdemKey = 'org:prod/eu.west:order.v2/123'
+    const expectedOpKey = 'sess:tenant.1/alpha:http_post_order:org:prod/eu.west:order.v2/123'
+    const expectedStorageKey = toReceiptStorageKey(expectedOpKey)
+    assert.equal(SAFE_PER_RECORD_KEY_RE.test(expectedStorageKey), true)
+    assert.equal(SAFE_PER_RECORD_STORAGE_KEY_RE.test(expectedStorageKey), true)
+    assert.equal(expectedStorageKey.startsWith('rcpt_'), true)
+
+    const timedOut = await tools.executeTool({
+      callId: 'safe-1',
+      name: 'http_post_order',
+      arguments: { idempotency_key: customIdemKey, payload: { a: 1 } },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(timedOut.isError, true)
+
+    // Inspect persisted table snapshot: every physical storage key MUST satisfy SAFE_PER_RECORD_KEY_RE!
+    const snap = storageDomain.snapshot('bunny_guard_state')
+    assert.ok(snap)
+    const storedEntries = Object.entries(snap.tables.outbound_receipts ?? {})
+    assert.equal(storedEntries.length, 2)
+    for (const [storageKey] of storedEntries) {
+      assert.equal(SAFE_PER_RECORD_KEY_RE.test(storageKey), true, `physical key "${storageKey}" must be path-safe`)
+    }
+
+    const fetchedByLogical = ctx.bunnyGuard.getOutboundReceipt(expectedOpKey)
+    const fetchedByStorage = ctx.bunnyGuard.getOutboundReceipt(expectedStorageKey)
+    assert.ok(fetchedByLogical)
+    assert.equal(fetchedByLogical.key, expectedOpKey)
+    assert.equal(fetchedByLogical.status, 'unknown')
+    assert.deepEqual(fetchedByStorage, fetchedByLogical)
+
+    // Reconcile via bunny_outbound_reconcile using logical opKey, retry, and commit
+    const recFail = await tools.executeTool({
+      callId: 'safe-rec-fail',
+      name: 'bunny_outbound_reconcile',
+      arguments: { action: 'resolve', key: expectedOpKey, resolution: 'failed' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(recFail.isError, false)
+    assert.equal(recFail.value.record.key, expectedOpKey)
+    assert.equal(recFail.value.record.status, 'failed')
+
+    mode = 'success'
+    const retried = await tools.executeTool({
+      callId: 'safe-2',
+      name: 'http_post_order',
+      arguments: { idempotency_key: customIdemKey, payload: { a: 1 } },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(retried.isError, false)
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(expectedOpKey)?.status, 'committed')
+
+    // Reconcile reset deletes cleanly
+    await ctx.bunnyGuard.reconcileOutbound(expectedOpKey, 'reset')
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(expectedOpKey), undefined)
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(expectedStorageKey), undefined)
+
+    await ctx.dispose()
+  })
+
+  it('P1.3: pruneReceipts & lazy auto-GC evict expired and excess committed/failed receipts while preserving 100% of pending and unknown receipts', async () => {
+    const { ctx, tools, agents, storageDomain } = createFullMockHarness()
+
+    let mode = 'success'
+    let releaseInflight
+    const inflightStarted = new Promise((resolve) => {
+      tools.register(makeTool('http_post_gc', async (args) => {
+        if (args.idempotency_key === 'inflight-locked') {
+          resolve()
+          await new Promise((r) => { releaseInflight = r })
+          return { ok: true, id: 'locked-done' }
+        }
+        if (mode === 'fail') {
+          const err = new Error('validation failed')
+          err.code = 'HTTP_400'
+          throw err
+        }
+        if (mode === 'timeout') {
+          const err = new Error('gateway timeout')
+          err.code = 'TOOL_TIMEOUT'
+          throw err
+        }
+        return { ok: true, id: `ok-${args.idempotency_key}` }
+      }))
+    })
+
+    // Seed pre-existing stale records to test startup GC too: 1 expired committed + 1 ancient unknown + 1 orphan pending
+    const oldTs = Date.now() - 120_000
+    const startupStaleCommitted = 'sess-gc:http_post_gc:startup-expired'
+    const startupUnknown = 'sess-gc:http_post_gc:startup-unknown'
+    const startupOrphanPending = 'sess-gc:http_post_gc:startup-orphan'
+    storageDomain.seed('bunny_guard_state', {
+      tables: {
+        outbound_receipts: {
+          [toReceiptStorageKey(startupStaleCommitted)]: {
+            key: startupStaleCommitted,
+            sessionId: 'sess-gc',
+            toolName: 'http_post_gc',
+            callId: 'st-1',
+            canonicalArgsHash: 'h1',
+            status: 'committed',
+            createdAt: oldTs,
+            updatedAt: oldTs,
+          },
+          [toReceiptStorageKey(startupUnknown)]: {
+            key: startupUnknown,
+            sessionId: 'sess-gc',
+            toolName: 'http_post_gc',
+            callId: 'st-2',
+            canonicalArgsHash: 'h2',
+            status: 'unknown',
+            errorCode: 'TOOL_TIMEOUT',
+            createdAt: oldTs,
+            updatedAt: oldTs,
+          },
+          [toReceiptStorageKey(startupOrphanPending)]: {
+            key: startupOrphanPending,
+            sessionId: 'sess-gc',
+            toolName: 'http_post_gc',
+            callId: 'st-3',
+            canonicalArgsHash: 'h3',
+            status: 'pending',
+            createdAt: oldTs,
+            updatedAt: oldTs,
+          },
+        },
+      },
+    })
+
+    const maxRetainedVol = volatile(3)
+    const windowVol = volatile(60_000)
+    await apply(ctx, {
+      maxRetainedReceipts: maxRetainedVol,
+      idempotencyWindowMs: windowVol,
+    })
+
+    // Startup GC removed stale committed, preserved ancient unknown and recovered orphan pending -> unknown!
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(startupStaleCommitted), undefined)
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(startupUnknown)?.status, 'unknown')
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(startupOrphanPending)?.status, 'unknown')
+
+    const agentHandle = await agents.create({ sessionId: 'sess-gc' })
+
+    // Create 1 unknown receipt via runtime timeout
+    mode = 'timeout'
+    await tools.executeTool({
+      callId: 'gc-unk',
+      name: 'http_post_gc',
+      arguments: { idempotency_key: 'runtime-unknown' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+
+    // Start 1 inflight pending receipt (locked in reservingOpKeys)
+    mode = 'success'
+    const inflightPromise = tools.executeTool({
+      callId: 'gc-inflight',
+      name: 'http_post_gc',
+      arguments: { idempotency_key: 'inflight-locked' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    await inflightStarted
+
+    // Create 5 terminal receipts (4 committed + 1 failed) spaced slightly apart so updatedAt ordering is deterministic
+    const terminalKeys = []
+    for (let i = 1; i <= 5; i += 1) {
+      mode = i === 2 ? 'fail' : 'success'
+      const idem = `term-${i}`
+      await tools.executeTool({
+        callId: `gc-term-${i}`,
+        name: 'http_post_gc',
+        arguments: { idempotency_key: idem },
+        agent: agentHandle.agent,
+        signal: new AbortController().signal,
+      })
+      terminalKeys.push(`sess-gc:http_post_gc:${idem}`)
+      await new Promise(r => setTimeout(r, 3))
+    }
+
+    // Flush microtasks for non-blocking lazy GC triggered on settlement (receiptsTable.size > 3)
+    await new Promise(r => setTimeout(r, 15))
+    // Wait on explicit pruneReceipts() to guarantee any queued chain finished
+    await ctx.bunnyGuard.pruneReceipts()
+
+    const retainedAfterAutoGc = ctx.bunnyGuard.listOutboundReceipts({ sessionId: 'sess-gc' })
+    const unknownOrPendingCount = retainedAfterAutoGc.filter(r => r.status === 'unknown' || r.status === 'pending').length
+    const terminalCount = retainedAfterAutoGc.filter(r => r.status === 'committed' || r.status === 'failed').length
+
+    // 3 unknown (startupUnknown, startupOrphanPending, runtime-unknown) + 1 pending (inflight-locked) MUST all be intact!
+    assert.equal(unknownOrPendingCount, 4, '100% of pending and unknown receipts must survive GC')
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt('sess-gc:http_post_gc:inflight-locked')?.status, 'pending')
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt('sess-gc:http_post_gc:runtime-unknown')?.status, 'unknown')
+    // Only the newest 3 terminal receipts remain!
+    assert.equal(terminalCount, 3)
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(terminalKeys[0]), undefined)
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(terminalKeys[1]), undefined)
+    assert.ok(ctx.bunnyGuard.getOutboundReceipt(terminalKeys[2]))
+    assert.ok(ctx.bunnyGuard.getOutboundReceipt(terminalKeys[3]))
+    assert.ok(ctx.bunnyGuard.getOutboundReceipt(terminalKeys[4]))
+
+    // Live volatile toggle: lowering cap to 1 via pruneReceipts() keeps only newest 1 terminal, still preserving all pending/unknown!
+    maxRetainedVol.set(1)
+    const evictedCount = await ctx.bunnyGuard.pruneReceipts()
+    assert.equal(evictedCount, 2)
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(terminalKeys[2]), undefined)
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(terminalKeys[3]), undefined)
+    assert.ok(ctx.bunnyGuard.getOutboundReceipt(terminalKeys[4]))
+    assert.equal(ctx.bunnyGuard.listOutboundReceipts({ status: 'unknown' }).length, 3)
+    assert.equal(ctx.bunnyGuard.listOutboundReceipts({ status: 'pending' }).length, 1)
+
+    // TTL expiration via pruneReceipts(futureNow): removes remaining terminal receipt while STILL keeping pending & unknown!
+    const ttlEvicted = await ctx.bunnyGuard.pruneReceipts(Date.now() + 120_000)
+    assert.equal(ttlEvicted, 1)
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(terminalKeys[4]), undefined)
+    assert.equal(ctx.bunnyGuard.listOutboundReceipts({ status: 'unknown' }).length, 3)
+    assert.equal(ctx.bunnyGuard.listOutboundReceipts({ status: 'pending' }).length, 1)
+
+    // Settle inflight call cleanly with maxRetainedReceipts=0 (disables count cap)
+    maxRetainedVol.set(0)
+    releaseInflight()
+    await inflightPromise
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt('sess-gc:http_post_gc:inflight-locked')?.status, 'committed')
+
+    await ctx.dispose()
+  })
+
+  it('Config exposes all 14 .volatile() fields and passes real DSH volatileForm(Config)', () => {
+    const expectedFields = [
+      'enforceOneLevelDelegation',
+      'maxDelegationDepth',
+      'extraDelegationTools',
+      'mcpRugPullMode',
+      'mcpPinOnFirstSeen',
+      'idempotencyTools',
+      'idempotencyWindowMs',
+      'maxRetainedReceipts',
+      'warnShellOutboundPatterns',
+      'requireHumanApprovalForAdminTools',
+      'reconcileRequiredNeverExpires',
+      'enforceLethalTrifecta',
+      'untrustedToolPatterns',
+      'privatePathPatterns',
+    ]
+
+    const dictKeys = Object.keys(Config.dict ?? {})
+    assert.equal(dictKeys.length, 14)
+    assert.deepEqual(dictKeys, expectedFields)
+    for (const field of expectedFields) {
+      assert.equal(Config.dict[field]?.meta?.volatile, true, `field "${field}" must carry .volatile()`)
+    }
+
+    const defaults = readConfig(Config({}))
+    assert.equal(DEFAULT_MAX_RETAINED_RECEIPTS, 500)
+    assert.equal(defaults.maxRetainedReceipts, 500)
+    const capVol = volatile(42)
+    assert.equal(readConfig({ maxRetainedReceipts: capVol }).maxRetainedReceipts, 42)
+    capVol.set(0)
+    assert.equal(readConfig({ maxRetainedReceipts: capVol }).maxRetainedReceipts, 0)
+
+    const testDir = path.dirname(fileURLToPath(import.meta.url))
+    const guardDistIndex = path.resolve(testDir, '../dist/index.js')
+    const dshRoot = process.env.DSH_REPO_PATH
+      || process.env.DSH_HARNESS_ROOT
+      || path.resolve(testDir, '../../../../deepseek-harness')
+    const tsxEsm = path.join(dshRoot, 'node_modules/tsx/dist/esm/index.mjs')
+    const dshTsconfig = path.join(dshRoot, 'tsconfig.json')
+
+    if (fs.existsSync(tsxEsm) && fs.existsSync(dshTsconfig)) {
+      const checkScript = `
+        import assert from 'node:assert/strict';
+        import { volatileForm, isVolatilePath } from '${path.join(dshRoot, 'packages/settings/settings/src/schema.ts')}';
+        import * as guardPkg from '${guardDistIndex}';
+
+        const form = volatileForm(guardPkg.Config);
+        assert.ok(form, 'volatileForm(Config) must return a live-editable form schema');
+        const fields = Object.keys(form.dict ?? {});
+        assert.equal(fields.length, 14);
+        assert.deepEqual(fields, ${JSON.stringify(expectedFields)});
+        for (const field of fields) {
+          assert.equal(isVolatilePath(guardPkg.Config, [field]), true, 'isVolatilePath failed for ' + field);
+        }
+      `
+      execFileSync(process.execPath, ['--import', tsxEsm, '--input-type=module', '-e', checkScript], {
+        env: { ...process.env, TSX_TSCONFIG_PATH: dshTsconfig },
+        stdio: 'pipe',
+      })
     }
   })
 })

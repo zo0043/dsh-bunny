@@ -6,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   createFullMockHarness,
+  createInMemoryDomainFacility,
   createMockContext,
   createMockLlm,
   createMockSessions,
@@ -16,10 +17,14 @@ import {
 } from '@dsh-bunny/test-utils'
 import {
   apply,
+  BM25_TOKEN_CACHE_MAX_ENTRIES,
   BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC,
   computeBm25Scores,
   Config,
+  CONTEXT_ARTIFACTS_DOMAIN_NAME,
   cosineSimilarity,
+  createPersonalMemoryStore,
+  DEFAULT_CONFIG,
   deriveRepoScope,
   MEMORY_PRIVILEGED_DENIED_CODE,
   MEMORY_PRUNE_TOOL_NAME,
@@ -27,8 +32,11 @@ import {
   normalizeMemoryKey,
   PERSONAL_MEMORY_CONTEXT_NAME,
   PERSONAL_MEMORY_DOMAIN_NAME,
+  SAFE_PER_RECORD_KEY_RE,
   tokenizeForBm25,
+  toSafeStorageKey,
   WORK_LEDGER_CONTEXT_NAME,
+  WORK_LEDGER_DOMAIN_NAME,
 } from '../dist/index.js'
 
 const DSH_ALLOWED_SCHEMA_KEYS = new Set([
@@ -1536,4 +1544,487 @@ test('B3 v0.2: passes real upstream DSH volatileForm, defineDomain, assertToolDe
     })
   }
 })
+
+test('P0 per-record key safety: custom colon/dot/slash IDs across Work Ledger, Context Artifacts, and Personal Memory persist and recall cleanly', async () => {
+  // Pure toSafeStorageKey contract checks
+  assert.equal(toSafeStorageKey('fact', 'fact_seeded'), 'fact_seeded')
+  assert.equal(toSafeStorageKey('sess', 'session-alpha_1'), 'session-alpha_1')
+  assert.match(toSafeStorageKey('fact', 'fact:pkg.manager'), /^fact_h_[0-9a-f]{28}$/)
+  assert.match(toSafeStorageKey('fact', 'fact_h_manual_collision_guard'), /^fact_h_[0-9a-f]{28}$/)
+  assert.notEqual(
+    toSafeStorageKey('fact', 'fact_h_manual_collision_guard'),
+    'fact_h_manual_collision_guard',
+    'reserved hash prefix must re-hash to prevent collisions',
+  )
+  assert.match(toSafeStorageKey('sess', 'a'.repeat(120)), /^sess_h_[0-9a-f]{28}$/)
+
+  const harness = createFullMockHarness()
+  await apply(harness.ctx, { autoConsolidateEpisodes: true })
+  const state = harness.ctx.bunnyState
+
+  const unsafeSessionId = 'session:colon:1'
+  const childSessionId = 'agent/child.worker.1'
+  const repoCwd = '/workspace/repos/key-safety'
+
+  // 1. bunny_work_ledger with colon and slash/dot session IDs
+  await state.upsertLedger(unsafeSessionId, {
+    goal: 'Persist colon session ledger',
+    planSteps: [{ id: 'step-1', title: 'Validate per-record key', status: 'in_progress', required: true }],
+  })
+  await state.recordEvidence(unsafeSessionId, '/workspace/src/service.ts')
+  await state.recordMutation(unsafeSessionId, ['/workspace/src/memory.ts'])
+  const verifiedLedger = await state.setVerificationStatus(unsafeSessionId, 'passed', 'Green under strict key regex')
+  assert.equal(verifiedLedger.verificationStatus, 'passed')
+  assert.equal(state.isVerificationCurrent(unsafeSessionId), true)
+  assert.match(state.formatLedgerContext(unsafeSessionId), /Persist colon session ledger/)
+
+  await state.upsertLedger(childSessionId, { goal: 'Child worker task' })
+  assert.equal(state.getLedger(childSessionId)?.goal, 'Child worker task')
+
+  // Verify raw storage keys in bunny_work_ledger strictly satisfy SAFE_PER_RECORD_KEY_RE
+  const ledgerSnapshot = harness.storageDomain.snapshot(WORK_LEDGER_DOMAIN_NAME)
+  assert.ok(ledgerSnapshot)
+  const rawLedgerKeys = Object.keys(ledgerSnapshot.tables.ledgers ?? {})
+  assert.equal(rawLedgerKeys.length, 2)
+  for (const rawKey of rawLedgerKeys) {
+    assert.match(rawKey, SAFE_PER_RECORD_KEY_RE)
+  }
+
+  // 2. bunny_context_artifacts with unsafe sessionId and unsafe artifact query
+  const artifact = await state.offloadArtifact(unsafeSessionId, {
+    title: 'Colon session trace',
+    summary: 'Trace output for session:colon:1',
+    content: 'raw trace content',
+    tags: ['trace'],
+  })
+  assert.equal(state.listArtifacts(unsafeSessionId).length, 1)
+  const recalledArt = state.recallArtifact(unsafeSessionId, artifact.artifactId)
+  assert.equal(recalledArt?.sessionId, unsafeSessionId)
+  assert.equal(recalledArt?.content, 'raw trace content')
+  assert.equal(state.recallArtifact(unsafeSessionId, 'art:unsafe/query.txt'), undefined)
+
+  const artifactSnapshot = harness.storageDomain.snapshot(CONTEXT_ARTIFACTS_DOMAIN_NAME)
+  for (const rawKey of Object.keys(artifactSnapshot?.tables.artifacts ?? {})) {
+    assert.match(rawKey, SAFE_PER_RECORD_KEY_RE)
+  }
+
+  // 3. bunny_personal_memory with custom colon/dot/slash IDs + quarantine approval + outcome + deletion
+  const customFact = await state.rememberFact({
+    id: 'fact:pkg.manager',
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'preference',
+    key: 'package_manager',
+    value: 'pnpm@9',
+  })
+  assert.equal(customFact.id, 'fact:pkg.manager')
+
+  const customProc = await state.upsertProcedure({
+    id: 'proc:deploy/blue.green',
+    cwd: repoCwd,
+    scope: 'repo',
+    triggerPattern: 'deploying production',
+    ruleText: 'Run canary smoke checks before flipping traffic.',
+  })
+  assert.equal(customProc.id, 'proc:deploy/blue.green')
+
+  const customEp = await state.recordEpisode({
+    id: 'ep:sess.1/alpha',
+    sessionId: unsafeSessionId,
+    cwd: repoCwd,
+    summary: 'Recovered from colon key bug',
+    outcome: 'passed',
+    lessons: ['Always hash unsafe per-record storage keys'],
+  })
+  assert.equal(customEp.id, 'ep:sess.1/alpha')
+  assert.equal(customEp.sessionId, unsafeSessionId)
+
+  // Quarantined custom colon/dot ID approves & promotes cleanly
+  const quarantinedFact = await state.rememberFact({
+    id: 'fact:quarantined.dot/1',
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'fact',
+    key: 'ci_runner',
+    value: 'ubuntu-24.04',
+    forceQuarantine: true,
+    taintSources: ['external_ci'],
+  })
+  assert.equal(quarantinedFact.id, 'fact:quarantined.dot/1')
+  assert.equal(quarantinedFact.quarantined, true)
+
+  const approved = await state.approveQuarantinedMemory('fact:quarantined.dot/1', 'approve')
+  assert.equal(approved.status, 'approved')
+  assert.equal(approved.id, 'fact:quarantined.dot/1')
+  assert.equal(approved.quarantined, false)
+
+  // Outcome updates and recall work seamlessly with original logical IDs
+  const outcomeUpdates = await state.recordMemoryOutcome(['fact:pkg.manager', 'proc:deploy/blue.green'], 'positive')
+  assert.equal(outcomeUpdates.length, 2)
+
+  // Delete one custom ID cleanly
+  const deletedEp = await state.forgetMemory('ep:sess.1/alpha')
+  assert.equal(deletedEp.deleted, true)
+  assert.deepEqual(deletedEp.deletedIds, ['ep:sess.1/alpha'])
+
+  // Every raw storage key in all 3 bunny_personal_memory tables must satisfy SAFE_PER_RECORD_KEY_RE
+  const memSnapshot = harness.storageDomain.snapshot(PERSONAL_MEMORY_DOMAIN_NAME)
+  assert.ok(memSnapshot)
+  for (const tableName of ['profile_facts', 'procedures', 'episodes']) {
+    for (const rawKey of Object.keys(memSnapshot.tables[tableName] ?? {})) {
+      assert.match(rawKey, SAFE_PER_RECORD_KEY_RE, `${tableName} key ${rawKey} must be path-safe`)
+    }
+  }
+
+  // Persist across dispose -> reopen
+  await harness.ctx.dispose()
+  const ctx2 = createMockContext({
+    services: {
+      storageDomain: harness.storageDomain,
+      sessions: createMockSessions(),
+      systemPrompt: createMockSystemPrompt(),
+      tokenMeter: createMockTokenMeter(),
+      llm: createMockLlm(),
+    },
+  })
+  await apply(ctx2, {})
+
+  assert.equal(ctx2.bunnyState.getLedger(unsafeSessionId)?.goal, 'Persist colon session ledger')
+  assert.equal(ctx2.bunnyState.recallArtifact(unsafeSessionId, artifact.artifactId)?.content, 'raw trace content')
+  const recalledAfterRestart = ctx2.bunnyState.recallMemory({ cwd: repoCwd })
+  const reopenedFact = recalledAfterRestart.find(item => item.id === 'fact:pkg.manager')
+  const reopenedProc = recalledAfterRestart.find(item => item.id === 'proc:deploy/blue.green')
+  const reopenedPromoted = recalledAfterRestart.find(item => item.id === 'fact:quarantined.dot/1')
+  assert.equal(reopenedFact?.fact?.value, 'pnpm@9')
+  assert.equal(reopenedFact?.fact?.recallCount, 1)
+  assert.equal(reopenedProc?.procedure?.successCount, 1)
+  assert.equal(reopenedPromoted?.fact?.value, 'ubuntu-24.04')
+  assert.equal(recalledAfterRestart.some(item => item.id === 'ep:sess.1/alpha'), false)
+
+  await ctx2.dispose()
+})
+
+test('P1.1: BM25 token cache safety, O(1) prompt context revision cache hit/invalidation, and throttled lazy prune', async () => {
+  // 1. BM25 token cache returns independent arrays and scales past cache cap cleanly
+  const firstTokens = tokenizeForBm25('deployKubernetesHelmChart')
+  assert.deepEqual(firstTokens, ['deploy', 'kubernetes', 'helm', 'chart'])
+  firstTokens.push('corrupted_mutation')
+  assert.deepEqual(
+    tokenizeForBm25('deployKubernetesHelmChart'),
+    ['deploy', 'kubernetes', 'helm', 'chart'],
+    'mutating returned token array must not corrupt BM25 token cache',
+  )
+
+  // Fill past BM25_TOKEN_CACHE_MAX_ENTRIES to exercise bounded eviction without errors
+  for (let i = 0; i < BM25_TOKEN_CACHE_MAX_ENTRIES + 32; i += 1) {
+    const res = tokenizeForBm25(`cacheEntry_${i} camelCaseTerm`)
+    assert.equal(res.length, 6)
+  }
+
+  // 2. O(1) revision cache hit (0 table entries() scans) + immediate invalidation on every mutation
+  const facility = createInMemoryDomainFacility()
+  const domain = await facility.open(BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC)
+
+  const scanCounts = { profile_facts: 0, procedures: 0, episodes: 0 }
+  const instrumentTable = (table, name) => ({
+    get: key => table.get(key),
+    entries() {
+      scanCounts[name] += 1
+      return table.entries()
+    },
+    keys: () => table.keys(),
+    get size() {
+      return table.size
+    },
+    put: (key, value) => table.put(key, value),
+    delete: key => table.delete(key),
+    deleteMany: keys => table.deleteMany(keys),
+    update: (key, fn) => table.update(key, fn),
+  })
+
+  const store = createPersonalMemoryStore({
+    profileFactsTable: instrumentTable(domain.table('profile_facts'), 'profile_facts'),
+    proceduresTable: instrumentTable(domain.table('procedures'), 'procedures'),
+    episodesTable: instrumentTable(domain.table('episodes'), 'episodes'),
+    getConfig: () => DEFAULT_CONFIG,
+  })
+
+  const repoCwd = '/workspace/repos/prompt-cache'
+  const fact1 = await store.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'preference',
+    key: 'pkg_mgr',
+    value: 'pnpm',
+  })
+  const fact2 = await store.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'stack',
+    key: 'lang',
+    value: 'TypeScript',
+  })
+
+  // First call misses cache & scans tables
+  scanCounts.profile_facts = 0
+  scanCounts.procedures = 0
+  scanCounts.episodes = 0
+  const out1 = store.formatPersonalMemoryContext({ cwd: repoCwd, goalQuery: 'setup workspace' })
+  assert.match(out1, /pnpm/)
+  assert.match(out1, /TypeScript/)
+  assert.ok(scanCounts.profile_facts > 0)
+
+  // Repeated calls (including whitespace-normalized goalQuery) MUST be O(1) with 0 table scans & byte-identical
+  scanCounts.profile_facts = 0
+  scanCounts.procedures = 0
+  scanCounts.episodes = 0
+  const out2 = store.formatPersonalMemoryContext({ cwd: repoCwd, goalQuery: '  setup   workspace ' })
+  const out3 = store.formatPersonalMemoryContext({ cwd: repoCwd, goalQuery: 'setup workspace' })
+  assert.equal(out2, out1)
+  assert.equal(out3, out1)
+  assert.equal(scanCounts.profile_facts, 0, 'O(1) prompt cache hit must not scan profile_facts')
+  assert.equal(scanCounts.procedures, 0, 'O(1) prompt cache hit must not scan procedures')
+  assert.equal(scanCounts.episodes, 0, 'O(1) prompt cache hit must not scan episodes')
+
+  // Invalidation 1: rememberFact invalidates immediately
+  await store.rememberFact({
+    cwd: repoCwd,
+    scope: 'repo',
+    category: 'constraint',
+    key: 'tests',
+    value: 'run node:test',
+  })
+  const afterRemember = store.formatPersonalMemoryContext({ cwd: repoCwd, goalQuery: 'setup workspace' })
+  assert.notEqual(afterRemember, out1)
+  assert.match(afterRemember, /run node:test/)
+
+  // Invalidation 2: recordMemoryOutcome invalidates immediately
+  await store.recordMemoryOutcome([fact1.id], 'negative')
+  const beforePosOutcome = store.formatPersonalMemoryContext({
+    cwd: repoCwd,
+    goalQuery: 'setup workspace',
+    maxFacts: 1,
+  })
+  assert.doesNotMatch(beforePosOutcome, /pnpm/)
+
+  // Re-calling with same args hits O(1) cache (0 scans)
+  scanCounts.profile_facts = 0
+  assert.equal(
+    store.formatPersonalMemoryContext({ cwd: repoCwd, goalQuery: 'setup workspace', maxFacts: 1 }),
+    beforePosOutcome,
+  )
+  assert.equal(scanCounts.profile_facts, 0)
+
+  // Boost fact1 twice so utilityScore > 1.0 -> cache invalidates immediately and fact1 surfaces to #1
+  await store.recordMemoryOutcome([fact1.id], 'positive')
+  await store.recordMemoryOutcome([fact1.id], 'positive')
+  scanCounts.profile_facts = 0
+  const afterOutcome = store.formatPersonalMemoryContext({
+    cwd: repoCwd,
+    goalQuery: 'setup workspace',
+    maxFacts: 1,
+  })
+  assert.ok(scanCounts.profile_facts > 0, 'recordMemoryOutcome must bump memoryRevision and invalidate cache')
+  assert.notEqual(afterOutcome, beforePosOutcome)
+  assert.match(afterOutcome, /pnpm/, 'positively rewarded fact1 must overtake lower-utility facts')
+
+  // Invalidation 3: forgetMemory invalidates immediately
+  await store.forgetMemory(fact2.id)
+  const afterForget = store.formatPersonalMemoryContext({ cwd: repoCwd, goalQuery: 'setup workspace' })
+  assert.doesNotMatch(afterForget, /TypeScript/)
+  assert.match(afterForget, /pnpm/)
+
+  // Invalidation 4: goalQuery change recomputes under tight budget & caches the new key in O(1)
+  await store.upsertProcedure({
+    cwd: repoCwd,
+    scope: 'repo',
+    triggerPattern: 'fixing database locks',
+    ruleText: 'Use WAL mode for SQLite.',
+  })
+  await store.upsertProcedure({
+    cwd: repoCwd,
+    scope: 'repo',
+    triggerPattern: 'debugging CSS layout',
+    ruleText: 'Inspect grid template columns.',
+  })
+  const goalDb1 = store.formatPersonalMemoryContext({
+    cwd: repoCwd,
+    maxProcedures: 1,
+    goalQuery: 'database locks WAL',
+  })
+  const goalCss = store.formatPersonalMemoryContext({
+    cwd: repoCwd,
+    maxProcedures: 1,
+    goalQuery: 'CSS layout grid',
+  })
+  assert.match(goalDb1, /Use WAL mode/)
+  assert.match(goalCss, /Inspect grid template/)
+
+  scanCounts.profile_facts = 0
+  scanCounts.procedures = 0
+  scanCounts.episodes = 0
+  const goalDb2 = store.formatPersonalMemoryContext({
+    cwd: repoCwd,
+    maxProcedures: 1,
+    goalQuery: 'database locks WAL',
+  })
+  assert.equal(goalDb2, goalDb1)
+  assert.equal(scanCounts.procedures, 0, 'distinct goalQuery cache entries must both hit in O(1)')
+
+  // Explicit opts.now time-travel bypasses cache when TTL eviction triggers (non-immune records expire; high-utility user_explicit fact1 survives)
+  const futureOut = store.formatPersonalMemoryContext({
+    cwd: repoCwd,
+    goalQuery: 'database locks WAL',
+    now: Date.now() + 120 * 86_400_000,
+  })
+  assert.doesNotMatch(futureOut, /run node:test/, 'expired normal fact must bypass cache and be excluded')
+  assert.doesNotMatch(futureOut, /Use WAL mode/, 'expired procedure must bypass cache and be excluded')
+  assert.match(futureOut, /pnpm/, 'user_explicit fact with utilityScore >= 2.0 remains immune to memoryTtlDays')
+
+  store.markClosed()
+  await domain.close()
+})
+
+test('P1.1: goalQuery-aware BM25 boosting surfaces task-relevant procedures & episodes under tight budgets and systemPrompt integration', async () => {
+  const harness = createFullMockHarness()
+  await apply(harness.ctx, {})
+  const state = harness.ctx.bunnyState
+  const repoCwd = '/workspace/repos/goal-boost'
+
+  // Seed target kubernetes procedure FIRST so any clock tick gives unrelated procedures >= updatedAt (and < id)
+  await state.upsertProcedure({
+    id: 'proc_99_k8s',
+    cwd: repoCwd,
+    scope: 'repo',
+    triggerPattern: 'kubernetes helm rollback failure',
+    ruleText: 'Inspect helm release history and run kubectl rollout undo.',
+    verified: true,
+  })
+
+  // Seed unrelated procedures of identical utilityScore=1.0
+  const unrelatedTriggers = [
+    ['alpha CSS styling', 'Use Tailwind utility classes for layout.'],
+    ['beta GraphQL schema', 'Regenerate client fragments after schema updates.'],
+    ['gamma Dockerfile build', 'Pin alpine base image digests in Dockerfile.'],
+    ['delta Redis cache', 'Set TTL on ephemeral session keys.'],
+  ]
+  for (let i = 0; i < unrelatedTriggers.length; i += 1) {
+    const [triggerPattern, ruleText] = unrelatedTriggers[i]
+    await state.upsertProcedure({
+      id: `proc_0${i + 1}`,
+      cwd: repoCwd,
+      scope: 'repo',
+      triggerPattern,
+      ruleText,
+      verified: true,
+    })
+  }
+
+  // Seed unrelated + relevant episodes of identical utilityScore=1.0 (unrelated is slightly newer)
+  const epNow = Date.now()
+  await state.recordEpisode({
+    id: 'ep_01_unrelated',
+    sessionId: 'sess-ep-1',
+    cwd: repoCwd,
+    summary: 'Updated README badge formatting',
+    outcome: 'passed',
+    lessons: ['Verify markdown links'],
+    timestamp: epNow - 1000,
+  })
+  await state.recordEpisode({
+    id: 'ep_02_k8s',
+    sessionId: 'sess-ep-2',
+    cwd: repoCwd,
+    summary: 'Fixed kubernetes helm rollback timeout',
+    outcome: 'passed',
+    lessons: ['Wait for readinessProbe before marking helm release healthy'],
+    timestamp: epNow - 2000,
+  })
+
+  // 1. Without goalQuery under tight maxProcedures=2 / maxEpisodes=1: unrelated items dominate
+  const unboosted = state.formatPersonalMemoryContext({
+    cwd: repoCwd,
+    maxProcedures: 2,
+    maxEpisodes: 1,
+  })
+  assert.doesNotMatch(unboosted, /kubectl rollout undo/)
+  assert.doesNotMatch(unboosted, /readinessProbe/)
+
+  // 2. With goalQuery: task-relevant kubernetes procedure & episode surface to #1 despite equal utility!
+  const boosted = state.formatPersonalMemoryContext({
+    cwd: repoCwd,
+    maxProcedures: 2,
+    maxEpisodes: 1,
+    goalQuery: 'Debug kubernetes helm rollback timeout',
+  })
+  assert.match(boosted, /Inspect helm release history and run kubectl rollout undo/)
+  assert.match(boosted, /Fixed kubernetes helm rollback timeout/)
+
+  // 3. Tight maxChars budget (even when count caps aren't exceeded) promotes relevant entry before truncation
+  const tightCharsCtx = state.formatPersonalMemoryContext({
+    cwd: repoCwd,
+    maxFacts: 8,
+    maxProcedures: 6,
+    maxEpisodes: 4,
+    maxChars: 220,
+    goalQuery: 'kubernetes helm rollback',
+  })
+  assert.ok(tightCharsCtx.length <= 220)
+  assert.match(tightCharsCtx, /kubectl rollout undo/)
+
+  // 4. Backward compatibility when all memories fit within counts & maxChars
+  const fittingNoGoal = state.formatPersonalMemoryContext({
+    cwd: repoCwd,
+    maxProcedures: 10,
+    maxEpisodes: 10,
+    maxChars: 4000,
+  })
+  const fittingWithGoal = state.formatPersonalMemoryContext({
+    cwd: repoCwd,
+    maxProcedures: 10,
+    maxEpisodes: 10,
+    maxChars: 4000,
+    goalQuery: 'kubernetes helm rollback',
+  })
+  assert.equal(fittingWithGoal, fittingNoGoal, 'when all records fit, output must remain identical')
+
+  // 5. End-to-end systemPrompt.context integration reads active session ledger goal automatically
+  const agent = harness.agents.createMockAgent({ id: 'sess-goal-prompt', header: { cwd: repoCwd } })
+  // Add 3 more unrelated procedures so total procedures = 8 (> default maxProcedures=6)
+  await state.upsertProcedure({
+    id: 'proc_05',
+    cwd: repoCwd,
+    scope: 'repo',
+    triggerPattern: 'epsilon lint warnings',
+    ruleText: 'Fix eslint warnings before commit.',
+  })
+  await state.upsertProcedure({
+    id: 'proc_06',
+    cwd: repoCwd,
+    scope: 'repo',
+    triggerPattern: 'zeta changelog update',
+    ruleText: 'Keep changelog entries concise.',
+  })
+  await state.upsertProcedure({
+    id: 'proc_07',
+    cwd: repoCwd,
+    scope: 'repo',
+    triggerPattern: 'eta snapshot tests',
+    ruleText: 'Review snapshot diffs carefully.',
+  })
+
+  const assemblyBeforeGoal = await harness.systemPrompt.assemble({ session: agent.session, agent })
+  const memBefore = assemblyBeforeGoal.contexts.find(c => c.name === PERSONAL_MEMORY_CONTEXT_NAME)?.text ?? ''
+  assert.doesNotMatch(memBefore, /kubectl rollout undo/, 'without ledger goal, 8th procedure must be cut off by maxProcedures=6')
+
+  await state.upsertLedger(agent.session.id, {
+    goal: 'Resolve kubernetes helm rollback incident',
+  })
+  const assemblyWithGoal = await harness.systemPrompt.assemble({ session: agent.session, agent })
+  const memAfter = assemblyWithGoal.contexts.find(c => c.name === PERSONAL_MEMORY_CONTEXT_NAME)?.text ?? ''
+  assert.match(memAfter, /Inspect helm release history and run kubectl rollout undo/)
+
+  await harness.ctx.dispose()
+})
+
 

@@ -364,15 +364,17 @@ export interface ResolvedConfig {
   readonly approvalRelayTimeoutMs: number
   readonly enforceSeatWriteScope: boolean
   readonly escalateChildApprovalsToIm: boolean
+  readonly maxRetainedRooms: number
 }
 
-/** Cordis schema-resolved Config with `.volatile()` handles on all 5 live-editable fields. */
+/** Cordis schema-resolved Config with `.volatile()` handles on all 6 live-editable fields. */
 export interface Config {
   maxSeatsPerRoom: Volatile<number>
   independentThinkToolAllowlist: Volatile<string[]>
   approvalRelayTimeoutMs: Volatile<number>
   enforceSeatWriteScope: Volatile<boolean>
   escalateChildApprovalsToIm: Volatile<boolean>
+  maxRetainedRooms: Volatile<number>
 }
 
 export type MaybeVolatile<T> = Volatile<T> | T
@@ -640,6 +642,12 @@ export interface BunnyHiveService {
     request: ThinkIndependentlyRequest,
     signal: AbortSignal,
   ): Promise<ThinkIndependentlyResponse>
+
+  /**
+   * Prune excess settled Hive rooms exceeding `maxRetainedRooms` (strictly preserving active rooms
+   * and rooms with pending approval tickets). Returns the number of evicted rooms.
+   */
+  pruneRooms(): Promise<number>
 }
 
 declare module '@deepseek-ai/cordis' {

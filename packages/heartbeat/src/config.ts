@@ -25,13 +25,16 @@ export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
 const COSMOKIT_VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
 const TEST_VOLATILE_TAG = Symbol.for('dsh-bunny.test-utils.volatile')
 
+const VOLATILE_DUCK_KEYS = new Set(['get', 'set', 'subscribe', 'on', 'off'])
+
 function isVolatileLike(value: unknown): value is { get(): unknown } {
   if (value === null || typeof value !== 'object') return false
+  if (typeof (value as { get?: unknown }).get !== 'function') return false
   if (COSMOKIT_VOLATILE_WRITE in value || TEST_VOLATILE_TAG in value) {
-    return typeof (value as { get?: unknown }).get === 'function'
+    return true
   }
   const keys = Object.keys(value)
-  return keys.length === 1 && keys[0] === 'get' && typeof (value as { get?: unknown }).get === 'function'
+  return keys.length >= 1 && keys.every(k => VOLATILE_DUCK_KEYS.has(k))
 }
 
 function unwrap<T>(value: unknown, fallback: T): T {

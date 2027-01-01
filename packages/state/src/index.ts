@@ -54,6 +54,8 @@ export {
   CONTEXT_ARTIFACTS_DOMAIN_NAME,
   ContextArtifactSchema,
   DEFAULT_MAX_ARTIFACT_INDEX_ENTRIES,
+  MAX_SAFE_STORAGE_KEY_LENGTH,
+  SAFE_PER_RECORD_KEY_RE,
   WORK_LEDGER_DOMAIN_NAME,
   PlanStepStatusSchema,
   VerificationStatusSchema,
@@ -63,11 +65,13 @@ export {
   dedupeStrings,
   formatWorkLedgerContext,
   mergeWorkLedger,
+  toSafeStorageKey,
   truncateSafely,
 } from './schema.js'
 export {
   BM25_B,
   BM25_K1,
+  BM25_TOKEN_CACHE_MAX_ENTRIES,
   BUNNY_PERSONAL_MEMORY_DOMAIN_SPEC,
   DEFAULT_RECALL_LIMIT,
   DEFAULT_UTILITY_SCORE,
@@ -305,7 +309,11 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
       if (sessionId && cwd) {
         controller.observeSessionCwd(sessionId, cwd)
       }
-      return controller.service.formatPersonalMemoryContext({ cwd })
+      const goalQuery = sessionId ? controller.service.getLedger(sessionId)?.goal : undefined
+      return controller.service.formatPersonalMemoryContext({
+        cwd,
+        ...(goalQuery ? { goalQuery } : {}),
+      })
     },
   })
   runtimeCtx.effect(() => offMemoryContext, 'bunny-state:personal-memory-context')
