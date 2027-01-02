@@ -131,7 +131,7 @@ export function registerUnfinishedPlanNudgeHooks(
 
   const offTurnStopping = ctx.on(
     'agent/turn-stopping',
-    (payload: DshTurnStoppingPayload): void => {
+    async (payload: DshTurnStoppingPayload): Promise<void> => {
       const { agent, turn } = payload
       const sessionId = agent?.session?.id
       if (sessionId) {
@@ -148,7 +148,17 @@ export function registerUnfinishedPlanNudgeHooks(
       // Delegated subagents are scoped child workers; never auto-nudge them.
       if (isDelegatedSubagent(agent)) return
 
-      const ledger = ctx.bunnyState.getLedger(sessionId)
+      let ledger
+      try {
+        ledger = ctx.bunnyState.getLedger(sessionId)
+      } catch (err) {
+        ctx.logger.warn(
+          'bunny-steward: getLedger(%s) failed during turn-stopping nudge: %s',
+          sessionId,
+          String(err),
+        )
+        return
+      }
       if (!ledger) return
 
       // Explicit blockers opt out of auto-nudging so the agent can report back.
@@ -199,10 +209,20 @@ export function registerUnfinishedPlanNudgeHooks(
         current.nudgesUsed,
         cfg.maxAutoNudgesPerTurn,
       )
-      // P0-6: Record synchronously when agent.steer fires so downstream
-      // `agent/turn-stopping` listeners (e.g. @dsh-bunny/verifier) see it.
-      lastSteeredTurnBySession.set(sessionId, turn)
-      agent.steer(nudgeMessage)
+      // P0-6: Record only after `await agent.steer(...)` succeeds so downstream
+      // `agent/turn-stopping` listeners (e.g. @dsh-bunny/verifier) are not skipped
+      // if steering throws or rejects.
+      try {
+        await agent.steer(nudgeMessage)
+        lastSteeredTurnBySession.set(sessionId, turn)
+      } catch (err) {
+        ctx.logger.warn(
+          'bunny-steward: agent.steer failed for session "%s" (turn %d): %s',
+          sessionId,
+          turn,
+          String(err),
+        )
+      }
     },
     { prepend: true },
   )

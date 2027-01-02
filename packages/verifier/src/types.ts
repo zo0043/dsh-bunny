@@ -177,6 +177,9 @@ export interface BunnyVerifierService {
 
   /** Current silent rework count recorded for `sessionId` in the open turn. */
   getReworkCount(sessionId: string): number
+
+  /** Record external or child-seat workspace mutations onto a Lead session. */
+  recordExternalMutation(sessionId: string, paths?: readonly string[]): void
 }
 
 declare module '@deepseek-ai/cordis' {

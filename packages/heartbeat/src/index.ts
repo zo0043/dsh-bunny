@@ -64,10 +64,12 @@ import type {
   HeartbeatEvidenceItem,
   HeartbeatFlushDigestResult,
   HeartbeatGlobalState,
+  HeartbeatInterruptPayload,
   HeartbeatStatus,
   ImServiceLike,
   ResolvedConfig,
   RunHeartbeatCheckOptions,
+  SessionsServiceLike,
   SettingsServiceLike,
 } from './types.js'
 
@@ -123,6 +125,7 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
   const customCollectors = new Map<string, HeartbeatCheckCollector>()
 
   let inMemoryLastCheckAt = (globalHandle.get() ?? INITIAL_HEARTBEAT_GLOBAL_STATE).lastCheckAt
+  let lastInterruptState: HeartbeatInterruptPayload | undefined
   let timer: ReturnType<typeof setInterval> | undefined
   let activeTimerIntervalMs = 0
   let tickInFlight = false
@@ -141,6 +144,25 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
       timer = undefined
     }
     activeTimerIntervalMs = 0
+  }
+
+  const resolveTickTargetOptions = (cfg: ResolvedConfig): RunHeartbeatCheckOptions => {
+    let resolvedSessionId: string | undefined = cfg.targetSessionId || undefined
+    if (!resolvedSessionId) {
+      const sessions = runtimeCtx.get<SessionsServiceLike>('sessions')
+      if (sessions && typeof sessions.list === 'function') {
+        const active = sessions.list()
+        const topLevel = active.find(s => (s.header?.delegationDepth ?? 0) === 0) ?? active[0]
+        if (topLevel?.id) {
+          resolvedSessionId = topLevel.id
+        }
+      }
+    }
+    const resolvedChatKey = cfg.targetChatKey || undefined
+    return {
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId, targetSessionId: resolvedSessionId } : {}),
+      ...(resolvedChatKey ? { targetChatKey: resolvedChatKey } : {}),
+    }
   }
 
   const syncTimer = (): void => {
@@ -163,9 +185,10 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
       }
       syncTimer()
       if (timer === undefined || tickInFlight) return
-      if (!getConfig().enabled) return
+      const liveCfg = getConfig()
+      if (!liveCfg.enabled) return
       tickInFlight = true
-      void service.runCheck()
+      void service.runCheck(resolveTickTargetOptions(liveCfg))
         .catch((error) => {
           runtimeCtx.logger?.warn('bunny-heartbeat: background check failed: %s', String(error))
         })
@@ -211,7 +234,7 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
       interruptionsInLastHour: recent.length,
       budgetRemaining,
       quietHours: cfg.quietHours,
-      inQuietHours: isWithinQuietHours(cfg.quietHours, nowMs),
+      inQuietHours: isWithinQuietHours(cfg.quietHours, nowMs, cfg.quietHoursTimezone),
       allowCriticalDuringQuietHours: cfg.allowCriticalDuringQuietHours,
       deliverToIm: cfg.deliverToIm,
       pendingDigestCount: closed ? 0 : digestsTable.size,
@@ -235,8 +258,9 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
       const nowMs = resolveNowMs(options?.now)
       const prev = readGlobalState()
       const recentTimestamps = pruneInterruptionTimestamps(prev.interruptionTimestamps, nowMs)
-      const inQuietHours = isWithinQuietHours(cfg.quietHours, nowMs)
+      const inQuietHours = isWithinQuietHours(cfg.quietHours, nowMs, cfg.quietHoursTimezone)
       const budgetRemaining = Math.max(0, cfg.maxInterruptionsPerHour - recentTimestamps.length)
+      const effectiveSessionId = options?.sessionId ?? (cfg.targetSessionId || undefined)
 
       if (closed) {
         return {
@@ -274,7 +298,7 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
 
       const items = await collectAllEvidence(runtimeCtx, customCollectors, {
         now: nowMs,
-        ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+        ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
       })
 
       const snapshotHash = computeSnapshotHash(items)
@@ -344,8 +368,8 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
         })
 
       let imDelivered = false
-      const targetSessionId = options?.targetSessionId ?? options?.sessionId
-      const targetChatKey = options?.targetChatKey ?? targetSessionId
+      const targetSessionId = options?.targetSessionId ?? options?.sessionId ?? (cfg.targetSessionId || undefined)
+      const targetChatKey = options?.targetChatKey ?? (cfg.targetChatKey || undefined) ?? targetSessionId
       if (cfg.deliverToIm && targetChatKey) {
         const im = runtimeCtx.get<ImServiceLike>('im')
         if (im && (typeof im.sendMarkdown === 'function' || typeof im.send === 'function')) {
@@ -365,6 +389,27 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
         }
       }
 
+      const nextBudgetRemaining = Math.max(0, cfg.maxInterruptionsPerHour - nextTimestamps.length)
+      const interruptPayload: HeartbeatInterruptPayload = {
+        snapshotHash,
+        items,
+        maxSeverity: gate.maxSeverity,
+        checkedAt: nowMs,
+        budgetRemaining: nextBudgetRemaining,
+        inQuietHours: gate.inQuietHours,
+        ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+        imDelivered,
+      }
+      lastInterruptState = interruptPayload
+
+      if (!cfg.deliverToIm) {
+        try {
+          runtimeCtx.emit?.('bunny-heartbeat/interrupt', interruptPayload)
+        } catch (error) {
+          runtimeCtx.logger?.warn('bunny-heartbeat: in-app interrupt emit failed: %s', String(error))
+        }
+      }
+
       return {
         action: 'interrupt',
         reason: 'gate_passed',
@@ -375,7 +420,7 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
         interrupted: true,
         imDelivered,
         queuedDigestCount: digestsTable.size,
-        budgetRemaining: Math.max(0, cfg.maxInterruptionsPerHour - nextTimestamps.length),
+        budgetRemaining: nextBudgetRemaining,
         inQuietHours: gate.inQuietHours,
         checkedAt: nowMs,
         gate,
@@ -423,6 +468,37 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
           }
       await digestsTable.put(storageKey, entry)
       queuedItems.push(item)
+    }
+
+    // Evict expired digest entries by TTL (if configured) and enforce maxDigestEntries cap.
+    if (cfg.digestTtlMs > 0) {
+      const expiredKeys: string[] = []
+      for (const [storageKey, entry] of digestsTable.entries()) {
+        if (nowMs - entry.lastSeenAt > cfg.digestTtlMs) {
+          expiredKeys.push(storageKey)
+        }
+      }
+      if (expiredKeys.length > 0) {
+        await digestsTable.deleteMany(expiredKeys)
+      }
+    }
+
+    if (cfg.maxDigestEntries > 0 && digestsTable.size > cfg.maxDigestEntries) {
+      const allEntries: Array<{ readonly key: string; readonly entry: HeartbeatDigestEntry }> = []
+      for (const [storageKey, entry] of digestsTable.entries()) {
+        allEntries.push({ key: storageKey, entry })
+      }
+      // Evict oldest lastSeenAt first, breaking ties by lowest severity then key.
+      allEntries.sort((a, b) => (
+        a.entry.lastSeenAt - b.entry.lastSeenAt
+        || severityRank(a.entry.severity) - severityRank(b.entry.severity)
+        || a.key.localeCompare(b.key)
+      ))
+      const excessCount = digestsTable.size - cfg.maxDigestEntries
+      const keysToEvict = allEntries.slice(0, excessCount).map(item => item.key)
+      if (keysToEvict.length > 0) {
+        await digestsTable.deleteMany(keysToEvict)
+      }
     }
 
       inMemoryLastCheckAt = nowMs
@@ -491,6 +567,9 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
   }
 
   const registerCheck = (id: string, collector: HeartbeatCheckCollector): (() => void) => {
+    if (closed) {
+      return () => {}
+    }
     const trimmed = id.trim()
     if (trimmed.length === 0) {
       throw new TypeError('bunny-heartbeat: registerCheck requires a non-empty collector id')
@@ -522,6 +601,12 @@ export async function apply(ctx: Context, config?: ConfigInput): Promise<void> {
     },
     syncTimer,
     getConfig,
+    getLastInterrupt(): HeartbeatInterruptPayload | undefined {
+      return lastInterruptState
+    },
+    get lastInterrupt(): HeartbeatInterruptPayload | undefined {
+      return lastInterruptState
+    },
   }
 
   // Cleanup domain, timer, and registered collectors on disposal.
@@ -699,6 +784,7 @@ export type {
   HeartbeatEvidenceItem,
   HeartbeatFlushDigestResult,
   HeartbeatGlobalState,
+  HeartbeatInterruptPayload,
   HeartbeatSeverity,
   HeartbeatStatus,
   HiveApprovalTicketLike,
@@ -717,6 +803,7 @@ export type {
   RunHeartbeatCheckOptions,
   SessionHeaderLike,
   SessionLike,
+  SessionsServiceLike,
   SettingsServiceLike,
   StateQuarantinedMemoryLike,
   StateWorkLedgerLike,

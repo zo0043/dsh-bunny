@@ -14,6 +14,7 @@ import {
 } from '@dsh-bunny/test-utils'
 import {
   apply,
+  selectBalancedSoftRegion,
   WORK_LEDGER_CONTEXT_NAME,
   WORK_LEDGER_DOMAIN_NAME,
 } from '../dist/index.js'
@@ -433,4 +434,44 @@ test('P1-3: KV-cache byte-stability below softCompactRatio, minPruneSavingsChars
   assert.equal(harness.toolResultPruner.calls.length, 3, 'backoff must lift once new surface nodes arrive')
 
   await harness.ctx.dispose()
+})
+
+test('P1 soft compaction: selectBalancedSoftRegion recovers from aborted/unclosed tool-call and does not split paired calls', () => {
+  const events = [
+    { seq: 1, type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } } },
+    { seq: 2, type: 'user/message', data: { message: { role: 'user', content: [{ type: 'text', text: 'turn 1' }] } } },
+    {
+      seq: 3,
+      type: 'assistant/message',
+      data: {
+        message: {
+          role: 'assistant',
+          content: [{ type: 'tool-call', id: 'tc-aborted', name: 'bash', input: {} }],
+        },
+      },
+    },
+    // No tool/result for tc-aborted; next user turn starts cleanly
+    { seq: 4, type: 'user/message', data: { message: { role: 'user', content: [{ type: 'text', text: 'turn 2' }] } } },
+    { seq: 5, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] } } },
+    { seq: 6, type: 'user/message', data: { message: { role: 'user', content: [{ type: 'text', text: 'turn 3' }] } } },
+    { seq: 7, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'recent' }] } } },
+  ]
+
+  const session = {
+    id: 'sess-unclosed-tc',
+    surface: { nodes: events.map(e => e.seq) },
+    eventAt: seq => events.find(e => e.seq === seq),
+  }
+
+  const measurement = {
+    logRevision: 7,
+    totalTokens: 70_000,
+    surfaceTokens: 70_000,
+    nodes: events.map(e => ({ seq: e.seq, tokens: 10_000 })),
+  }
+
+  const region = selectBalancedSoftRegion(session, measurement)
+  assert.notEqual(region, null, 'aborted/unclosed tool-call must not permanently disable soft compaction')
+  assert.equal(region.start, 2)
+  assert.ok(region.end >= 2 && region.end <= 5)
 })

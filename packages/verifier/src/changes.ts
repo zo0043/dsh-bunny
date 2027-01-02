@@ -44,6 +44,13 @@ export const MUTATING_TOOLS: ReadonlySet<string> = new Set([
   'present',
 ])
 
+/** Shell/command execution tool names treated as potential workspace mutations when `workspaceChanges` is absent. */
+export const SHELL_TOOLS: ReadonlySet<string> = new Set([
+  'bash',
+  'shell',
+  'exec',
+])
+
 const PATH_FIELD_KEYS = [
   'file_path',
   'filePath',
@@ -140,6 +147,7 @@ interface SessionTurnChangeRecord {
   /** Maps turn number -> latest `workspace/changes` session event seq. */
   readonly workspaceChangeSeqByTurn: Map<number, number>
   hasUnattributedMutation: boolean
+  hasUnattributedShellMutation: boolean
 }
 
 function createEmptyRecord(): SessionTurnChangeRecord {
@@ -148,11 +156,13 @@ function createEmptyRecord(): SessionTurnChangeRecord {
     presentedPaths: new Set<string>(),
     workspaceChangeSeqByTurn: new Map<number, number>(),
     hasUnattributedMutation: false,
+    hasUnattributedShellMutation: false,
   }
 }
 
 export interface TurnChangeTracker {
   recordMutation(sessionId: string, paths: readonly string[]): void
+  recordShellCall(sessionId: string): void
   recordPresented(sessionId: string, paths: readonly string[]): void
   recordWorkspaceChangesEvent(sessionId: string, turn: number, seq: number): void
   collectEvidence(
@@ -228,6 +238,11 @@ export function createTurnChangeTracker(): TurnChangeTracker {
       for (const p of paths) record.modifiedPaths.add(p)
     },
 
+    recordShellCall(sessionId: string): void {
+      const record = getOrCreate(sessionId)
+      record.hasUnattributedShellMutation = true
+    },
+
     recordPresented(sessionId: string, paths: readonly string[]): void {
       const record = getOrCreate(sessionId)
       if (paths.length === 0) {
@@ -257,6 +272,7 @@ export function createTurnChangeTracker(): TurnChangeTracker {
       const diffs: DshWorkspaceFileDiff[] = []
 
       const workspaceChanges = ctx.get<DshWorkspaceChangesService>('workspaceChanges')
+      const hasWorkspaceChangesService = Boolean(workspaceChanges && typeof workspaceChanges.summary === 'function')
       if (workspaceChanges && typeof workspaceChanges.summary === 'function') {
         const located = findWorkspaceSummary(workspaceChanges, agent, turn, record)
         if (located !== undefined) {
@@ -284,6 +300,7 @@ export function createTurnChangeTracker(): TurnChangeTracker {
         || modifiedPaths.length > 0
         || presentedPaths.length > 0
         || (record?.hasUnattributedMutation ?? false)
+        || (!hasWorkspaceChangesService && (record?.hasUnattributedShellMutation ?? false))
 
       return {
         hasChanges,
@@ -311,15 +328,21 @@ export function registerChangeTrackingHooks(
 ): () => void {
   const offToolResult = ctx.on('tools/result', (exec: DshToolExecution, result: DshToolExecutionResult) => {
     if (!exec || !result || result.isError) return
-    if (!MUTATING_TOOLS.has(exec.name)) return
     const sessionId = exec.agent?.session?.id
     if (!sessionId || isVerifierSession(sessionId)) return
 
-    const paths = extractChangedPaths(exec.name, exec.arguments, result.value)
-    if (exec.name === 'present') {
-      tracker.recordPresented(sessionId, paths)
-    } else {
-      tracker.recordMutation(sessionId, paths)
+    if (MUTATING_TOOLS.has(exec.name)) {
+      const paths = extractChangedPaths(exec.name, exec.arguments, result.value)
+      if (exec.name === 'present') {
+        tracker.recordPresented(sessionId, paths)
+      } else {
+        tracker.recordMutation(sessionId, paths)
+      }
+      return
+    }
+
+    if (SHELL_TOOLS.has(exec.name)) {
+      tracker.recordShellCall(sessionId)
     }
   })
 

@@ -156,6 +156,8 @@ export type {
   MemoryPruneOptions,
   MemoryPruneResult,
   MemoryReward,
+  MemoryStats,
+  MemoryStatsQuery,
   OffloadArtifactInput,
   PlanStepStatus,
   PressureSnapshot,

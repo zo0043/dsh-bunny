@@ -152,16 +152,42 @@ export function parseQuietHours(spec: string): QuietHoursWindow | undefined {
   }
 }
 
+function getWallClockMinutes(date: Date, timeZone?: string): number {
+  const trimmedTz = typeof timeZone === 'string' ? timeZone.trim() : ''
+  if (trimmedTz.length > 0) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: trimmedTz,
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+      }).formatToParts(date)
+      const hourStr = parts.find(p => p.type === 'hour')?.value
+      const minuteStr = parts.find(p => p.type === 'minute')?.value
+      if (hourStr !== undefined && minuteStr !== undefined) {
+        const hour = Number(hourStr) % 24
+        const minute = Number(minuteStr)
+        if (Number.isInteger(hour) && Number.isInteger(minute)) {
+          return hour * 60 + minute
+        }
+      }
+    } catch {
+      // Fall back to host local wall-clock time on invalid IANA timezone string.
+    }
+  }
+  return date.getHours() * 60 + date.getMinutes()
+}
+
 /**
- * Determine whether `now` falls inside `quietHours` (local wall-clock time).
+ * Determine whether `now` falls inside `quietHours` (in `timeZone` if provided, or local wall-clock time).
  * Supports both same-day windows (`"13:00-14:30"`) and overnight wrap-around
  * windows (`"22:00-08:00"`).
  */
-export function isWithinQuietHours(quietHours: string, now: number | Date): boolean {
+export function isWithinQuietHours(quietHours: string, now: number | Date, timeZone?: string): boolean {
   const window = parseQuietHours(quietHours)
   if (!window) return false
   const date = now instanceof Date ? now : new Date(resolveNowMs(now))
-  const currentMinutes = date.getHours() * 60 + date.getMinutes()
+  const currentMinutes = getWallClockMinutes(date, timeZone)
   if (window.wrapsOvernight) {
     return currentMinutes >= window.startMinutes || currentMinutes < window.endMinutes
   }
@@ -205,7 +231,7 @@ export function evaluateInterruptionGate(
   const maxSeverity = hasConcreteEvidence ? maxSeverityOf(concreteItems) : 'low'
   const worthInterrupting = hasConcreteEvidence && (maxSeverity === 'critical' || maxSeverity === 'high')
 
-  const inQuietHours = isWithinQuietHours(config.quietHours, nowMs)
+  const inQuietHours = isWithinQuietHours(config.quietHours, nowMs, config.quietHoursTimezone)
   const goodTiming = !inQuietHours || (maxSeverity === 'critical' && config.allowCriticalDuringQuietHours)
 
   const recentTimestamps = pruneInterruptionTimestamps(interruptionTimestamps, nowMs)

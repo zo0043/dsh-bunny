@@ -284,3 +284,51 @@ test('Always-On turn-stopping skips when blockers recorded, all required steps d
   await harness.ctx.serial('agent/turn-stopping', { agent: abortedAgent, turn: 1, signal: abortController.signal })
   assert.equal(abortedAgent.steeredMessages.length, 0)
 })
+
+test('P1: getLedger error safety and lastSteeredTurnBySession recorded only after await agent.steer succeeds', async () => {
+  const harness = createFullMockHarness()
+  await applyState(harness.ctx)
+  apply(harness.ctx, { alwaysOn: true, maxAutoNudgesPerTurn: 3 })
+
+  const state = harness.ctx.get('bunnyState')
+  const steward = harness.ctx.get('bunnySteward')
+  const controller = new AbortController()
+
+  // 1. Failing agent.steer() must NOT mark wasSteeredInTurn as true
+  const failingAgent = harness.agents.createMockAgent({ id: 'sess-steer-fail' })
+  await state.upsertLedger(failingAgent.session.id, {
+    goal: 'Steer fail test',
+    planSteps: [{ id: 's1', title: 'Step 1', status: 'pending', required: true }],
+  })
+  failingAgent.steer = async () => {
+    throw new Error('steer transport failed')
+  }
+  await harness.ctx.serial('agent/turn-stopping', { agent: failingAgent, turn: 1, signal: controller.signal })
+  assert.equal(steward.wasSteeredInTurn(failingAgent.session.id, 1), false)
+
+  // 2. Async agent.steer() sets wasSteeredInTurn after resolving
+  const asyncAgent = harness.agents.createMockAgent({ id: 'sess-steer-async' })
+  await state.upsertLedger(asyncAgent.session.id, {
+    goal: 'Async steer test',
+    planSteps: [{ id: 's1', title: 'Step 1', status: 'pending', required: true }],
+  })
+  let resolved = false
+  asyncAgent.steer = async () => {
+    await Promise.resolve()
+    resolved = true
+  }
+  await harness.ctx.serial('agent/turn-stopping', { agent: asyncAgent, turn: 2, signal: controller.signal })
+  assert.equal(resolved, true)
+  assert.equal(steward.wasSteeredInTurn(asyncAgent.session.id, 2), true)
+
+  // 3. Throwing bunnyState.getLedger() degrades safely without throwing
+  const origGetLedger = state.getLedger
+  state.getLedger = () => {
+    throw new Error('ledger store unavailable')
+  }
+  const safeAgent = harness.agents.createMockAgent({ id: 'sess-ledger-throw' })
+  await harness.ctx.serial('agent/turn-stopping', { agent: safeAgent, turn: 1, signal: controller.signal })
+  assert.equal(safeAgent.steeredMessages.length, 0)
+  assert.equal(steward.isStrictLocked(safeAgent.session.id), false)
+  state.getLedger = origGetLedger
+})

@@ -5,6 +5,8 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import {
   createFullMockHarness,
+  createInMemoryDomainFacility,
+  createMockContext,
   volatile,
 } from '@dsh-bunny/test-utils'
 import * as bunnyGuard from '@dsh-bunny/guard'
@@ -855,6 +857,137 @@ describe('@dsh-bunny/hive — hive_split_work & per-seat permissions', () => {
     })
     assert.equal(badModel.isError, true)
     assert.match(badModel.error.message, /must be a string/i)
+
+    await harness.ctx.dispose()
+  })
+
+  it('P1: rejects mixing write-scoped and unscoped seats in multi-seat split-work rooms and blocks sibling scope writes in evaluateWriteScopePolicy', async () => {
+    const { harness, lead } = await setupHarness()
+    const ac = new AbortController()
+
+    const mixedRes = await harness.tools.executeTool({
+      callId: 'split-mixed-scopes',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'mixed-scopes',
+        seats: [
+          { seat_id: 'scoped', prompt: 'Edit alpha', write_scopes: ['packages/alpha'] },
+          { seat_id: 'unscoped', prompt: 'Edit anywhere' },
+        ],
+      },
+    })
+    assert.equal(mixedRes.isError, true)
+    assert.match(mixedRes.error.message, /cannot mix write-scoped seats/i)
+
+    // Defense-in-depth: even if a mixed room exists in storage, an unscoped seat cannot write into a sibling's write_scopes
+    const baseCtx = createMockContext()
+    const storageDomain = createInMemoryDomainFacility(baseCtx)
+    const seedDomain = await storageDomain.open(bunnyHive.bunnyHiveDomainSpec)
+    await seedDomain.table('rooms').put('hive-mixed-persisted', {
+      roomId: 'hive-mixed-persisted',
+      roomName: 'mixed-persisted',
+      leadSessionId: 'lead-mixed',
+      mode: 'split-work',
+      seats: [
+        {
+          seatId: 'scoped-seat',
+          childSessionId: 'child-scoped',
+          subagentName: 'hm-1',
+          prompt: 'p1',
+          writeScopes: ['/workspace/packages/alpha'],
+          approvalRequiredTools: [],
+          allowUnsandboxedShell: false,
+          status: 'running',
+        },
+        {
+          seatId: 'unscoped-seat',
+          childSessionId: 'child-unscoped',
+          subagentName: 'hm-2',
+          prompt: 'p2',
+          writeScopes: [],
+          approvalRequiredTools: [],
+          allowUnsandboxedShell: false,
+          status: 'running',
+        },
+      ],
+      pendingApprovals: [],
+      createdAt: 100,
+      updatedAt: 100,
+    })
+    await seedDomain.close()
+
+    const harness2 = createFullMockHarness()
+    harness2.ctx.provide('storageDomain', storageDomain)
+    harness2.tools.register(makeTool('write'))
+    await bunnyGuard.apply(harness2.ctx, {})
+    await bunnyHive.apply(harness2.ctx, {})
+
+    const unscopedAgent = (await harness2.agents.create({
+      sessionId: 'child-unscoped',
+      meta: { cwd: '/workspace', origin: 'subagent', delegationDepth: 1 },
+    })).agent
+
+    const writeIntoSibling = await harness2.tools.executeTool({
+      callId: 'unscoped-sibling-write',
+      name: 'write',
+      agent: unscopedAgent,
+      signal: ac.signal,
+      arguments: { path: '/workspace/packages/alpha/secret.ts' },
+    })
+    assert.equal(writeIntoSibling.isError, true)
+    assert.equal(writeIntoSibling.error.info?.code, 'BUNNY_SEAT_WRITE_SCOPE_DENIED')
+
+    await harness2.ctx.dispose()
+    await baseCtx.dispose()
+    await harness.ctx.dispose()
+  })
+
+  it('P2: calls activation.dispose() when signal aborts while awaiting activation.result in splitWork', async () => {
+    const harness = createFullMockHarness()
+    harness.tools.register(makeTool('read'))
+    await bunnyGuard.apply(harness.ctx, {})
+    await bunnyHive.apply(harness.ctx, {})
+
+    const lead = (await harness.agents.create({
+      sessionId: 'lead-abort-split',
+      meta: { cwd: '/workspace', origin: 'user', delegationDepth: 0 },
+    })).agent
+
+    let disposedCount = 0
+    const origStartActivation = harness.subagents.startActivation.bind(harness.subagents)
+    harness.subagents.startActivation = async (spec) => {
+      let resolveResult
+      const result = new Promise((resolve) => {
+        resolveResult = resolve
+      })
+      return {
+        childId: spec.childId ?? 'child-abort-1',
+        name: spec.name,
+        result,
+        async dispose() {
+          disposedCount += 1
+          resolveResult({ output: [{ type: 'text', text: 'aborted' }], stopReason: 'aborted' })
+        },
+      }
+    }
+    assert.ok(origStartActivation)
+
+    const ac = new AbortController()
+    const splitPromise = harness.ctx.bunnyHive.splitWork(
+      lead,
+      {
+        room_name: 'abort-dispose-split',
+        seats: [{ seat_id: 's1', prompt: 'Wait forever' }],
+      },
+      ac.signal,
+    )
+
+    setTimeout(() => ac.abort(), 15)
+    const res = await splitPromise
+    assert.equal(disposedCount, 1)
+    assert.equal(res.seats[0].status, 'aborted')
 
     await harness.ctx.dispose()
   })

@@ -49,7 +49,7 @@ function measureContentBlocks(
   let chars = 0
   for (const block of blocks) {
     if (block.type === 'text' && typeof block.text === 'string') {
-      chars += Array.from(block.text).length
+      chars += block.text.length
     }
   }
   return chars
@@ -188,6 +188,21 @@ export function selectBalancedSoftRegion(
     tokenCapEndIdx = Math.min(maxCandidateEndIdx, idx)
   }
 
+  // Pre-scan all surface nodes for tool/result callIds so aborted or unclosed
+  // tool-calls (which have no matching tool/result) never permanently disable
+  // soft compaction for subsequent turns.
+  const resolvedToolCallIds = new Set<string>()
+  for (let i = firstIdx; i < nodes.length; i += 1) {
+    const seq = nodes[i]!
+    const event = session.eventAt(seq)
+    if (event?.type === 'tool/result') {
+      const callId = extractToolResultCallId(session, event)
+      if (callId !== undefined) {
+        resolvedToolCallIds.add(callId)
+      }
+    }
+  }
+
   const openToolCalls = new Set<string>()
   let bestWithinCap = -1
   let firstBalancedFallback = -1
@@ -198,9 +213,13 @@ export function selectBalancedSoftRegion(
     if (!event) continue
 
     let isBalancedBoundary = false
-    if (event.type === 'assistant/message') {
+    if (event.type === 'user/message') {
+      openToolCalls.clear()
+    } else if (event.type === 'assistant/message') {
       for (const id of extractToolCallIdsFromEvent(session, event)) {
-        openToolCalls.add(id)
+        if (resolvedToolCallIds.has(id)) {
+          openToolCalls.add(id)
+        }
       }
       isBalancedBoundary = openToolCalls.size === 0
     } else if (event.type === 'tool/result') {

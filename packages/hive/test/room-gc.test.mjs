@@ -298,7 +298,9 @@ describe('@dsh-bunny/hive — path-safe keys, 6-field volatileForm, and maxRetai
     assert.equal(hive.getRoom('../etc/passwd:1'), undefined)
     assert.deepEqual(hive.listPendingApprovals('../etc/passwd:1'), [])
     assert.equal(hive.getRoom('external:team/room.1')?.roomName, 'external-legacy')
-    assert.equal(hive.listPendingApprovals('external:team/room.1').length, 1)
+    assert.equal(hive.listPendingApprovals('external:team/room.1').length, 0)
+    assert.equal(hive.getApprovalTicket('tkt:legacy/1')?.status, 'cancelled')
+    assert.equal(hive.getApprovalTicket('tkt:legacy/1')?.resolutionReason, 'Process restarted')
 
     const statusLegacy = await harness2.tools.executeTool({
       callId: 'status-legacy-unsafe-id',
@@ -309,14 +311,7 @@ describe('@dsh-bunny/hive — path-safe keys, 6-field volatileForm, and maxRetai
     })
     assert.equal(statusLegacy.isError, false)
     assert.equal(statusLegacy.value.roomCount, 1)
-    assert.equal(statusLegacy.value.pendingApprovalCount, 1)
-
-    // Resolving legacy approval ticket on unsafe logical roomId updates safely via storageKeyByRoomId
-    const resolvedLegacy = await hive.resolveApproval({
-      ticket_id: 'tkt:legacy/1',
-      decision: 'allow-once',
-    })
-    assert.equal(resolvedLegacy.status, 'approved')
+    assert.equal(statusLegacy.value.pendingApprovalCount, 0)
 
     // Generated split-work & think-independently roomIds match /^[a-zA-Z0-9_-]+$/
     const splitRes = await hive.splitWork(
@@ -526,37 +521,46 @@ describe('@dsh-bunny/hive — path-safe keys, 6-field volatileForm, and maxRetai
     await harness.ctx.dispose()
   })
 
-  it('P1.3: strictly protects completed-seat rooms that still hold a persisted pending approval ticket across restart', async () => {
+  it('P1: startup orphan recovery marks persisted running/pending seats as error, pending tickets as cancelled, and runs maybePruneCompletedRooms', async () => {
     const baseCtx = createMockContext()
     const storageDomain = createInMemoryDomainFacility(baseCtx)
     const seedDomain = await storageDomain.open(bunnyHive.bunnyHiveDomainSpec)
     const rooms = seedDomain.table('rooms')
 
-    // Seed:
-    // 1. Old room whose seats all completed BUT still has a persisted `pending` approval ticket -> MUST BE PROTECTED!
-    await rooms.put('hive-stuck-pending', {
-      roomId: 'hive-stuck-pending',
-      roomName: 'pending-after-restart',
+    // 1. Crashed room with running + pending seats and a persisted pending approval ticket
+    await rooms.put('hive-crashed-orphan', {
+      roomId: 'hive-crashed-orphan',
+      roomName: 'crashed-after-restart',
       leadSessionId: 'lead-r',
       mode: 'split-work',
       seats: [
         {
-          seatId: 's1',
-          childSessionId: 'c-stuck',
+          seatId: 's-running',
+          childSessionId: 'c-running',
           subagentName: 'hs-1',
           prompt: 'p',
           writeScopes: [],
           approvalRequiredTools: ['bash'],
           allowUnsandboxedShell: false,
-          status: 'completed',
+          status: 'running',
+        },
+        {
+          seatId: 's-pending',
+          childSessionId: 'c-pending',
+          subagentName: 'hs-2',
+          prompt: 'p2',
+          writeScopes: [],
+          approvalRequiredTools: [],
+          allowUnsandboxedShell: false,
+          status: 'pending',
         },
       ],
       pendingApprovals: [
         {
-          ticketId: 'hive-apr-stuck-1',
-          roomId: 'hive-stuck-pending',
-          seatId: 's1',
-          childSessionId: 'c-stuck',
+          ticketId: 'hive-apr-orphan-1',
+          roomId: 'hive-crashed-orphan',
+          seatId: 's-running',
+          childSessionId: 'c-running',
           toolName: 'bash',
           argumentsPreview: '{}',
           status: 'pending',
@@ -567,7 +571,7 @@ describe('@dsh-bunny/hive — path-safe keys, 6-field volatileForm, and maxRetai
       updatedAt: 100,
     })
 
-    // 2. Newer completed room with resolved approval -> ELIGIBLE for eviction
+    // 2. Older completed room
     await rooms.put('hive-settled-old', {
       roomId: 'hive-settled-old',
       roomName: 'settled-old',
@@ -585,24 +589,12 @@ describe('@dsh-bunny/hive — path-safe keys, 6-field volatileForm, and maxRetai
           status: 'completed',
         },
       ],
-      pendingApprovals: [
-        {
-          ticketId: 'hive-apr-old-1',
-          roomId: 'hive-settled-old',
-          seatId: 's2',
-          childSessionId: 'c-old',
-          toolName: 'bash',
-          argumentsPreview: '{}',
-          status: 'approved',
-          createdAt: 200,
-          resolvedAt: 250,
-        },
-      ],
+      pendingApprovals: [],
       createdAt: 200,
       updatedAt: 250,
     })
 
-    // 3. Newest completed room -> retained
+    // 3. Newest completed room
     await rooms.put('hive-settled-new', {
       roomId: 'hive-settled-new',
       roomName: 'settled-new',
@@ -627,35 +619,34 @@ describe('@dsh-bunny/hive — path-safe keys, 6-field volatileForm, and maxRetai
     })
     await seedDomain.close()
 
+    // First restart with high cap so recovered room is retained and inspectable
     const harness = createFullMockHarness()
     harness.ctx.provide('storageDomain', storageDomain)
     await bunnyGuard.apply(harness.ctx, {})
-    await bunnyHive.apply(harness.ctx, { maxRetainedRooms: 2 })
+    await bunnyHive.apply(harness.ctx, { maxRetainedRooms: 5 })
 
     const hive = harness.ctx.bunnyHive
-    // Prune with maxRetainedRooms = 2 across 3 rooms -> evicts hive-settled-old, keeps hive-stuck-pending and hive-settled-new
-    assert.equal(await hive.pruneRooms(), 1)
-    assert.ok(hive.getRoom('hive-stuck-pending'), 'room with persisted pending approval must be protected')
-    assert.equal(hive.getRoom('hive-settled-old'), undefined, 'oldest fully settled room must be evicted')
-    assert.ok(hive.getRoom('hive-settled-new'))
-    assert.equal(hive.getApprovalTicket('hive-apr-old-1'), undefined)
-    assert.equal(hive.getApprovalTicket('hive-apr-stuck-1')?.status, 'pending')
-
-    // Now set cap = 1 and resolve the persisted pending ticket -> resolving settles & lazily prunes the room!
+    const recovered = hive.getRoom('hive-crashed-orphan')
+    assert.ok(recovered)
+    assert.equal(recovered.seats[0].status, 'error')
+    assert.equal(recovered.seats[0].diagnostic, 'Process restarted')
+    assert.equal(recovered.seats[1].status, 'error')
+    assert.equal(recovered.seats[1].diagnostic, 'Process restarted')
+    assert.equal(recovered.pendingApprovals[0].status, 'cancelled')
+    assert.equal(recovered.pendingApprovals[0].resolutionReason, 'Process restarted')
+    assert.equal(hive.listPendingApprovals().length, 0)
     await harness.ctx.dispose()
+
+    // Second restart with maxRetainedRooms = 2 -> maybePruneCompletedRooms() runs at startup and evicts oldest!
     const harness2 = createFullMockHarness()
     harness2.ctx.provide('storageDomain', storageDomain)
     await bunnyGuard.apply(harness2.ctx, {})
-    await bunnyHive.apply(harness2.ctx, { maxRetainedRooms: 1 })
+    await bunnyHive.apply(harness2.ctx, { maxRetainedRooms: 2 })
     const hive2 = harness2.ctx.bunnyHive
-
-    // Before resolving: only hive-settled-new (updatedAt 300) is eligible, so hive-settled-new gets evicted first while hive-stuck-pending stays!
-    // Wait: check explicitly when both are settled after resolving!
-    await hive2.resolveApproval({ ticket_id: 'hive-apr-stuck-1', decision: 'deny', reason: 'stale' })
-    // Resolving set updatedAt = Date.now() (> 300), so hive-settled-new (updatedAt 300) is older and evicted, leaving 1 room!
-    assert.equal(hive2.listRooms().length, 1)
-    assert.ok(hive2.getRoom('hive-stuck-pending'))
-    assert.equal(hive2.getRoom('hive-settled-new'), undefined)
+    assert.equal(hive2.listRooms().length, 2)
+    assert.equal(hive2.getRoom('hive-settled-old'), undefined, 'oldest completed room must be pruned on startup')
+    assert.ok(hive2.getRoom('hive-settled-new'))
+    assert.ok(hive2.getRoom('hive-crashed-orphan'))
 
     await harness2.ctx.dispose()
     await baseCtx.dispose()

@@ -355,3 +355,87 @@ test('P0-3: file mutations increment mutationRevision and invalidate passed veri
 
   await harness.ctx.dispose()
 })
+
+test('P0 mutation race: isVerificationCurrent and getLedger reflect pending mutations synchronously before async table.put settles', async () => {
+  const harness = createFullMockHarness()
+
+  // Wrap storageDomain.open so table.put can be paused manually
+  let releasePut
+  let pauseNextPut = false
+  const origOpen = harness.storageDomain.open.bind(harness.storageDomain)
+  harness.storageDomain.open = async (spec) => {
+    const domain = await origOpen(spec)
+    if (spec.name !== 'bunny_work_ledger') return domain
+    const origTableFn = domain.table.bind(domain)
+    return {
+      ...domain,
+      close: () => domain.close(),
+      table(name) {
+        const tbl = origTableFn(name)
+        const origPut = tbl.put.bind(tbl)
+        return {
+          get: tbl.get.bind(tbl),
+          entries: tbl.entries.bind(tbl),
+          keys: tbl.keys.bind(tbl),
+          get size() { return tbl.size },
+          delete: tbl.delete.bind(tbl),
+          deleteMany: tbl.deleteMany.bind(tbl),
+          update: tbl.update.bind(tbl),
+          async put(key, value) {
+            if (pauseNextPut) {
+              await new Promise((resolve) => {
+                releasePut = resolve
+              })
+            }
+            return origPut(key, value)
+          },
+        }
+      },
+    }
+  }
+
+  harness.tools.register({
+    name: 'write',
+    description: 'Write a file',
+    parameters: { type: 'object', properties: { file_path: { type: 'string' } } },
+    output: { schema: { type: 'object' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+    async execute() { return { ok: true } },
+  })
+
+  await apply(harness.ctx, {})
+  const state = harness.ctx.bunnyState
+  const agent = harness.agents.createMockAgent({ id: 'sess-race' })
+
+  await state.recordMutation(agent.session.id, ['/workspace/init.ts'])
+  await state.setVerificationStatus(agent.session.id, 'passed', 'Verified rev 1')
+  assert.equal(state.isVerificationCurrent(agent.session.id), true)
+  assert.equal(state.getLedger(agent.session.id)?.mutationRevision, 1)
+
+  // Pause table.put so the tools/result mutation hook stays in-flight
+  pauseNextPut = true
+  await harness.tools.executeTool({
+    callId: 'race-w1',
+    name: 'write',
+    arguments: { file_path: '/workspace/raced.ts' },
+    agent,
+    signal: new AbortController().signal,
+  })
+
+  // Synchronously (before table.put resolves), verification MUST NOT be current!
+  assert.equal(state.isVerificationCurrent(agent.session.id), false)
+  const pendingLedger = state.getLedger(agent.session.id)
+  assert.equal(pendingLedger?.mutationRevision, 2)
+  assert.equal(pendingLedger?.verificationStatus, 'unverified')
+
+  // Release the in-flight put and verify settled state without double-counting
+  pauseNextPut = false
+  releasePut?.()
+  await flushMicrotasks()
+
+  assert.equal(state.isVerificationCurrent(agent.session.id), false)
+  const settledLedger = state.getLedger(agent.session.id)
+  assert.equal(settledLedger?.mutationRevision, 2)
+  assert.equal(settledLedger?.verificationStatus, 'unverified')
+
+  await harness.ctx.dispose()
+})

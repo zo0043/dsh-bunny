@@ -1160,4 +1160,90 @@ describe('Layer 2 Phase 3 E2E — Personal Memory, Heartbeat & Heterogeneous Hiv
       await dirs.cleanup()
     }
   })
+
+  it('T22 (Plan 4 Co-existence & Outbound Idempotency Key Mismatch): co-mounts dsh-smart-retry + @dsh-bunny/bundle in headless DSH, commits http_post_order, blocks reused idempotency_key with different args (BUNNY_IDEMPOTENCY_KEY_MISMATCH), and preserves committed receipt', async () => {
+    const dirs = await createTempRunDirs('dsh-bunny-t22-')
+    try {
+      const explicitKey = 'plan4-order-key-22'
+      const res = await runDshHeadless({
+        patches: [BUNNY_FULL_PATCH],
+        dirs,
+        prompt: 'Commit http_post_order with explicit idempotency_key, then attempt reuse with altered amount, and check heartbeat status.',
+        extraEnv: {
+          DSH_BUNNY_E2E_APPROVAL_DECISION: 'allowed-once',
+        },
+        script: {
+          steps: [
+            {
+              toolCalls: [
+                {
+                  id: 't22-order-commit',
+                  name: 'http_post_order',
+                  arguments: {
+                    idempotency_key: explicitKey,
+                    order_id: 'ord-22',
+                    amount: 50,
+                  },
+                },
+              ],
+            },
+            {
+              toolCalls: [
+                {
+                  id: 't22-order-mismatch',
+                  name: 'http_post_order',
+                  arguments: {
+                    idempotency_key: explicitKey,
+                    order_id: 'ord-22',
+                    amount: 999,
+                  },
+                },
+              ],
+            },
+            {
+              toolCalls: [
+                {
+                  id: 't22-hb-status',
+                  name: 'bunny_heartbeat_status',
+                  arguments: {},
+                },
+              ],
+            },
+            {
+              text: 'T22 verified Plan 4 idempotency_key mismatch protection and smart-retry co-existence.',
+            },
+          ],
+        },
+      })
+
+      const diag = `exitCode=${res.exitCode}\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`
+      assert.equal(res.timedOut, false, diag)
+      assert.equal(res.exitCode, 0, diag)
+
+      const byCallId = new Map(res.events.filter((e) => e.type === 'tool_result').map((e) => [e.callId, e]))
+
+      const firstOrder = byCallId.get('t22-order-commit')
+      assert.equal(firstOrder?.status, 'completed', diag)
+      assert.match(firstOrder?.result ?? '', /"accepted":true/, diag)
+      assert.match(firstOrder?.result ?? '', /"receiptId":"ext_rcpt_1"/, diag)
+
+      const mismatchOrder = byCallId.get('t22-order-mismatch')
+      assert.equal(mismatchOrder?.status, 'error', `expected BUNNY_IDEMPOTENCY_KEY_MISMATCH error\n${diag}`)
+      assert.equal(mismatchOrder?.error?.code, 'BUNNY_IDEMPOTENCY_KEY_MISMATCH', diag)
+      assert.match(mismatchOrder?.result ?? '', /different arguments/i, diag)
+
+      const hbStatus = byCallId.get('t22-hb-status')
+      assert.equal(hbStatus?.status, 'completed', diag)
+
+      const guardFiles = await readPersistedDomainFiles(dirs.home, 'bunny_guard_state')
+      const receiptFiles = guardFiles.filter((f) => f.path.includes('outbound_receipts'))
+      assert.equal(receiptFiles.length, 1, `expected 1 committed receipt, got ${receiptFiles.length}`)
+      const persistedReceipt = receiptFiles[0].parsed?.record ?? receiptFiles[0].parsed
+      assert.equal(persistedReceipt?.status, 'committed')
+      assert.equal(persistedReceipt?.externalRef, 'ext_rcpt_1')
+    } finally {
+      await dirs.cleanup()
+    }
+  })
 })
+

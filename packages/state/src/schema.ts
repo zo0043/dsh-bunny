@@ -345,6 +345,8 @@ export function truncateSafely(text: string, maxChars: number): string {
   return text.slice(0, sliceEnd).trimEnd() + suffix
 }
 
+const DEFAULT_MAX_EVIDENCE_PATHS = 12
+
 /**
  * Format a deterministic, concise Work Ledger + context pressure snapshot for
  * `systemPrompt.context` and `bunny_ledger_read`.
@@ -364,7 +366,6 @@ export function formatWorkLedgerContext(
     readonly maxArtifactIndexEntries?: number
   },
 ): string {
-  const lines: string[] = []
   const hasLedgerContent = ledger !== undefined && (
     ledger.goal.length > 0
     || ledger.planSteps.length > 0
@@ -389,46 +390,57 @@ export function formatWorkLedgerContext(
     return ''
   }
 
-  lines.push('## Work Ledger (Bunny State)')
+  const headerLine = '## Work Ledger (Bunny State)'
+  const bodyLines: string[] = []
+  const notesLines: string[] = []
+  const tailLines: string[] = []
 
   if (ledger !== undefined && hasLedgerContent) {
     if (ledger.goal.length > 0) {
-      lines.push(`- Goal: ${ledger.goal}`)
+      bodyLines.push(`- Goal: ${ledger.goal}`)
     }
     const verifyDetail = ledger.verificationDetails ? ` (${ledger.verificationDetails})` : ''
-    lines.push(`- Verification: ${ledger.verificationStatus}${verifyDetail}`)
+    bodyLines.push(`- Verification: ${ledger.verificationStatus}${verifyDetail}`)
 
     if (ledger.planSteps.length > 0) {
-      lines.push('- Plan Steps:')
+      bodyLines.push('- Plan Steps:')
       for (const step of ledger.planSteps) {
         const reqTag = step.required ? ' [required]' : ''
-        lines.push(`  - [${step.status}] ${step.id}: ${step.title}${reqTag}`)
+        bodyLines.push(`  - [${step.status}] ${step.id}: ${step.title}${reqTag}`)
       }
     }
 
     if (ledger.completed.length > 0) {
-      lines.push('- Completed:')
+      bodyLines.push('- Completed:')
       for (const item of ledger.completed) {
-        lines.push(`  - ${item}`)
+        bodyLines.push(`  - ${item}`)
       }
     }
 
     if (ledger.blockers.length > 0) {
-      lines.push('- Blockers:')
+      bodyLines.push('- Blockers:')
       for (const blocker of ledger.blockers) {
-        lines.push(`  - ${blocker}`)
+        bodyLines.push(`  - ${blocker}`)
       }
     }
 
     if (ledger.evidencePaths.length > 0) {
-      lines.push('- Evidence Paths:')
-      for (const p of ledger.evidencePaths) {
-        lines.push(`  - ${p}`)
+      const visiblePaths = ledger.evidencePaths.length > DEFAULT_MAX_EVIDENCE_PATHS
+        ? ledger.evidencePaths.slice(ledger.evidencePaths.length - DEFAULT_MAX_EVIDENCE_PATHS)
+        : ledger.evidencePaths
+      const hiddenPaths = ledger.evidencePaths.length - visiblePaths.length
+
+      bodyLines.push('- Evidence Paths:')
+      for (const p of visiblePaths) {
+        bodyLines.push(`  - ${p}`)
+      }
+      if (hiddenPaths > 0) {
+        bodyLines.push(`  - ... (+${hiddenPaths} more)`)
       }
     }
 
     if (ledger.notes.length > 0) {
-      lines.push(`- Notes: ${ledger.notes}`)
+      notesLines.push(`- Notes: ${ledger.notes}`)
     }
   }
 
@@ -444,12 +456,12 @@ export function formatWorkLedgerContext(
       : artifacts
     const hidden = artifacts.length - visible.length
 
-    lines.push('- Offloaded Artifacts (use `bunny_context_recall`):')
+    tailLines.push('- Offloaded Artifacts (use `bunny_context_recall`):')
     for (const art of visible) {
-      lines.push(`  - ${art.artifactId}: ${art.title}`)
+      tailLines.push(`  - ${art.artifactId}: ${art.title}`)
     }
     if (hidden > 0) {
-      lines.push(`  - ... (+${hidden} earlier offloaded artifacts)`)
+      tailLines.push(`  - ... (+${hidden} earlier offloaded artifacts)`)
     }
   }
 
@@ -460,18 +472,54 @@ export function formatWorkLedgerContext(
       const prunedInfo = pressure.softPrunedAtStep !== undefined
         ? `; soft-pruned at step ${pressure.softPrunedAtStep}`
         : ''
-      lines.push(
+      tailLines.push(
         `- Context Pressure: ${pct}% (${pressure.totalTokens}/${pressure.effectiveWindow} effective tokens, window ${pressure.contextWindow}, soft threshold ${thresholdPct}%${prunedInfo})`,
       )
-      lines.push(
+      tailLines.push(
         '- Compaction Notice: Context pressure reached the early soft-compaction threshold. Keep critical progress in the Work Ledger via `bunny_ledger_update`, offload bulky raw text via `bunny_context_offload`, and keep tool outputs concise.',
       )
     } else if (pressure.softPrunedAtStep !== undefined) {
-      lines.push(
+      tailLines.push(
         `- Context Pressure: below soft threshold (${thresholdPct}%); soft-pruned at step ${pressure.softPrunedAtStep}`,
       )
     }
   }
 
-  return truncateSafely(lines.join('\n'), options.maxChars)
+  const allLines = [headerLine, ...bodyLines, ...notesLines, ...tailLines]
+  const fullText = allLines.join('\n')
+  const limit = Math.max(0, Math.floor(options.maxChars))
+  if (fullText.length <= limit) {
+    return fullText
+  }
+
+  // Reserve budget so Notes, Offloaded Artifacts, and Compaction Notice are not
+  // silently truncated by a large body (e.g. long planSteps/completed/evidencePaths).
+  const tailText = tailLines.join('\n')
+  const notesText = notesLines.join('\n')
+  const bodyText = bodyLines.join('\n')
+
+  const reservedTailLen = tailText.length > 0 ? tailText.length + 1 : 0
+  let remaining = limit - headerLine.length - reservedTailLen
+
+  let keptNotes = ''
+  if (notesText.length > 0) {
+    if (remaining >= notesText.length + 1) {
+      keptNotes = notesText
+      remaining -= notesText.length + 1
+    } else if (remaining > 1) {
+      keptNotes = truncateSafely(notesText, remaining - 1)
+      remaining = 0
+    }
+  }
+
+  let keptBody = ''
+  if (bodyText.length > 0 && remaining > 1) {
+    const bodyBudget = remaining - 1
+    keptBody = truncateSafely(bodyText, bodyBudget)
+  }
+
+  const assembled = [headerLine, keptBody, keptNotes, tailText]
+    .filter(part => part.length > 0)
+    .join('\n')
+  return truncateSafely(assembled, limit)
 }

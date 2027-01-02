@@ -326,6 +326,7 @@ export interface BunnyDashboardSnapshot {
   readonly steward: BunnyDashboardStewardSnapshot | null
   readonly hive: BunnyDashboardHiveSnapshot | null
   readonly heartbeat: BunnyDashboardHeartbeatSnapshot | null
+  readonly warnings?: readonly string[]
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +340,27 @@ function normalizeMaxVisible(value: number | undefined): number {
   return DEFAULT_MAX_VISIBLE_ITEMS
 }
 
-function safeGetService<T>(ctx: BunnyDashboardContextLike | null | undefined, name: string): T | undefined {
+function recordSnapshotWarning(
+  label: string,
+  err: unknown,
+  warnings?: string[],
+  logger?: DshLoggerLike,
+): void {
+  const detail = err instanceof Error && err.message.trim().length > 0
+    ? err.message.trim()
+    : String(err).trim() || 'unknown error'
+  const message = `${label}: ${detail}`
+  logger?.debug?.('bunny-dashboard: %s', message)
+  if (warnings && !warnings.includes(message)) {
+    warnings.push(message)
+  }
+}
+
+function safeGetService<T>(
+  ctx: BunnyDashboardContextLike | null | undefined,
+  name: string,
+  warnings?: string[],
+): T | undefined {
   if (!ctx) return undefined
   try {
     if (typeof ctx.get === 'function') {
@@ -348,15 +369,23 @@ function safeGetService<T>(ctx: BunnyDashboardContextLike | null | undefined, na
     }
     const direct = (ctx as Record<string, unknown>)[name]
     return direct as T | undefined
-  } catch {
+  } catch (err) {
+    recordSnapshotWarning(`ctx.get(${name})`, err, warnings, ctx.logger)
     return undefined
   }
 }
 
-function safeCall<T>(fn: () => T, fallback: T): T {
+function safeCall<T>(
+  fn: () => T,
+  fallback: T,
+  label = 'service call',
+  warnings?: string[],
+  logger?: DshLoggerLike,
+): T {
   try {
     return fn()
-  } catch {
+  } catch (err) {
+    recordSnapshotWarning(label, err, warnings, logger)
     return fallback
   }
 }
@@ -376,13 +405,20 @@ function resolveSessionCwd(
   ctx: BunnyDashboardContextLike | null | undefined,
   sessionId: string,
   explicitCwd?: string,
+  warnings?: string[],
 ): string | undefined {
   if (typeof explicitCwd === 'string' && explicitCwd.trim().length > 0) {
     return explicitCwd.trim()
   }
-  const sessions = safeGetService<DshSessionLookupLike>(ctx, 'sessions')
+  const sessions = safeGetService<DshSessionLookupLike>(ctx, 'sessions', warnings)
   if (sessions && typeof sessions.get === 'function') {
-    const cwd = safeCall(() => sessions.get?.(sessionId)?.header?.cwd, undefined)
+    const cwd = safeCall(
+      () => sessions.get?.(sessionId)?.header?.cwd,
+      undefined,
+      'sessions.get',
+      warnings,
+      ctx?.logger,
+    )
     if (typeof cwd === 'string' && cwd.trim().length > 0) {
       return cwd.trim()
     }
@@ -497,14 +533,16 @@ export function collectBunnyDashboardSnapshot(
   const generatedAt = typeof options.now === 'number' && Number.isFinite(options.now)
     ? options.now
     : Date.now()
-  const cwd = resolveSessionCwd(ctx, normalizedSessionId, options.cwd)
+  const warnings: string[] = []
+  const logger = ctx?.logger
+  const cwd = resolveSessionCwd(ctx, normalizedSessionId, options.cwd, warnings)
 
-  const stateService = safeGetService<BunnyStateService>(ctx, 'bunnyState')
-  const guardService = safeGetService<BunnyGuardService>(ctx, 'bunnyGuard')
-  const stewardService = safeGetService<BunnyStewardService>(ctx, 'bunnySteward')
-  const verifierService = safeGetService<unknown>(ctx, 'bunnyVerifier')
-  const hiveService = safeGetService<BunnyHiveService>(ctx, 'bunnyHive')
-  const heartbeatService = safeGetService<BunnyHeartbeatService>(ctx, 'bunnyHeartbeat')
+  const stateService = safeGetService<BunnyStateService>(ctx, 'bunnyState', warnings)
+  const guardService = safeGetService<BunnyGuardService>(ctx, 'bunnyGuard', warnings)
+  const stewardService = safeGetService<BunnyStewardService>(ctx, 'bunnySteward', warnings)
+  const verifierService = safeGetService<unknown>(ctx, 'bunnyVerifier', warnings)
+  const hiveService = safeGetService<BunnyHiveService>(ctx, 'bunnyHive', warnings)
+  const heartbeatService = safeGetService<BunnyHeartbeatService>(ctx, 'bunnyHeartbeat', warnings)
 
   const plugins: BunnyDashboardPluginsAvailability = {
     state: stateService !== undefined,
@@ -523,16 +561,25 @@ export function collectBunnyDashboardSnapshot(
     const rawLedger = safeCall(
       () => (typeof stateService.getLedger === 'function' ? stateService.getLedger(normalizedSessionId) : undefined),
       undefined,
+      'bunnyState.getLedger',
+      warnings,
+      logger,
     )
     const artifacts = safeCall(
       () => (typeof stateService.listArtifacts === 'function' ? stateService.listArtifacts(normalizedSessionId) : []),
       [],
+      'bunnyState.listArtifacts',
+      warnings,
+      logger,
     )
     const verificationCurrent = safeCall(
       () => (typeof stateService.isVerificationCurrent === 'function'
         ? stateService.isVerificationCurrent(normalizedSessionId)
         : false),
       false,
+      'bunnyState.isVerificationCurrent',
+      warnings,
+      logger,
     )
 
     if (rawLedger !== undefined) {
@@ -576,40 +623,96 @@ export function collectBunnyDashboardSnapshot(
     }
 
     const scopeQuery = cwd !== undefined ? { cwd } : {}
-    const factsCount = safeCall(
-      () => (typeof stateService.recallMemory === 'function'
-        ? stateService.recallMemory({ ...scopeQuery, kinds: ['profile'], limit: 1000 }).length
-        : 0),
-      0,
-    )
-    const episodesCount = safeCall(
-      () => (typeof stateService.recallMemory === 'function'
-        ? stateService.recallMemory({ ...scopeQuery, kinds: ['episode'], limit: 1000 }).length
-        : 0),
-      0,
-    )
-    const proceduresCount = safeCall(
-      () => (typeof stateService.recallMemory === 'function'
-        ? stateService.recallMemory({ ...scopeQuery, kinds: ['procedure'], limit: 1000 }).length
-        : 0),
-      0,
-    )
-    const allQuarantined = safeCall(
-      () => (typeof stateService.listQuarantinedMemories === 'function'
-        ? stateService.listQuarantinedMemories({ limit: 1000 })
-        : []),
-      [],
-    )
+    const stateExtended = stateService as BunnyStateService & {
+      getMemoryStats?: (query?: { cwd?: string; now?: number }) => {
+        activeCounts?: { profile?: number; episode?: number; procedure?: number }
+        quarantinedCount?: number
+      }
+    }
+    const memoryStats = typeof stateExtended.getMemoryStats === 'function'
+      ? safeCall(
+        () => stateExtended.getMemoryStats!({ ...scopeQuery, now: generatedAt }),
+        undefined,
+        'bunnyState.getMemoryStats',
+        warnings,
+        logger,
+      )
+      : undefined
 
-    memory = {
-      activeCounts: {
-        facts: factsCount,
-        episodes: episodesCount,
-        procedures: proceduresCount,
-        total: factsCount + episodesCount + proceduresCount,
-      },
-      quarantinedCount: allQuarantined.length,
-      quarantined: allQuarantined.slice(0, maxVisible).map(toQuarantinedMemoryItem),
+    if (memoryStats !== undefined) {
+      const factsCount = memoryStats.activeCounts?.profile ?? 0
+      const episodesCount = memoryStats.activeCounts?.episode ?? 0
+      const proceduresCount = memoryStats.activeCounts?.procedure ?? 0
+      const quarantinedCount = memoryStats.quarantinedCount ?? 0
+      const visibleQuarantined = quarantinedCount > 0
+        ? safeCall(
+          () => (typeof stateService.listQuarantinedMemories === 'function'
+            ? stateService.listQuarantinedMemories({ limit: maxVisible })
+            : []),
+          [],
+          'bunnyState.listQuarantinedMemories',
+          warnings,
+          logger,
+        )
+        : []
+      memory = {
+        activeCounts: {
+          facts: factsCount,
+          episodes: episodesCount,
+          procedures: proceduresCount,
+          total: factsCount + episodesCount + proceduresCount,
+        },
+        quarantinedCount,
+        quarantined: visibleQuarantined.slice(0, maxVisible).map(toQuarantinedMemoryItem),
+      }
+    } else {
+      const factsCount = safeCall(
+        () => (typeof stateService.recallMemory === 'function'
+          ? stateService.recallMemory({ ...scopeQuery, kinds: ['profile'], limit: 1000 }).length
+          : 0),
+        0,
+        'bunnyState.recallMemory(profile)',
+        warnings,
+        logger,
+      )
+      const episodesCount = safeCall(
+        () => (typeof stateService.recallMemory === 'function'
+          ? stateService.recallMemory({ ...scopeQuery, kinds: ['episode'], limit: 1000 }).length
+          : 0),
+        0,
+        'bunnyState.recallMemory(episode)',
+        warnings,
+        logger,
+      )
+      const proceduresCount = safeCall(
+        () => (typeof stateService.recallMemory === 'function'
+          ? stateService.recallMemory({ ...scopeQuery, kinds: ['procedure'], limit: 1000 }).length
+          : 0),
+        0,
+        'bunnyState.recallMemory(procedure)',
+        warnings,
+        logger,
+      )
+      const allQuarantined = safeCall(
+        () => (typeof stateService.listQuarantinedMemories === 'function'
+          ? stateService.listQuarantinedMemories({ limit: 1000 })
+          : []),
+        [],
+        'bunnyState.listQuarantinedMemories',
+        warnings,
+        logger,
+      )
+
+      memory = {
+        activeCounts: {
+          facts: factsCount,
+          episodes: episodesCount,
+          procedures: proceduresCount,
+          total: factsCount + episodesCount + proceduresCount,
+        },
+        quarantinedCount: allQuarantined.length,
+        quarantined: allQuarantined.slice(0, maxVisible).map(toQuarantinedMemoryItem),
+      }
     }
   }
 
@@ -621,6 +724,9 @@ export function collectBunnyDashboardSnapshot(
         ? guardService.getTaintState(normalizedSessionId)
         : undefined),
       undefined,
+      'bunnyGuard.getTaintState',
+      warnings,
+      logger,
     )
     const privateSources = [...(taintState?.privateSources ?? [])]
     const untrustedSources = [...(taintState?.untrustedSources ?? [])]
@@ -631,11 +737,17 @@ export function collectBunnyDashboardSnapshot(
         ? guardService.isLethalTrifectaActive(normalizedSessionId)
         : hasPrivateData && hasUntrustedInput),
       hasPrivateData && hasUntrustedInput,
+      'bunnyGuard.isLethalTrifectaActive',
+      warnings,
+      logger,
     )
 
     const allFingerprints = safeCall(
       () => (typeof guardService.listMcpFingerprints === 'function' ? guardService.listMcpFingerprints() : []),
       [],
+      'bunnyGuard.listMcpFingerprints',
+      warnings,
+      logger,
     )
     let pinnedCount = 0
     let approvedCount = 0
@@ -660,10 +772,16 @@ export function collectBunnyDashboardSnapshot(
       const fallbackChanged = safeCall(
         () => (typeof guardService.listChangedMcpTools === 'function' ? guardService.listChangedMcpTools() : []),
         [],
+        'bunnyGuard.listChangedMcpTools',
+        warnings,
+        logger,
       )
       const fallbackSuspect = safeCall(
         () => (typeof guardService.listSuspectMcpTools === 'function' ? guardService.listSuspectMcpTools() : []),
         [],
+        'bunnyGuard.listSuspectMcpTools',
+        warnings,
+        logger,
       )
       for (const rec of fallbackChanged) {
         if (rec.trustState === 'suspect') suspectRecords.push(rec)
@@ -678,6 +796,9 @@ export function collectBunnyDashboardSnapshot(
     const allReceipts = safeCall(
       () => (typeof guardService.listOutboundReceipts === 'function' ? guardService.listOutboundReceipts() : []),
       [],
+      'bunnyGuard.listOutboundReceipts',
+      warnings,
+      logger,
     )
     let pendingCount = 0
     let unknownCount = 0
@@ -743,12 +864,18 @@ export function collectBunnyDashboardSnapshot(
     const cfg = safeCall(
       () => (typeof stewardService.getConfig === 'function' ? stewardService.getConfig() : undefined),
       undefined,
+      'bunnySteward.getConfig',
+      warnings,
+      logger,
     )
     const strictLocked = safeCall(
       () => (typeof stewardService.isStrictLocked === 'function'
         ? stewardService.isStrictLocked(normalizedSessionId)
         : false),
       false,
+      'bunnySteward.isStrictLocked',
+      warnings,
+      logger,
     )
     // Optional forward-compatible hook if steward exposes session approval listing
     const stewardExtended = stewardService as BunnyStewardService & {
@@ -763,7 +890,7 @@ export function collectBunnyDashboardSnapshot(
         return [...stewardExtended.getSessionApprovedTools(normalizedSessionId)]
       }
       return []
-    }, [] as string[])
+    }, [] as string[], 'bunnySteward.listSessionApprovals', warnings, logger)
 
     steward = {
       alwaysOn: cfg?.alwaysOn ?? true,
@@ -781,10 +908,16 @@ export function collectBunnyDashboardSnapshot(
     const allRooms = safeCall(
       () => (typeof hiveService.listRooms === 'function' ? hiveService.listRooms() : []),
       [],
+      'bunnyHive.listRooms',
+      warnings,
+      logger,
     )
     const pendingApprovals = safeCall(
       () => (typeof hiveService.listPendingApprovals === 'function' ? hiveService.listPendingApprovals() : []),
       [],
+      'bunnyHive.listPendingApprovals',
+      warnings,
+      logger,
     )
     const roomNameById = new Map<string, string>()
     for (const room of allRooms) {
@@ -866,10 +999,16 @@ export function collectBunnyDashboardSnapshot(
     const status = safeCall(
       () => (typeof heartbeatService.getStatus === 'function' ? heartbeatService.getStatus(generatedAt) : undefined),
       undefined,
+      'bunnyHeartbeat.getStatus',
+      warnings,
+      logger,
     )
     const digests = safeCall(
       () => (typeof heartbeatService.listDigests === 'function' ? heartbeatService.listDigests() : []),
       [],
+      'bunnyHeartbeat.listDigests',
+      warnings,
+      logger,
     )
 
     heartbeat = {
@@ -896,6 +1035,7 @@ export function collectBunnyDashboardSnapshot(
     steward,
     hive,
     heartbeat,
+    ...(warnings.length > 0 ? { warnings } : {}),
   }
 }
 
@@ -1024,6 +1164,15 @@ export function formatBunnyDashboardMarkdown(snapshot: BunnyDashboardSnapshot): 
     }
   }
 
+  // Warnings
+  if (snapshot.warnings && snapshot.warnings.length > 0) {
+    lines.push('')
+    lines.push('#### Warnings')
+    for (const warning of snapshot.warnings) {
+      lines.push(`- ${warning}`)
+    }
+  }
+
   return lines.join('\n')
 }
 
@@ -1040,6 +1189,67 @@ function splitFirstTokenAndRest(raw: string): { first: string; rest: string } {
     first: match[1] ?? '',
     rest: (match[2] ?? '').trim(),
   }
+}
+
+interface ParsedSlashArgs {
+  readonly flags: ReadonlySet<string>
+  readonly values: Readonly<Record<string, string>>
+  readonly positionals: readonly string[]
+}
+
+function parseSlashCommandArgs(
+  rawInput: string,
+  spec: {
+    readonly flags?: readonly string[]
+    readonly valueFlags?: readonly string[]
+    readonly maxPositionals?: number
+    readonly usage: string
+  },
+): { readonly ok: true; readonly parsed: ParsedSlashArgs } | { readonly ok: false; readonly error: string } {
+  const tokens = rawInput.trim().split(/\s+/).filter(Boolean)
+  const allowedFlags = new Set(spec.flags ?? [])
+  const allowedValueFlags = new Set(spec.valueFlags ?? [])
+  const flags = new Set<string>()
+  const values: Record<string, string> = {}
+  const positionals: string[] = []
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i] ?? ''
+    if (allowedFlags.has(token)) {
+      flags.add(token)
+      continue
+    }
+    if (allowedValueFlags.has(token)) {
+      const next = tokens[i + 1]
+      if (!next || next.startsWith('--')) {
+        return { ok: false, error: `Missing value for "${token}". Usage: ${spec.usage}` }
+      }
+      values[token] = next
+      i += 1
+      continue
+    }
+    if (token.startsWith('--')) {
+      const eqIdx = token.indexOf('=')
+      if (eqIdx > 2) {
+        const flagName = token.slice(0, eqIdx)
+        const val = token.slice(eqIdx + 1).trim()
+        if (allowedValueFlags.has(flagName)) {
+          if (!val) {
+            return { ok: false, error: `Missing value for "${flagName}". Usage: ${spec.usage}` }
+          }
+          values[flagName] = val
+          continue
+        }
+      }
+      return { ok: false, error: `Unknown argument "${token}". Usage: ${spec.usage}` }
+    }
+    if (spec.maxPositionals !== undefined && positionals.length >= spec.maxPositionals) {
+      return { ok: false, error: `Unknown argument "${token}". Usage: ${spec.usage}` }
+    }
+    positionals.push(token)
+  }
+
+  return { ok: true, parsed: { flags, values, positionals } }
 }
 
 function errorTextOf(err: unknown): string {
@@ -1060,7 +1270,7 @@ function resolveInvocationSessionId(invocation: DshCommandInvocation): string {
 // ---------------------------------------------------------------------------
 
 /**
- * Register the 7 human-direct operator slash commands on `ctx.commands` using
+ * Register the 9 human-direct operator slash commands on `ctx.commands` using
  * Fiber-safe `ctx.inject(['commands'], ...)` so headless/minimal profiles without
  * `commands` never stall and unloading cleanly removes all registrations.
  */
@@ -1088,18 +1298,15 @@ export function registerBunnyDashboardCommands(
         if (invocation.signal?.aborted) {
           return { kind: 'error', text: 'Command aborted.' }
         }
-        const tokens = invocation.rawInput.trim().split(/\s+/).filter(Boolean)
-        let jsonMode = false
-        for (const token of tokens) {
-          if (token === '--json') {
-            jsonMode = true
-          } else {
-            return {
-              kind: 'error',
-              text: `Unknown argument "${token}". Usage: /bunny-status [--json]`,
-            }
-          }
+        const argRes = parseSlashCommandArgs(invocation.rawInput, {
+          flags: ['--json'],
+          maxPositionals: 0,
+          usage: '/bunny-status [--json]',
+        })
+        if (!argRes.ok) {
+          return { kind: 'error', text: argRes.error }
         }
+        const jsonMode = argRes.parsed.flags.has('--json')
         const sessionId = resolveInvocationSessionId(invocation)
         const cwd = invocation.agent?.session?.header?.cwd
         const snapshot = collectBunnyDashboardSnapshot(ctx, sessionId, {
@@ -1242,39 +1449,37 @@ export function registerBunnyDashboardCommands(
       },
     }))
 
-    // 5. /bunny-heartbeat [check|flush] [--json]
+    // 5. /bunny-heartbeat [check|flush] [--force] [--peek] [--json]
     disposers.push(commands.register({
       name: 'bunny-heartbeat',
       description: 'Run a zero-LLM heartbeat check or flush queued heartbeat digests',
-      input: { hint: '[check|flush] [--json]' },
+      input: { hint: '[check|flush] [--force] [--peek] [--json]' },
       recordInput: false,
       handler: async (invocation) => {
         if (invocation.signal?.aborted) {
           return { kind: 'error', text: 'Command aborted.' }
         }
-        const tokens = invocation.rawInput.trim().split(/\s+/).filter(Boolean)
-        let action: 'check' | 'flush' | undefined
-        let jsonMode = false
-        let force = false
-        let peek = false
-
-        for (const token of tokens) {
-          if (token === '--json') {
-            jsonMode = true
-          } else if (token === '--force') {
-            force = true
-          } else if (token === '--peek') {
-            peek = true
-          } else if ((token === 'check' || token === 'flush') && action === undefined) {
-            action = token
-          } else {
-            return {
-              kind: 'error',
-              text: `Invalid argument "${token}". Usage: /bunny-heartbeat [check|flush] [--json]`,
-            }
+        const usage = '/bunny-heartbeat [check|flush] [--force] [--peek] [--json]'
+        const argRes = parseSlashCommandArgs(invocation.rawInput, {
+          flags: ['--json', '--force', '--peek'],
+          maxPositionals: 1,
+          usage,
+        })
+        if (!argRes.ok) {
+          return { kind: 'error', text: argRes.error }
+        }
+        const actionPos = argRes.parsed.positionals[0]
+        if (actionPos !== undefined && actionPos !== 'check' && actionPos !== 'flush') {
+          return {
+            kind: 'error',
+            text: `Invalid argument "${actionPos}". Usage: ${usage}`,
           }
         }
-        const resolvedAction = action ?? 'check'
+        const resolvedAction: 'check' | 'flush' = actionPos ?? 'check'
+        const jsonMode = argRes.parsed.flags.has('--json')
+        const force = argRes.parsed.flags.has('--force')
+        const peek = argRes.parsed.flags.has('--peek')
+
         const heartbeat = safeGetService<BunnyHeartbeatService>(ctx, 'bunnyHeartbeat')
         if (!heartbeat) {
           return { kind: 'error', text: '@dsh-bunny/heartbeat service (bunnyHeartbeat) is not mounted.' }
@@ -1390,43 +1595,18 @@ export function registerBunnyDashboardCommands(
         if (invocation.signal?.aborted) {
           return { kind: 'error', text: 'Command aborted.' }
         }
-        const tokens = invocation.rawInput.trim().split(/\s+/).filter(Boolean)
-        let dryRun = false
-        let jsonMode = false
-        let scopeArg: string | undefined
-
-        for (let i = 0; i < tokens.length; i += 1) {
-          const token = tokens[i]
-          if (token === '--dry-run') {
-            dryRun = true
-          } else if (token === '--json') {
-            jsonMode = true
-          } else if (token === '--scope') {
-            const next = tokens[i + 1]
-            if (!next || next.startsWith('--')) {
-              return {
-                kind: 'error',
-                text: 'Missing value for "--scope". Usage: /bunny-memory-prune [--dry-run] [--scope <scope>] [--json]',
-              }
-            }
-            scopeArg = next
-            i += 1
-          } else if (token && token.startsWith('--scope=')) {
-            const val = token.slice('--scope='.length).trim()
-            if (!val) {
-              return {
-                kind: 'error',
-                text: 'Missing value for "--scope". Usage: /bunny-memory-prune [--dry-run] [--scope <scope>] [--json]',
-              }
-            }
-            scopeArg = val
-          } else {
-            return {
-              kind: 'error',
-              text: `Unknown argument "${token}". Usage: /bunny-memory-prune [--dry-run] [--scope <scope>] [--json]`,
-            }
-          }
+        const argRes = parseSlashCommandArgs(invocation.rawInput, {
+          flags: ['--dry-run', '--json'],
+          valueFlags: ['--scope'],
+          maxPositionals: 0,
+          usage: '/bunny-memory-prune [--dry-run] [--scope <scope>] [--json]',
+        })
+        if (!argRes.ok) {
+          return { kind: 'error', text: argRes.error }
         }
+        const dryRun = argRes.parsed.flags.has('--dry-run')
+        const jsonMode = argRes.parsed.flags.has('--json')
+        const scopeArg = argRes.parsed.values['--scope']
 
         const state = safeGetService<BunnyStateService>(ctx, 'bunnyState')
         if (!state || typeof state.pruneExpiredMemories !== 'function') {
@@ -1453,6 +1633,154 @@ export function registerBunnyDashboardCommands(
             text: effectiveDryRun
               ? `Dry-run preview: would prune ${prunedCount} memory record(s) (expired=${expiredCount}, evicted=${evictedCount}${scopeSuffix}).`
               : `Pruned ${prunedCount} memory record(s) (expired=${expiredCount}, evicted=${evictedCount}${scopeSuffix}).`,
+          }
+        } catch (err) {
+          return { kind: 'error', text: errorTextOf(err) }
+        }
+      },
+    }))
+
+    // 8. /bunny-verify [sessionId] [--json]
+    disposers.push(commands.register({
+      name: 'bunny-verify',
+      description: 'Trigger manual session verification or inspect verification diagnostics',
+      input: { hint: '[sessionId] [--json]' },
+      recordInput: false,
+      handler: async (invocation) => {
+        if (invocation.signal?.aborted) {
+          return { kind: 'error', text: 'Command aborted.' }
+        }
+        const argRes = parseSlashCommandArgs(invocation.rawInput, {
+          flags: ['--json'],
+          maxPositionals: 1,
+          usage: '/bunny-verify [sessionId] [--json]',
+        })
+        if (!argRes.ok) {
+          return { kind: 'error', text: argRes.error }
+        }
+        const jsonMode = argRes.parsed.flags.has('--json')
+        const targetSessionId = argRes.parsed.positionals[0] ?? resolveInvocationSessionId(invocation)
+
+        const verifier = safeGetService<{
+          verifySession?: (
+            sessionId: string,
+            options?: { signal?: AbortSignal },
+          ) => Promise<unknown>
+        }>(ctx, 'bunnyVerifier')
+        const state = safeGetService<BunnyStateService>(ctx, 'bunnyState')
+
+        if (!verifier && !state) {
+          return {
+            kind: 'error',
+            text: '@dsh-bunny/verifier (bunnyVerifier) and @dsh-bunny/state (bunnyState) are not mounted.',
+          }
+        }
+
+        try {
+          let triggered = false
+          let verdict: unknown
+          if (verifier && typeof verifier.verifySession === 'function') {
+            triggered = true
+            verdict = invocation.signal
+              ? await verifier.verifySession(targetSessionId, { signal: invocation.signal })
+              : await verifier.verifySession(targetSessionId)
+          }
+
+          const ledger = state && typeof state.getLedger === 'function'
+            ? state.getLedger(targetSessionId)
+            : undefined
+          const isVerificationCurrent = state && typeof state.isVerificationCurrent === 'function'
+            ? state.isVerificationCurrent(targetSessionId)
+            : false
+
+          const payload = {
+            sessionId: targetSessionId,
+            triggered,
+            ...(verdict === undefined ? {} : { verdict }),
+            verificationStatus: ledger?.verificationStatus ?? 'unverified',
+            ...(ledger?.verificationDetails === undefined ? {} : { verificationDetails: ledger.verificationDetails }),
+            evidencePaths: [...(ledger?.evidencePaths ?? [])],
+            mutationRevision: ledger?.mutationRevision ?? 0,
+            verifiedAtRevision: ledger?.verifiedAtRevision ?? -1,
+            isVerificationCurrent,
+          }
+
+          if (jsonMode) {
+            return { kind: 'success', text: JSON.stringify(payload) }
+          }
+
+          const lines: string[] = [
+            `Verification (${targetSessionId}): status=${payload.verificationStatus}, rev=${payload.mutationRevision}, verified@${payload.verifiedAtRevision}, current=${payload.isVerificationCurrent}${triggered ? ' [triggered]' : ''}`,
+          ]
+          if (payload.verificationDetails) {
+            lines.push(`Details: ${payload.verificationDetails}`)
+          }
+          if (payload.evidencePaths.length > 0) {
+            lines.push(`Evidence (${payload.evidencePaths.length}): ${payload.evidencePaths.slice(0, maxVisibleItems).join(', ')}`)
+          } else {
+            lines.push('Evidence: none')
+          }
+          return { kind: 'success', text: lines.join('\n') }
+        } catch (err) {
+          return { kind: 'error', text: errorTextOf(err) }
+        }
+      },
+    }))
+
+    // 9. /bunny-hive-cancel <roomId> [reason] [--json]
+    disposers.push(commands.register({
+      name: 'bunny-hive-cancel',
+      description: 'Cancel an active Hive room and its running seats in @dsh-bunny/hive',
+      input: { hint: '<roomId> [reason] [--json]' },
+      recordInput: false,
+      handler: async (invocation) => {
+        if (invocation.signal?.aborted) {
+          return { kind: 'error', text: 'Command aborted.' }
+        }
+        const argRes = parseSlashCommandArgs(invocation.rawInput, {
+          flags: ['--json'],
+          usage: '/bunny-hive-cancel <roomId> [reason] [--json]',
+        })
+        if (!argRes.ok) {
+          return { kind: 'error', text: argRes.error }
+        }
+        const jsonMode = argRes.parsed.flags.has('--json')
+        const roomId = argRes.parsed.positionals[0] ?? ''
+        const reason = argRes.parsed.positionals.slice(1).join(' ').trim()
+        if (!roomId) {
+          return { kind: 'error', text: 'Usage: /bunny-hive-cancel <roomId> [reason] [--json]' }
+        }
+
+        const hive = safeGetService<BunnyHiveService & {
+          cancelRoom?: (
+            roomId: string,
+            reason?: string,
+          ) => Promise<unknown>
+        }>(ctx, 'bunnyHive')
+        if (!hive) {
+          return { kind: 'error', text: '@dsh-bunny/hive service (bunnyHive) is not mounted.' }
+        }
+        if (typeof hive.cancelRoom !== 'function') {
+          return { kind: 'error', text: 'bunnyHive.cancelRoom is unavailable.' }
+        }
+
+        try {
+          const res = await hive.cancelRoom(roomId, reason.length > 0 ? reason : undefined)
+          if (jsonMode) {
+            const payload = res && typeof res === 'object'
+              ? res
+              : { roomId, cancelled: true, ...(reason.length > 0 ? { reason } : {}) }
+            return { kind: 'success', text: JSON.stringify(payload) }
+          }
+          const resObj = res && typeof res === 'object' ? (res as Record<string, unknown>) : undefined
+          const statusLabel = typeof resObj?.status === 'string' ? resObj.status : 'cancelled'
+          const cancelledSeats = typeof resObj?.cancelledSeats === 'number'
+            ? `, cancelledSeats=${resObj.cancelledSeats}`
+            : ''
+          const reasonSuffix = reason.length > 0 ? ` — reason: ${reason}` : ''
+          return {
+            kind: 'success',
+            text: `Cancelled Hive room "${roomId}" (${statusLabel}${cancelledSeats})${reasonSuffix}.`,
           }
         } catch (err) {
           return { kind: 'error', text: errorTextOf(err) }

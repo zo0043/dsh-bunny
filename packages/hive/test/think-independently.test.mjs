@@ -1025,4 +1025,81 @@ describe('@dsh-bunny/hive — hive_think_independently', () => {
       })
     }
   })
+
+  it('P2: extractProseStance skips conversational preambles and normalizeStanceKey strips filler verbs', () => {
+    assert.equal(bunnyHive.normalizeStanceKey('Use PostgreSQL'), 'postgresql')
+    assert.equal(bunnyHive.normalizeStanceKey('Recommend PostgreSQL'), 'postgresql')
+    assert.equal(bunnyHive.normalizeStanceKey('Prefer PostgreSQL'), 'postgresql')
+    assert.equal(bunnyHive.normalizeStanceKey('use'), 'use')
+
+    const matrix = bunnyHive.buildThinkSynthesisMatrix([
+      {
+        seatId: 's1',
+        angle: 'db',
+        childSessionId: 'c1',
+        subagentName: 'h-1',
+        status: 'completed',
+        conclusion: 'Sure! Here is my analysis.\nI analyzed the workload. Use PostgreSQL for transactions.',
+      },
+      {
+        seatId: 's2',
+        angle: 'ops',
+        childSessionId: 'c2',
+        subagentName: 'h-2',
+        status: 'completed',
+        conclusion: 'I reviewed the requirements.\nRecommend PostgreSQL for transactions.',
+      },
+    ])
+
+    assert.equal(matrix.hasDivergentStances, false)
+    assert.equal(matrix.consensusPoints.length, 1)
+    assert.match(matrix.consensusPoints[0], /Aligned stance \(s1, s2\): Use PostgreSQL for transactions\./)
+  })
+
+  it('P2: calls activation.dispose() when signal aborts while awaiting activation.result in thinkIndependently', async () => {
+    const harness = createFullMockHarness()
+    harness.tools.register(makeTool('read'))
+    await bunnyGuard.apply(harness.ctx, {})
+    await bunnyHive.apply(harness.ctx, {})
+
+    const lead = (await harness.agents.create({
+      sessionId: 'lead-abort-think',
+      meta: { cwd: '/workspace', origin: 'user', delegationDepth: 0 },
+    })).agent
+
+    let disposedCount = 0
+    harness.subagents.startActivation = async (spec) => {
+      let resolveResult
+      const result = new Promise((resolve) => {
+        resolveResult = resolve
+      })
+      return {
+        childId: spec.childId ?? 'child-abort-think-1',
+        name: spec.name,
+        result,
+        async dispose() {
+          disposedCount += 1
+          resolveResult({ output: [{ type: 'text', text: 'aborted' }], stopReason: 'aborted' })
+        },
+      }
+    }
+
+    const ac = new AbortController()
+    const thinkPromise = harness.ctx.bunnyHive.thinkIndependently(
+      lead,
+      {
+        room_name: 'abort-dispose-think',
+        topic: 'Test abort',
+        perspectives: [{ seat_id: 'p1', angle: 'arch', prompt: 'Wait forever' }],
+      },
+      ac.signal,
+    )
+
+    setTimeout(() => ac.abort(), 15)
+    const res = await thinkPromise
+    assert.equal(disposedCount, 1)
+    assert.equal(res.perspectives[0].status, 'aborted')
+
+    await harness.ctx.dispose()
+  })
 })

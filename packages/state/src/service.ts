@@ -30,6 +30,8 @@ import type {
   MemoryPruneOptions,
   MemoryPruneResult,
   MemoryReward,
+  MemoryStats,
+  MemoryStatsQuery,
   OffloadArtifactInput,
   PressureSnapshot,
   QuarantinedMemoryDecision,
@@ -130,12 +132,26 @@ export function createBunnyStateController(options: {
   const lastPruneTurns = new Map<string, number>()
   const zeroSavingsSurfaceLengths = new Map<string, number>()
   const observedSessionCwds = new Map<string, string>()
+  const pendingMutationRevisionBySession = new Map<string, number>()
   const writeQueues = new Map<string, Promise<unknown>>()
   let lastArtifactTimestamp = 0
   let closed = false
 
   const ledgerStorageKey = (sessionId: string): string => toSafeStorageKey('sess', sessionId)
   const artifactStorageKey = (artifactId: string): string => toSafeStorageKey('art', artifactId)
+
+  const incrementPendingMutation = (sessionId: string): void => {
+    pendingMutationRevisionBySession.set(sessionId, (pendingMutationRevisionBySession.get(sessionId) ?? 0) + 1)
+  }
+
+  const decrementPendingMutation = (sessionId: string): void => {
+    const current = pendingMutationRevisionBySession.get(sessionId) ?? 0
+    if (current <= 1) {
+      pendingMutationRevisionBySession.delete(sessionId)
+    } else {
+      pendingMutationRevisionBySession.set(sessionId, current - 1)
+    }
+  }
 
   const enqueueSessionWrite = <T>(sessionId: string, task: () => Promise<T>): Promise<T> => {
     const queueKey = ledgerStorageKey(sessionId)
@@ -157,6 +173,22 @@ export function createBunnyStateController(options: {
     if (closed) return undefined
     try {
       const record = table.get(ledgerStorageKey(sessionId))
+      const pending = pendingMutationRevisionBySession.get(sessionId) ?? 0
+      if (pending > 0) {
+        const base = record ? cloneLedger(record) : createEmptyWorkLedger()
+        return {
+          goal: base.goal,
+          planSteps: base.planSteps,
+          completed: base.completed,
+          blockers: base.blockers,
+          evidencePaths: base.evidencePaths,
+          verificationStatus: 'unverified',
+          mutationRevision: base.mutationRevision + pending,
+          verifiedAtRevision: base.verifiedAtRevision,
+          notes: base.notes,
+          updatedAt: base.updatedAt,
+        }
+      }
       return record ? cloneLedger(record) : undefined
     } catch {
       return undefined
@@ -215,18 +247,23 @@ export function createBunnyStateController(options: {
       return Promise.reject(new Error('bunnyState.recordMutation requires a non-empty sessionId'))
     }
     const cleaned = paths !== undefined ? dedupeStrings(paths) : []
+    incrementPendingMutation(sessionId)
     return enqueueSessionWrite(sessionId, async () => {
-      const storageKey = ledgerStorageKey(sessionId)
-      const existing = table.get(storageKey)
-      const prevRevision = existing?.mutationRevision ?? 0
-      const next = mergeWorkLedger(existing, {
-        ...(cleaned.length > 0 ? { evidencePaths: cleaned } : {}),
-        mutationRevision: prevRevision + 1,
-        verificationStatus: 'unverified',
-        clearVerificationDetails: true,
-      })
-      await table.put(storageKey, next)
-      return cloneLedger(next)
+      try {
+        const storageKey = ledgerStorageKey(sessionId)
+        const existing = table.get(storageKey)
+        const prevRevision = existing?.mutationRevision ?? 0
+        const next = mergeWorkLedger(existing, {
+          ...(cleaned.length > 0 ? { evidencePaths: cleaned } : {}),
+          mutationRevision: prevRevision + 1,
+          verificationStatus: 'unverified',
+          clearVerificationDetails: true,
+        })
+        await table.put(storageKey, next)
+        return cloneLedger(next)
+      } finally {
+        decrementPendingMutation(sessionId)
+      }
     })
   }
 
@@ -236,19 +273,24 @@ export function createBunnyStateController(options: {
   ): Promise<WorkLedger | undefined> => {
     if (closed) return Promise.resolve(undefined)
     const cleaned = dedupeStrings(paths)
+    incrementPendingMutation(sessionId)
     return enqueueSessionWrite(sessionId, async () => {
-      if (closed) return undefined
-      const storageKey = ledgerStorageKey(sessionId)
-      const existing = table.get(storageKey)
-      const prevRevision = existing?.mutationRevision ?? 0
-      const next = mergeWorkLedger(existing, {
-        ...(cleaned.length > 0 ? { evidencePaths: cleaned } : {}),
-        mutationRevision: prevRevision + 1,
-        verificationStatus: 'unverified',
-        clearVerificationDetails: true,
-      })
-      await table.put(storageKey, next)
-      return cloneLedger(next)
+      try {
+        if (closed) return undefined
+        const storageKey = ledgerStorageKey(sessionId)
+        const existing = table.get(storageKey)
+        const prevRevision = existing?.mutationRevision ?? 0
+        const next = mergeWorkLedger(existing, {
+          ...(cleaned.length > 0 ? { evidencePaths: cleaned } : {}),
+          mutationRevision: prevRevision + 1,
+          verificationStatus: 'unverified',
+          clearVerificationDetails: true,
+        })
+        await table.put(storageKey, next)
+        return cloneLedger(next)
+      } finally {
+        decrementPendingMutation(sessionId)
+      }
     })
   }
 
@@ -298,6 +340,7 @@ export function createBunnyStateController(options: {
   }
 
   const isVerificationCurrent = (sessionId: string): boolean => {
+    if ((pendingMutationRevisionBySession.get(sessionId) ?? 0) > 0) return false
     const ledger = safeGet(sessionId)
     if (ledger === undefined) return false
     return ledger.verificationStatus === 'passed' && ledger.verifiedAtRevision === ledger.mutationRevision
@@ -519,6 +562,16 @@ export function createBunnyStateController(options: {
     return memoryStore.formatPersonalMemoryContext(opts)
   }
 
+  const getMemoryStats = (query?: MemoryStatsQuery): MemoryStats => {
+    if (!memoryStore || closed) {
+      return {
+        activeCounts: { profile: 0, episode: 0, procedure: 0 },
+        quarantinedCount: 0,
+      }
+    }
+    return memoryStore.getMemoryStats(query)
+  }
+
   const service: BunnyStateService = {
     getLedger: safeGet,
     upsertLedger,
@@ -544,6 +597,7 @@ export function createBunnyStateController(options: {
     approveQuarantinedMemory,
     recordMemoryOutcome,
     formatPersonalMemoryContext,
+    getMemoryStats,
   }
 
   return {
@@ -579,6 +633,7 @@ export function createBunnyStateController(options: {
       lastPruneTurns.delete(sessionId)
       zeroSavingsSurfaceLengths.delete(sessionId)
       observedSessionCwds.delete(sessionId)
+      pendingMutationRevisionBySession.delete(sessionId)
     },
     markClosed(): void {
       closed = true

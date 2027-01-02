@@ -2027,4 +2027,120 @@ test('P1.1: goalQuery-aware BM25 boosting surfaces task-relevant procedures & ep
   await harness.ctx.dispose()
 })
 
+test('P1 memory supersede, explicit-id dedupe, pinned TTL immunity, parallel recallMemoryAsync, and getMemoryStats', async () => {
+  const harness = createFullMockHarness()
+  const conflictStrategy = volatile('supersede')
+  await apply(harness.ctx, { memoryConflictStrategy: conflictStrategy })
+  const state = harness.ctx.bunnyState
+
+  // 1. Supersede preserves user_explicit provenance when superseded by inferred write
+  const f1 = await state.rememberFact({
+    scope: 'global',
+    category: 'stack',
+    key: 'package_manager',
+    value: 'npm',
+    provenance: 'user_explicit',
+  })
+  assert.equal(f1.provenance, 'user_explicit')
+
+  const f2 = await state.rememberFact({
+    scope: 'global',
+    category: 'stack',
+    key: 'package_manager',
+    value: 'pnpm',
+    provenance: 'inferred',
+  })
+  assert.equal(f2.id, f1.id)
+  assert.equal(f2.conflictResolution, 'superseded')
+  assert.equal(f2.provenance, 'user_explicit')
+
+  // 2. Explicit id still runs findCleanMatch() to avoid duplicate clean records for same (scope, category, normalizedKey)
+  const f3 = await state.rememberFact({
+    id: 'custom_explicit_id_1',
+    scope: 'global',
+    category: 'stack',
+    key: 'package_manager',
+    value: 'yarn',
+    provenance: 'user_explicit',
+  })
+  assert.equal(f3.id, f1.id, 'must match existing clean record instead of creating duplicate')
+  assert.equal(f3.conflictResolution, 'superseded')
+
+  // 3. Pinned record never expires even when expiresAt <= now
+  const pastTs = Date.now() - 10_000
+  const pinnedExpired = await state.rememberFact({
+    scope: 'global',
+    category: 'constraint',
+    key: 'never_drop',
+    value: 'keep this pinned fact',
+    pinned: true,
+    expiresAt: pastTs,
+  })
+  const unpinnedExpired = await state.rememberFact({
+    scope: 'global',
+    category: 'constraint',
+    key: 'drop_me',
+    value: 'should expire',
+    pinned: false,
+    expiresAt: pastTs,
+  })
+
+  const dry = await state.pruneExpiredMemories({ dryRun: true, now: Date.now() })
+  assert.ok(!dry.prunedIds.includes(pinnedExpired.id), 'pinned record must not expire even with past expiresAt')
+  assert.ok(dry.prunedIds.includes(unpinnedExpired.id), 'unpinned record with past expiresAt must expire')
+
+  // 4. getMemoryStats returns accurate counts without allocating recall arrays
+  await state.rememberFact({
+    scope: 'global',
+    category: 'fact',
+    key: 'quarantined_fact',
+    value: 'untrusted',
+    forceQuarantine: true,
+  })
+  await state.upsertProcedure({
+    scope: 'global',
+    triggerPattern: 'build fails',
+    ruleText: 'run pnpm check',
+  })
+  await state.recordEpisode({
+    sessionId: 'sess-stats',
+    scope: 'global',
+    summary: 'Fixed build',
+    outcome: 'passed',
+  })
+
+  const stats = state.getMemoryStats({ scope: 'global' })
+  assert.deepEqual(stats, {
+    activeCounts: {
+      profile: 2, // f3 + pinnedExpired (unpinnedExpired is expired)
+      episode: 1,
+      procedure: 1,
+    },
+    quarantinedCount: 1,
+  })
+
+  // 5. recallMemoryAsync parallelizes computeEmbeddingAsync via Promise.all
+  let inFlight = 0
+  let maxInFlight = 0
+  state.setMemoryEmbedder({
+    async embed(text) {
+      inFlight += 1
+      if (inFlight > maxInFlight) maxInFlight = inFlight
+      await new Promise(resolve => setTimeout(resolve, 15))
+      inFlight -= 1
+      return text.includes('pinned') ? [1, 0, 0] : [0, 1, 0]
+    },
+  })
+
+  const recalled = await state.recallMemoryAsync({
+    scope: 'global',
+    query: 'pinned',
+    limit: 5,
+  })
+  assert.ok(recalled.length > 0)
+  assert.ok(maxInFlight >= 2, `Expected concurrent embed() calls >= 2, got ${maxInFlight}`)
+
+  await harness.ctx.dispose()
+})
+
 

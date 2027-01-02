@@ -66,16 +66,29 @@ export function collectDistinctModels(
   return out
 }
 
+const FILLER_VERBS_RE = /\b(?:use|using|recommend|recommended|recommends|prefer|preferred|prefers|adopt|adopted|adopts|choose|chosen|select|selected|should)\b/gu
+
+const CONVERSATIONAL_PREAMBLE_RE = /^(?:(?:sure|certainly|of course|okay|ok|alright|yes|no problem|happy to help|glad to help|thanks|thank you)(?:[,!.\s:]|$)|(?:here(?:'s| is| are)\b|let me\b|i(?:'ve| have|'m| am)?\s+(?:analyzed|reviewed|examined|checked|inspected|looked at|evaluated|assessed|investigated|explored)\b)|(?:after\s+(?:analyzing|reviewing|examining|checking|evaluating|assessing)\b))/iu
+
+const LEADING_INTERJECTION_RE = /^(?:sure|certainly|of course|okay|ok|alright)[,!\s]+/iu
+
 /**
  * Normalize a stance or short claim string into a canonical comparison key:
- * case-folded with separators and punctuation collapsed to single spaces.
+ * case-folded with separators and punctuation collapsed to single spaces,
+ * stripping common filler verbs (e.g. `use`, `recommend`, `prefer`) when non-empty content remains.
  */
 export function normalizeStanceKey(raw: string): string {
-  return raw
+  const collapsed = raw
     .toLowerCase()
     .replace(/[\p{P}\p{S}_]+/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim()
+  if (collapsed.length === 0) return ''
+  const stripped = collapsed
+    .replace(FILLER_VERBS_RE, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  return stripped.length > 0 ? stripped : collapsed
 }
 
 /**
@@ -116,8 +129,15 @@ function isPureJsonObjectString(text: string): boolean {
   }
 }
 
+function truncateProseStance(candidate: string): string {
+  return candidate.length <= MAX_PROSE_STANCE_CHARS
+    ? candidate
+    : `${candidate.slice(0, MAX_PROSE_STANCE_CHARS - 3).trimEnd()}...`
+}
+
 /**
  * Extract a concise stance string from unstructured prose when `structured.stance` is absent.
+ * Skips conversational preambles such as "I analyzed..." or "Sure...".
  */
 function extractProseStance(conclusion: string | undefined): string | undefined {
   if (typeof conclusion !== 'string') return undefined
@@ -133,24 +153,41 @@ function extractProseStance(conclusion: string | undefined): string | undefined 
   if (explicit?.[1]) {
     const candidate = explicit[1].trim()
     if (candidate.length > 0) {
-      return candidate.length <= MAX_PROSE_STANCE_CHARS
-        ? candidate
-        : `${candidate.slice(0, MAX_PROSE_STANCE_CHARS - 3).trimEnd()}...`
+      return truncateProseStance(candidate)
     }
   }
 
-  const firstLine = source
+  const lines = source
     .split(/\r?\n/u)
     .map(line => line.trim())
-    .find(line => line.length > 0)
-  if (!firstLine) return undefined
+    .filter(line => line.length > 0)
+  if (lines.length === 0) return undefined
 
-  const sentenceMatch = /^(.+?[.!?。！？])(?:\s|$)/u.exec(firstLine)
-  const candidate = (sentenceMatch?.[1] ?? firstLine).trim()
-  if (candidate.length === 0) return undefined
-  return candidate.length <= MAX_PROSE_STANCE_CHARS
-    ? candidate
-    : `${candidate.slice(0, MAX_PROSE_STANCE_CHARS - 3).trimEnd()}...`
+  let firstCandidate: string | undefined
+  for (const line of lines) {
+    const sentences = line.split(/(?<=[.!?。！？])\s+/u)
+    for (const rawSentence of sentences) {
+      const sentence = rawSentence.trim()
+      if (sentence.length === 0) continue
+      if (firstCandidate === undefined) {
+        firstCandidate = sentence
+      }
+      if (!CONVERSATIONAL_PREAMBLE_RE.test(sentence)) {
+        return truncateProseStance(sentence)
+      }
+      // If a line starts with an interjection like "Sure, Use Redis.", strip the interjection if substantive text follows.
+      const withoutInterjection = sentence.replace(LEADING_INTERJECTION_RE, '').trim()
+      if (
+        withoutInterjection.length > 0
+        && withoutInterjection !== sentence
+        && !CONVERSATIONAL_PREAMBLE_RE.test(withoutInterjection)
+      ) {
+        return truncateProseStance(withoutInterjection)
+      }
+    }
+  }
+
+  return firstCandidate !== undefined ? truncateProseStance(firstCandidate) : undefined
 }
 
 function deduplicateStrings(items: readonly string[] | undefined): string[] {

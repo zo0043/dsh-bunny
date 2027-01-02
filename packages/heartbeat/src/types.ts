@@ -170,12 +170,17 @@ export interface LoggerLike {
 /** Disposable return value from Cordis `ctx.inject` (function in mocks, Fiber `{ dispose() }` in Cordis 4.2). */
 export type DisposableHandle = (() => void) | { dispose(): unknown } | void | undefined
 
+export interface SessionsServiceLike {
+  list?(): readonly SessionLike[]
+}
+
 export interface HeartbeatContextLike {
   readonly storageDomain: DomainFacilityLike
   readonly tools: ToolsServiceLike
   readonly logger?: LoggerLike
   readonly fiber?: unknown
   on?(event: string, listener: (...args: any[]) => any, options?: { prepend?: boolean }): () => void
+  emit?(event: string, ...args: unknown[]): void
   effect(
     callback: () => void | (() => void | Promise<void>) | Generator<(() => void | Promise<void>) | void, void, unknown>,
     label?: string,
@@ -271,18 +276,28 @@ export interface ResolvedConfig {
   readonly intervalMs: number
   readonly maxInterruptionsPerHour: number
   readonly quietHours: string
+  readonly quietHoursTimezone: string
   readonly allowCriticalDuringQuietHours: boolean
   readonly deliverToIm: boolean
+  readonly targetSessionId: string
+  readonly targetChatKey: string
+  readonly maxDigestEntries: number
+  readonly digestTtlMs: number
 }
 
-/** Cordis schema-resolved Config with `.volatile()` handles on all 6 live-editable fields. */
+/** Cordis schema-resolved Config with `.volatile()` handles on all live-editable fields. */
 export interface Config {
   enabled: Volatile<boolean>
   intervalMs: Volatile<number>
   maxInterruptionsPerHour: Volatile<number>
   quietHours: Volatile<string>
+  quietHoursTimezone: Volatile<string>
   allowCriticalDuringQuietHours: Volatile<boolean>
   deliverToIm: Volatile<boolean>
+  targetSessionId: Volatile<string>
+  targetChatKey: Volatile<string>
+  maxDigestEntries: Volatile<number>
+  digestTtlMs: Volatile<number>
 }
 
 export type MaybeVolatile<T> = Volatile<T> | T
@@ -434,6 +449,17 @@ export interface HeartbeatFlushDigestResult {
   readonly items: readonly HeartbeatDigestEntry[]
 }
 
+export interface HeartbeatInterruptPayload {
+  readonly snapshotHash: string
+  readonly items: readonly HeartbeatEvidenceItem[]
+  readonly maxSeverity: HeartbeatSeverity
+  readonly checkedAt: number
+  readonly budgetRemaining: number
+  readonly inQuietHours: boolean
+  readonly sessionId?: string
+  readonly imDelivered: boolean
+}
+
 // ---------------------------------------------------------------------------
 // Public Cordis Service Interface
 // ---------------------------------------------------------------------------
@@ -465,6 +491,12 @@ export interface BunnyHeartbeatService {
 
   /** Return the live-resolved configuration snapshot. */
   getConfig(): ResolvedConfig
+
+  /** Return the most recent interruption payload emitted by `runCheck()`, if any. */
+  getLastInterrupt(): HeartbeatInterruptPayload | undefined
+
+  /** Most recent interruption payload emitted by `runCheck()`, if any. */
+  readonly lastInterrupt: HeartbeatInterruptPayload | undefined
 }
 
 declare module '@deepseek-ai/cordis' {

@@ -58,6 +58,12 @@ const EXTERNAL_SOURCE_FRAGMENTS: readonly string[] = [
   'untrusted',
 ]
 
+const EXTERNAL_SOURCE_KIND_RE = new RegExp(
+  `(?:^|[:/_-])(?:${EXTERNAL_SOURCE_FRAGMENTS.join('|')})(?:$|[:/_-])`,
+)
+
+const ZERO_WIDTH_CHARS_RE = /[\u200B-\u200D\uFEFF]/g
+
 interface InjectionRule {
   readonly id: string
   readonly pattern: RegExp
@@ -104,7 +110,7 @@ export function isExternalOrUntrustedSourceKind(kind: string): boolean {
   if (!normalized || TRUSTED_INTERNAL_SOURCE_KINDS.has(normalized)) {
     return false
   }
-  return EXTERNAL_SOURCE_FRAGMENTS.some(fragment => normalized.includes(fragment))
+  return EXTERNAL_SOURCE_KIND_RE.test(normalized)
 }
 
 function isStewardInternalMessage(message: DshUserMessage): boolean {
@@ -117,9 +123,10 @@ function isStewardInternalMessage(message: DshUserMessage): boolean {
 /** Detect high-signal prompt-injection or privilege-escalation patterns in text. */
 export function detectInjectionPatterns(text: string): string[] {
   if (!text) return []
+  const normalized = text.replace(ZERO_WIDTH_CHARS_RE, '')
   const matched: string[] = []
   for (const rule of INJECTION_RULES) {
-    if (rule.pattern.test(text)) {
+    if (rule.pattern.test(normalized)) {
       matched.push(rule.id)
     }
   }

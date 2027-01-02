@@ -20,6 +20,7 @@ import { bunnyHiveDomainSpec, type BunnyHiveDomain } from './domain.js'
 import {
   BUILTIN_DELEGATION_TOOLS,
   SHELL_EXECUTION_TOOLS,
+  doPathsOverlap,
   extractOutputText,
   extractTargetPaths,
   findOverlappingWriteScopes,
@@ -319,12 +320,49 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
 
   const getCfg = (): ResolvedConfig => readConfig(config)
 
-  // Hydrate indexes from persisted rooms (supports resume/restart).
-  for (const [storageKey, room] of roomsTable.entries()) {
+  // Hydrate indexes from persisted rooms (supports resume/restart) and recover crashed orphans.
+  const startupNow = Date.now()
+  const orphanedRoomsToPersist: Array<{ readonly storageKey: string; readonly room: HiveRoomRecord }> = []
+  for (const [storageKey, rawRoom] of roomsTable.entries()) {
+    const safeKey = isSafeRoomKey(storageKey) ? storageKey : toRoomStorageKey(rawRoom.roomId)
     if (isSafeRoomKey(storageKey)) {
-      storageKeyByRoomId.set(room.roomId, storageKey)
+      storageKeyByRoomId.set(rawRoom.roomId, storageKey)
     }
-    roomSeqByRoomId.set(room.roomId, ++nextRoomSeq)
+    roomSeqByRoomId.set(rawRoom.roomId, ++nextRoomSeq)
+
+    const hasOrphanSeat = rawRoom.seats.some(seat => seat.status === 'running' || seat.status === 'pending')
+    const hasOrphanTicket = rawRoom.pendingApprovals.some(ticket => ticket.status === 'pending')
+    const room: HiveRoomRecord = (hasOrphanSeat || hasOrphanTicket)
+      ? {
+          ...rawRoom,
+          seats: rawRoom.seats.map(seat => (
+            seat.status === 'running' || seat.status === 'pending'
+              ? {
+                  ...seat,
+                  status: 'error' as const,
+                  stopReason: seat.stopReason ?? 'error',
+                  diagnostic: 'Process restarted',
+                }
+              : seat
+          )),
+          pendingApprovals: rawRoom.pendingApprovals.map(ticket => (
+            ticket.status === 'pending'
+              ? {
+                  ...ticket,
+                  status: 'cancelled' as const,
+                  resolvedAt: startupNow,
+                  resolutionReason: 'Process restarted',
+                }
+              : ticket
+          )),
+          updatedAt: startupNow,
+        }
+      : rawRoom
+
+    if (hasOrphanSeat || hasOrphanTicket) {
+      orphanedRoomsToPersist.push({ storageKey: safeKey, room })
+    }
+
     for (const seat of room.seats) {
       seatBySessionId.set(seat.childSessionId, {
         roomId: room.roomId,
@@ -509,6 +547,11 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
       return 0
     }
   }
+
+  for (const { storageKey, room } of orphanedRoomsToPersist) {
+    await roomsTable.put(storageKey, room)
+  }
+  await maybePruneCompletedRooms()
 
   ctx.effect(() => () => {
     closed = true
@@ -778,6 +821,40 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
     if (!isFileModifyingTool(exec.name)) return undefined
 
     if (binding.seat.writeScopes.length === 0) {
+      const room = readRoomByLogicalId(binding.roomId)
+      const siblingScopes = room
+        ? room.seats
+            .filter(s => s.seatId !== binding.seat.seatId && s.writeScopes.length > 0)
+            .flatMap(s => s.writeScopes.map(scope => resolveRealPathWithFallback(scope)))
+        : []
+      if (siblingScopes.length === 0) {
+        return undefined
+      }
+      const baseCwd = safeResolveCwd(exec.agent, ctx)
+      const rawTargets = extractTargetPaths(exec.name, exec.arguments)
+      if (rawTargets.length === 0) {
+        return {
+          reason: `Hive unscoped seat "${binding.seat.seatId}" in room "${binding.roomId}" cannot invoke "${exec.name}" with unresolved target in a room with write-scoped seats.`,
+          code: 'BUNNY_SEAT_WRITE_SCOPE_DENIED',
+        }
+      }
+      for (const rawTarget of rawTargets) {
+        if (rawTarget.includes('\0')) {
+          return {
+            reason: `Hive seat "${binding.seat.seatId}" in room "${binding.roomId}" attempted to modify an invalid path containing NUL bytes.`,
+            code: 'BUNNY_SEAT_WRITE_SCOPE_DENIED',
+          }
+        }
+        const normalizedTarget = normalizeAbsolutePath(rawTarget, baseCwd)
+        const resolvedTarget = resolveRealPathWithFallback(normalizedTarget)
+        const overlapsSibling = siblingScopes.some(scope => doPathsOverlap(resolvedTarget, scope))
+        if (overlapsSibling) {
+          return {
+            reason: `Hive unscoped seat "${binding.seat.seatId}" in room "${binding.roomId}" cannot modify "${resolvedTarget}" via "${exec.name}": path overlaps another seat's exclusive write_scopes.`,
+            code: 'BUNNY_SEAT_WRITE_SCOPE_DENIED',
+          }
+        }
+      }
       return undefined
     }
 
@@ -1107,6 +1184,14 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
     const nativeOutcome = await tryLeadNativeApproval(ticket, exec, binding, timeoutMs)
     if (nativeOutcome !== undefined) {
       return nativeOutcome
+    }
+
+    // Fail fast instead of waiting 120s in a guaranteed deadlock when Lead is blocked in `wait: true`,
+    // native approval is unavailable or 'never', and IM escalation is disabled.
+    if ((blockingWaitLeads.get(binding.leadSessionId) ?? 0) > 0 && !cfg.escalateChildApprovalsToIm) {
+      const reason = `Child approval ticket "${ticketId}" failed fast: Lead session "${binding.leadSessionId}" is blocked in wait:true, native Lead approval is unavailable or 'never', and escalateChildApprovalsToIm is false.`
+      await updateTicketStatus(binding.roomId, ticketId, 'denied', reason).catch(() => undefined)
+      return { approved: false, status: 'denied', reason }
     }
 
     const outcome = await new Promise<ApprovalOutcome>((resolve) => {
@@ -1489,6 +1574,20 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
         }
       })
 
+      // Disallow mixing write-scoped and unscoped seats in the same multi-seat room so an
+      // unscoped seat cannot silently write into another seat's exclusive write_scopes.
+      if (normalizedInputs.length > 1) {
+        const scopedSeats = normalizedInputs.filter(s => s.writeScopes.length > 0)
+        const unscopedSeats = normalizedInputs.filter(s => s.writeScopes.length === 0)
+        if (scopedSeats.length > 0 && unscopedSeats.length > 0) {
+          const err = new Error(
+            `hive_split_work cannot mix write-scoped seats [${scopedSeats.map(s => s.seatId).join(', ')}] with unscoped seats [${unscopedSeats.map(s => s.seatId).join(', ')}] in room "${roomName}"`,
+          ) as Error & { code?: string }
+          err.code = 'BUNNY_HIVE_WRITE_SCOPE_CONFLICT'
+          throw err
+        }
+      }
+
       // Reject overlapping write scopes up front before creating tasks or spawning children.
       const conflicts = findOverlappingWriteScopes(normalizedInputs)
       if (conflicts.length > 0) {
@@ -1662,11 +1761,21 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
           }
 
           let subResult: SubagentResultLike
+          const onAbort = (): void => {
+            void Promise.resolve(activation.dispose?.()).catch(() => undefined)
+          }
+          if (signal.aborted) {
+            onAbort()
+          } else {
+            signal.addEventListener('abort', onAbort, { once: true })
+          }
           try {
             subResult = await activation.result
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err)
             subResult = { output: [], stopReason: 'error', diagnostic: message }
+          } finally {
+            signal.removeEventListener('abort', onAbort)
           }
 
           const status = mapStopReasonToSeatStatus(subResult.stopReason)
@@ -1917,11 +2026,21 @@ export async function apply(ctx: HiveContextLike, config: ConfigInput = {}): Pro
           }
 
           let subResult: SubagentResultLike
+          const onAbort = (): void => {
+            void Promise.resolve(activation.dispose?.()).catch(() => undefined)
+          }
+          if (signal.aborted) {
+            onAbort()
+          } else {
+            signal.addEventListener('abort', onAbort, { once: true })
+          }
           try {
             subResult = await activation.result
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err)
             subResult = { output: [], stopReason: 'error', diagnostic: message }
+          } finally {
+            signal.removeEventListener('abort', onAbort)
           }
 
           const status = mapStopReasonToSeatStatus(subResult.stopReason)

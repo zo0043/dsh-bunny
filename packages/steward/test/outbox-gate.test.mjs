@@ -1242,3 +1242,91 @@ test('Memory v0.2: bunny_memory_prune is argument-aware (dry_run: true -> L0; mu
   assert.equal(resOverrideSub.isError, true)
   assert.equal(resOverrideSub.error.info.code, CODE_OUTBOX_L2_DENIED)
 })
+
+test('P1: Outbox L1 calls next() first and honors downstream deny/cancel before returning ask; getLedger errors degrade safely', async () => {
+  const harness = createFullMockHarness()
+  await applyState(harness.ctx)
+
+  let downstreamMode = 'deny'
+  harness.ctx.on('tools/pre-execute', async (_exec, next) => {
+    if (downstreamMode === 'deny') {
+      return {
+        kind: 'deny',
+        reason: 'Downstream policy denied',
+        info: { name: 'DownstreamError', code: 'BUNNY_DOWNSTREAM_DENIED' },
+      }
+    }
+    if (downstreamMode === 'cancel') {
+      return { kind: 'cancel' }
+    }
+    return next()
+  })
+
+  apply(harness.ctx, { outboxDefaultLevel: 'L1' })
+
+  const state = harness.ctx.get('bunnyState')
+  const agent = harness.agents.createMockAgent({ id: 'sess-p1-outbox-waterfall' })
+  const controller = new AbortController()
+  const presentCount = registerEchoTool(harness.tools, 'present')
+
+  let approvalPrompts = 0
+  harness.tools.setApprovalHandler(async () => {
+    approvalPrompts += 1
+    return 'allowed-once'
+  })
+
+  // 1. Downstream deny wins over L1 ask
+  const denied = await harness.tools.executeTool({
+    callId: 'c-l1-ds-deny',
+    name: 'present',
+    arguments: { text: 'hello' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(denied.isError, true)
+  assert.equal(denied.error.info.code, 'BUNNY_DOWNSTREAM_DENIED')
+  assert.equal(approvalPrompts, 0)
+  assert.equal(presentCount(), 0)
+
+  // 2. Downstream cancel wins over L1 ask
+  downstreamMode = 'cancel'
+  const cancelled = await harness.tools.executeTool({
+    callId: 'c-l1-ds-cancel',
+    name: 'present',
+    arguments: { text: 'hello' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(cancelled.isError, true)
+  assert.equal(approvalPrompts, 0)
+  assert.equal(presentCount(), 0)
+
+  // 3. Downstream allow -> Steward returns L1 ask
+  downstreamMode = 'allow'
+  const allowed = await harness.tools.executeTool({
+    callId: 'c-l1-ds-allow',
+    name: 'present',
+    arguments: { text: 'hello' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(allowed.isError, false)
+  assert.equal(approvalPrompts, 1)
+  assert.equal(presentCount(), 1)
+
+  // 4. getLedger throwing in checkUnverifiedDeliverable degrades safely without crashing
+  const origGetLedger = state.getLedger
+  state.getLedger = () => {
+    throw new Error('ledger read failure')
+  }
+  const resWithLedgerErr = await harness.tools.executeTool({
+    callId: 'c-l1-ledger-err',
+    name: 'present',
+    arguments: { text: 'hello' },
+    agent,
+    signal: controller.signal,
+  })
+  assert.equal(resWithLedgerErr.isError, false)
+  assert.equal(approvalPrompts, 2)
+  state.getLedger = origGetLedger
+})

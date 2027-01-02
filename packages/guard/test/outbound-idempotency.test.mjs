@@ -14,6 +14,7 @@ import {
 import {
   apply,
   bunnyGuardDomainSpec,
+  canonicalJson,
   Config,
   DEFAULT_MAX_RETAINED_RECEIPTS,
   readConfig,
@@ -1220,5 +1221,207 @@ describe('Guard 3 — Non-Idempotent Outbound Idempotency, Reconciliation & Retr
         stdio: 'pipe',
       })
     }
+  })
+
+  it('P1: rejects explicit idempotency_key argument drift with BUNNY_IDEMPOTENCY_KEY_MISMATCH', async () => {
+    const { ctx, tools, agents } = createFullMockHarness()
+    let calls = 0
+    tools.register(makeTool('http_post_order', async () => {
+      calls += 1
+      return { ok: true, id: `ord-${calls}` }
+    }))
+
+    await apply(ctx)
+    const agentHandle = await agents.create({ sessionId: 'sess-key-mismatch' })
+
+    const first = await tools.executeTool({
+      callId: 'km-1',
+      name: 'http_post_order',
+      arguments: { amount: 100, idempotency_key: 'k-drift' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(first.isError, false)
+    assert.equal(calls, 1)
+
+    // Same explicit key with DIFFERENT args -> BUNNY_IDEMPOTENCY_KEY_MISMATCH (not DUPLICATE)
+    const mismatched = await tools.executeTool({
+      callId: 'km-2',
+      name: 'http_post_order',
+      arguments: { amount: 999, idempotency_key: 'k-drift' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(mismatched.isError, true)
+    assert.equal(mismatched.error.info?.code, 'BUNNY_IDEMPOTENCY_KEY_MISMATCH')
+    assert.equal(calls, 1)
+
+    // Same explicit key with IDENTICAL args -> still BUNNY_IDEMPOTENCY_DUPLICATE
+    const exactDup = await tools.executeTool({
+      callId: 'km-3',
+      name: 'http_post_order',
+      arguments: { amount: 100, idempotency_key: 'k-drift' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(exactDup.isError, true)
+    assert.equal(exactDup.error.info?.code, 'BUNNY_IDEMPOTENCY_DUPLICATE')
+
+    await ctx.dispose()
+  })
+
+  it('P1: defers pending receipt & reservingOpKeys lock on guardAskDecision so aborted/cancelled ask leaves no stuck pending receipt', async () => {
+    const { ctx, tools, agents } = createFullMockHarness()
+    let calls = 0
+    tools.register(makeTool('http_post_order', async () => {
+      calls += 1
+      return { ok: true, id: `ord-${calls}` }
+    }))
+
+    await apply(ctx)
+    const agentHandle = await agents.create({ sessionId: 'sess-defer-ask' })
+    ctx.bunnyGuard.markPrivateData('sess-defer-ask', '.env')
+    ctx.bunnyGuard.markUntrustedInput('sess-defer-ask', 'web_fetch')
+
+    // Simulate a cancelled approval prompt (or pre-execute ask followed by denial)
+    tools.setApprovalHandler(async () => 'denied')
+    const deniedRes = await tools.executeTool({
+      callId: 'ask-cancel-1',
+      name: 'http_post_order',
+      arguments: { amount: 50, idempotency_key: 'ask-k1' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(deniedRes.isError, true)
+    assert.equal(calls, 0)
+
+    const opKey = 'sess-defer-ask:http_post_order:ask-k1'
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(opKey), undefined, 'cancelled ask must leave no pending receipt')
+
+    // Even if tools/pre-execute is invoked directly and returns ask without tools/result, no pending receipt or lock is left
+    const directDecision = await ctx.waterfall(
+      'tools/pre-execute',
+      {
+        callId: 'ask-orphan-1',
+        name: 'http_post_order',
+        arguments: { amount: 50, idempotency_key: 'ask-k1' },
+        agent: agentHandle.agent,
+        signal: new AbortController().signal,
+      },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(directDecision.kind, 'ask')
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(opKey), undefined, 'aborted ask without tools/result must leave no pending receipt')
+
+    // Subsequent approved execution succeeds and commits cleanly
+    tools.setApprovalHandler(async () => 'allowed-once')
+    const approvedRes = await tools.executeTool({
+      callId: 'ask-allow-1',
+      name: 'http_post_order',
+      arguments: { amount: 50, idempotency_key: 'ask-k1' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(approvedRes.isError, false)
+    assert.equal(calls, 1)
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(opKey)?.status, 'committed')
+
+    await ctx.dispose()
+  })
+
+  it('P2: canonicalJson handles Date, RegExp, Map, Set, and BigInt without {} collisions or TypeError', () => {
+    const d1 = new Date('2027-01-02T00:00:00.000Z')
+    const d2 = new Date('2027-01-03T00:00:00.000Z')
+    assert.notEqual(canonicalJson(d1), '{}')
+    assert.notEqual(canonicalJson(d1), canonicalJson(d2))
+    assert.equal(canonicalJson(new Date(Number.NaN)), '{"$date":"Invalid Date"}')
+
+    assert.notEqual(canonicalJson(/abc/i), '{}')
+    assert.notEqual(canonicalJson(/abc/i), canonicalJson(/xyz/g))
+
+    assert.equal(canonicalJson(12345678901234567890n), '{"$bigint":"12345678901234567890"}')
+
+    const s1 = new Set([2, 1])
+    const s2 = new Set([1, 2])
+    assert.notEqual(canonicalJson(s1), '{}')
+    assert.equal(canonicalJson(s1), canonicalJson(s2))
+    assert.notEqual(canonicalJson(s1), canonicalJson(new Set([1, 3])))
+
+    const m1 = new Map([['b', 2], ['a', 1]])
+    const m2 = new Map([['a', 1], ['b', 2]])
+    assert.notEqual(canonicalJson(m1), '{}')
+    assert.equal(canonicalJson(m1), canonicalJson(m2))
+    assert.notEqual(canonicalJson(m1), canonicalJson(new Map([['a', 1], ['b', 3]])))
+  })
+
+  it('P2: rolls back pending receipts for Steward/Seat pre-dispatch error codes and clears locks in markPendingReceiptsUnknown', async () => {
+    const { ctx, tools, agents } = createFullMockHarness()
+    tools.register(makeTool('http_post_order', async () => ({ ok: true })))
+
+    await apply(ctx)
+    const agentHandle = await agents.create({ sessionId: 'sess-p2-codes' })
+
+    // 1. Pre-dispatch error codes roll back pending receipt cleanly via tools/result
+    const preDispatchCodes = [
+      'BUNNY_OUTBOX_UNVERIFIED',
+      'BUNNY_OUTBOX_L2_DENIED',
+      'BUNNY_SEAT_TOOL_DENIED',
+      'BUNNY_SEAT_WRITE_SCOPE_DENIED',
+      'BUNNY_SEAT_APPROVAL_DENIED',
+    ]
+
+    for (const [idx, code] of preDispatchCodes.entries()) {
+      const key = `pre-code-${idx}`
+      const exec = {
+        callId: `c-pre-${idx}`,
+        name: 'http_post_order',
+        arguments: { idempotency_key: key },
+        agent: agentHandle.agent,
+        signal: new AbortController().signal,
+      }
+      const decision = await ctx.waterfall('tools/pre-execute', exec, async () => ({ kind: 'allow' }))
+      assert.equal(decision.kind, 'allow')
+      const opKey = `sess-p2-codes:http_post_order:${key}`
+      assert.equal(ctx.bunnyGuard.getOutboundReceipt(opKey)?.status, 'pending')
+
+      ctx.emit('tools/result', exec, {
+        isError: true,
+        error: { message: `Blocked with ${code}`, info: { name: 'PreDispatchError', code } },
+      })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      assert.equal(ctx.bunnyGuard.getOutboundReceipt(opKey), undefined, `expected ${code} to roll back pending receipt`)
+    }
+
+    // 2. markPendingReceiptsUnknown clears reservingOpKeys / inflightByCallId
+    const execPending = {
+      callId: 'c-inflight-err',
+      name: 'http_post_order',
+      arguments: { idempotency_key: 'inflight-err-k' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    }
+    await ctx.waterfall('tools/pre-execute', execPending, async () => ({ kind: 'allow' }))
+    const inflightOpKey = 'sess-p2-codes:http_post_order:inflight-err-k'
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(inflightOpKey)?.status, 'pending')
+
+    await emitRequestFinish(ctx, {
+      agent: agentHandle.agent,
+      reason: { kind: 'error', failure: { code: 'NETWORK_DROP', message: 'connection reset' } },
+    })
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(inflightOpKey)?.status, 'unknown')
+
+    // After reconcile reset, retry must NOT be blocked by a stale reservingOpKeys lock
+    await ctx.bunnyGuard.reconcileOutbound(inflightOpKey, 'reset')
+    const retryRes = await tools.executeTool({
+      callId: 'c-inflight-retry',
+      name: 'http_post_order',
+      arguments: { idempotency_key: 'inflight-err-k' },
+      agent: agentHandle.agent,
+      signal: new AbortController().signal,
+    })
+    assert.equal(retryRes.isError, false)
+    assert.equal(ctx.bunnyGuard.getOutboundReceipt(inflightOpKey)?.status, 'committed')
+
+    await ctx.dispose()
   })
 })

@@ -473,7 +473,7 @@ async function main() {
     domainSummary.push(`${spec.name} [${tableNames.join(', ')}]`)
   }
 
-  // 5. Mount full 7-plugin suite (6 core + bunny-dashboard) & validate EVERY registered tool + 7 operator commands
+  // 5. Mount full 7-plugin suite (6 core + bunny-dashboard) & validate EVERY registered tool + 9 operator commands
   const EXPECTED_OPERATOR_COMMANDS = [
     'bunny-status',
     'bunny-approve-mcp',
@@ -482,6 +482,8 @@ async function main() {
     'bunny-heartbeat',
     'bunny-approve-seat',
     'bunny-memory-prune',
+    'bunny-verify',
+    'bunny-hive-cancel',
   ]
   const { assertToolDefinition, assertSupportedJsonSchema, assertObjectJsonSchema } =
     loadUpstreamToolValidators(dshRoot)
@@ -511,7 +513,7 @@ async function main() {
     assert.deepEqual(
       commandNames,
       EXPECTED_OPERATOR_COMMANDS,
-      `expected 7 operator slash commands ${JSON.stringify(EXPECTED_OPERATOR_COMMANDS)}, got ${JSON.stringify(commandNames)}`,
+      `expected 9 operator slash commands ${JSON.stringify(EXPECTED_OPERATOR_COMMANDS)}, got ${JSON.stringify(commandNames)}`,
     )
     for (const cmd of registeredCommands) {
       assert.equal(cmd.recordInput, false, `operator command "/${cmd.name}" must set recordInput: false`)
@@ -560,7 +562,7 @@ async function main() {
   console.log(`  Compat loader:     ${compatMode} (0 native addons loaded)`)
   console.log(`  Manifests checked: ${PUBLISHABLE_DIRS.length}/7 (checkout + ${COMPAT_PASS_VERSIONS.length} pass / ${COMPAT_REJECT_VERSIONS.length} reject matrix)`)
   console.log(`  Bundle patch:      ${patchEntries.length}/7 rows (6 core + bunny-dashboard) + dsh.client (platform=web, dist/client.js + sessionPanelActivities)`)
-  console.log(`  Operator commands: ${registeredCommands.length}/7 — ${registeredCommands.map(c => `/${c.name}`).join(', ')}`)
+  console.log(`  Operator commands: ${registeredCommands.length}/9 — ${registeredCommands.map(c => `/${c.name}`).join(', ')}`)
   console.log(`  Volatile configs:  ${volatileSummary.length}/6 — ${volatileSummary.join(', ')}`)
   console.log(`  Storage domains:   ${domainSummary.length}/6 — ${domainSummary.join('; ')}`)
   console.log(`  Tools validated:   ${validatedTools.length} (all host="independent", upstream assertToolDefinition + JSON Schema subset PASS)`)

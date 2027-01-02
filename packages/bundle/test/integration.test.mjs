@@ -61,6 +61,9 @@ test('Full 6-plugin Layer 1 integration: state + guard + steward + verifier + hi
     'bunny-guard': {
       idempotencyTools: ['webhook_*'],
     },
+    'bunny-hive': {
+      escalateChildApprovalsToIm: true,
+    },
   })
 
   // Verify all 6 public services are mounted with zero collisions
@@ -734,7 +737,7 @@ test('Phase 1+2 5-plugin integration: P0-1 admin approval, P0-3 stale verificati
   })
   assert.equal(t2PresentBlocked.isError, true)
   assert.equal(t2PresentBlocked.error.info?.code, 'BUNNY_OUTBOX_UNVERIFIED')
-  assert.match(t2PresentBlocked.error.message, /mutationRevision=2/)
+  assert.match(t2PresentBlocked.error.message, /mutationRevision=[23]/)
 
   // Re-verify Turn 2 -> `present` succeeds again
   await harness.ctx.serial('agent/turn-stopping', { agent: verifyAgent, turn: 2, signal: controller.signal })

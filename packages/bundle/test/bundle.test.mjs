@@ -97,10 +97,18 @@ test('@dsh-bunny/bundle package.json complies with DSH 0.3 + 0.4 dual-compatibil
   assert.ok(manifest.files.includes('cordis.patch.yml'))
   assert.ok(manifest.files.includes('LICENSE'))
 
+  // PeerDependencies include @deepseek-ai/cordis >=4.2.1 <5.0.0
+  assert.equal(manifest.peerDependencies?.['@deepseek-ai/cordis'], '>=4.2.1 <5.0.0')
+
   // Dependencies list all 6 core @dsh-bunny plugin packages
   for (const { pkg } of CORE_PLUGIN_ORDER) {
     assert.ok(manifest.dependencies?.[pkg], `missing dependency ${pkg} in bundle package.json`)
   }
+
+  // dist/client.js must stay in sync with client/client.js
+  const srcClient = readFileSync(resolve(bundleRoot, 'client/client.js'), 'utf8')
+  const distClient = readFileSync(resolve(bundleRoot, 'dist/client.js'), 'utf8')
+  assert.equal(distClient, srcClient, 'dist/client.js must match client/client.js')
 })
 
 test('all 7 publishable @dsh-bunny/* manifests pass DSH evaluatePluginCompatibility for 0.3 (>=0.3.0-rc.3) & 0.4 (<0.5.0) and reject out-of-range versions', async () => {
@@ -200,7 +208,7 @@ test('cordis.patch.yml mounts all 6 core plugins + bunny-dashboard in dependency
     '@dsh-bunny/steward': 8,
     '@dsh-bunny/verifier': 12,
     '@dsh-bunny/hive': 6,
-    '@dsh-bunny/heartbeat': 6,
+    '@dsh-bunny/heartbeat': 11,
   }
   const expectedNewFieldsByPlugin = {
     '@dsh-bunny/state': [

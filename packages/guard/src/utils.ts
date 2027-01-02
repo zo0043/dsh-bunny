@@ -26,9 +26,35 @@ import type {
  * undefined array elements serialize as `null`.
  */
 export function canonicalJson(value: unknown): string {
+  if (typeof value === 'bigint') {
+    return `{"$bigint":${JSON.stringify(String(value))}}`
+  }
   if (value === null || typeof value !== 'object') {
     const serialized = JSON.stringify(value)
     return serialized === undefined ? 'null' : serialized
+  }
+  if (value instanceof Date) {
+    const iso = Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString()
+    return `{"$date":${JSON.stringify(iso)}}`
+  }
+  if (value instanceof RegExp) {
+    return `{"$regexp":${JSON.stringify(String(value))}}`
+  }
+  if (value instanceof Set) {
+    const items = [...value]
+      .map(item => (item === undefined || typeof item === 'function' || typeof item === 'symbol' ? 'null' : canonicalJson(item)))
+      .sort()
+    return `{"$set":[${items.join(',')}]}`
+  }
+  if (value instanceof Map) {
+    const entries = [...value.entries()]
+      .map(([k, v]) => {
+        const keyJson = k === undefined || typeof k === 'function' || typeof k === 'symbol' ? 'null' : canonicalJson(k)
+        const valJson = v === undefined || typeof v === 'function' || typeof v === 'symbol' ? 'null' : canonicalJson(v)
+        return `[${keyJson},${valJson}]`
+      })
+      .sort()
+    return `{"$map":[${entries.join(',')}]}`
   }
   if (Array.isArray(value)) {
     return `[${value.map(item => (item === undefined || typeof item === 'function' || typeof item === 'symbol' ? 'null' : canonicalJson(item))).join(',')}]`
@@ -256,6 +282,10 @@ export function detectMcpToolPoisoning(def: ToolFingerprintInput): McpToolPoison
   }
   if (def.parameters !== undefined) {
     collectSchemaAnnotationTexts(def.parameters, texts, new Set<object>(), 0)
+  }
+  const outputSchema = def.output?.schema ?? def.outputSchema
+  if (outputSchema !== undefined) {
+    collectSchemaAnnotationTexts(outputSchema, texts, new Set<object>(), 0)
   }
 
   const indicators = new Set<string>()
