@@ -329,7 +329,17 @@ function checkUnverifiedDeliverable(
   if (!isDeliverableOutboxTool(toolName)) return undefined
   if (!sessionId) return undefined
 
-  const ledger = ctx.bunnyState.getLedger(sessionId)
+  let ledger
+  try {
+    ledger = ctx.bunnyState.getLedger(sessionId)
+  } catch (err) {
+    ctx.logger.warn(
+      'bunny-steward: getLedger(%s) failed in checkUnverifiedDeliverable: %s',
+      sessionId,
+      String(err),
+    )
+    return undefined
+  }
   if (!ledger) return undefined
 
   const mutationRevision = typeof ledger.mutationRevision === 'number' ? ledger.mutationRevision : 0
@@ -504,6 +514,11 @@ export function registerOutboxGateHooks(
         && isApprovedForSession(sessionId, exec.name)
       ) {
         return next()
+      }
+
+      const downstream = await next()
+      if (downstream?.kind === 'deny' || downstream?.kind === 'cancel') {
+        return downstream
       }
 
       if (sessionId) {

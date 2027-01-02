@@ -10,7 +10,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -240,7 +240,28 @@ function checkBundlePackage(tarballPath, entries, manifest) {
     `@dsh-bunny/bundle: dsh.client.inject must include locale and ui-slots, got ${JSON.stringify(manifest.dsh?.client?.inject)}`,
   )
 
+  const cordisPeer = manifest.peerDependencies?.['@deepseek-ai/cordis']
+  assert.ok(
+    typeof cordisPeer === 'string' && cordisPeer.trim() !== '',
+    `@dsh-bunny/bundle: peerDependencies["@deepseek-ai/cordis"] must be declared, got ${JSON.stringify(cordisPeer)}`,
+  )
+
+  const srcClientPath = resolve(REPO_ROOT, 'packages/bundle/client/client.js')
+  const distClientPath = resolve(REPO_ROOT, 'packages/bundle/dist/client.js')
+  const srcClientJs = readFileSync(srcClientPath, 'utf8')
+  const distClientJs = readFileSync(distClientPath, 'utf8')
+  assert.equal(
+    distClientJs,
+    srcClientJs,
+    '@dsh-bunny/bundle: packages/bundle/dist/client.js is stale (does not match packages/bundle/client/client.js). Run "pnpm -r build" first.',
+  )
+
   const clientJs = runCommand('tar', ['-xOf', tarballPath, 'package/dist/client.js'], REPO_ROOT)
+  assert.equal(
+    clientJs,
+    srcClientJs,
+    '@dsh-bunny/bundle: packed package/dist/client.js does not match packages/bundle/client/client.js',
+  )
   assert.ok(
     clientJs.includes('__ModuleLoader__') && clientJs.includes('@dsh-bunny/bundle'),
     '@dsh-bunny/bundle: package/dist/client.js missing __ModuleLoader__ registration for @dsh-bunny/bundle',

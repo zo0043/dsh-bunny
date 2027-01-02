@@ -59,11 +59,14 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs');if(fs.existsSync('client/client.js'))fs.copyFileSync('client/client.js','dist/client.js')\"",
+    "build": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs');fs.mkdirSync('dist',{recursive:true});fs.rmSync('dist/client.js',{force:true});if(fs.existsSync('client/client.js'))fs.copyFileSync('client/client.js','dist/client.js')\"",
     "check": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs');if(fs.existsSync('client/client.js'))fs.copyFileSync('client/client.js','dist/client.js')\" && node --test test/*.test.mjs",
-    "prepare": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs');if(fs.existsSync('client/client.js'))fs.copyFileSync('client/client.js','dist/client.js')\"",
+    "test": "pnpm run build && node --test test/*.test.mjs",
+    "prepare": "pnpm run build",
     "clean": "rm -rf dist"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.2.1 <5.0.0"
   },
   "dependencies": {
     "@dsh-bunny/state": "workspace:*",

@@ -42,8 +42,10 @@ import {
   registerOutboxGateHooks,
 } from './outbox.js'
 import {
+  buildStewardPolicyContextText,
   buildStewardSectionText,
   registerStewardPromptSection,
+  STEWARD_POLICY_CONTEXT_NAME,
   STEWARD_SECTION_NAME,
   STEWARD_SECTION_RETIREMENT,
 } from './prompt.js'
@@ -74,7 +76,9 @@ export const inject = ['systemPrompt', 'tools', 'bunnyState'] as const
 
 export { Config, DEFAULT_CONFIG, readConfig }
 export {
+  buildStewardPolicyContextText,
   buildStewardSectionText,
+  STEWARD_POLICY_CONTEXT_NAME,
   STEWARD_SECTION_NAME,
   STEWARD_SECTION_RETIREMENT,
 }
@@ -146,8 +150,17 @@ export function apply(ctx: Context, config?: ConfigInput): void {
 
   const isStrictLocked = (sessionId: string): boolean => {
     if (strictLockedSessions.has(sessionId)) return true
-    const ledger = runtimeCtx.bunnyState.getLedger(sessionId)
-    return ledger?.verificationStatus === 'failed'
+    try {
+      const ledger = runtimeCtx.bunnyState.getLedger(sessionId)
+      return ledger?.verificationStatus === 'failed'
+    } catch (err) {
+      runtimeCtx.logger.warn(
+        'bunny-steward: getLedger(%s) failed in isStrictLocked: %s',
+        sessionId,
+        String(err),
+      )
+      return false
+    }
   }
 
   // 1. System prompt section (`bunny:steward`)

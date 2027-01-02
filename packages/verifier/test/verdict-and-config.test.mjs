@@ -330,12 +330,28 @@ test('sanitizeReadOnlyTools: strips delegation tools and reserved run_code', () 
   const sanitized = sanitizeReadOnlyTools([
     'read',
     'grep',
+    'bash',
+    'shell',
+    'exec',
+    'write',
+    'edit',
+    'multi_edit',
+    'patch',
+    'rm',
+    'mv',
+    'cp',
+    'delete',
+    'create_file',
+    'write_file',
+    'edit_file',
+    'apply_patch',
     'subagent',
     'subagent_fork',
     'hive_split_work',
     'bunny_verify_now',
     'run_code',
     'read',
+    'ls',
   ])
-  assert.deepEqual(sanitized, ['read', 'grep'])
+  assert.deepEqual(sanitized, ['read', 'grep', 'ls'])
 })

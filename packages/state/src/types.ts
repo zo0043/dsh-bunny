@@ -429,6 +429,24 @@ export interface MemoryPruneResult {
   readonly evictedIds: readonly string[]
 }
 
+/** Scope filter accepted by `BunnyStateService.getMemoryStats`. */
+export interface MemoryStatsQuery {
+  readonly cwd?: string
+  readonly scope?: string
+  readonly projectScopes?: readonly string[]
+  readonly now?: number
+}
+
+/** Lightweight personal memory counts returned by `BunnyStateService.getMemoryStats`. */
+export interface MemoryStats {
+  readonly activeCounts: {
+    readonly profile: number
+    readonly episode: number
+    readonly procedure: number
+  }
+  readonly quarantinedCount: number
+}
+
 // ---------------------------------------------------------------------------
 // Config Types
 // ---------------------------------------------------------------------------
@@ -580,6 +598,8 @@ export interface BunnyStateService {
   recordMemoryOutcome(ids: readonly string[], reward: MemoryReward): Promise<readonly MemoryOutcomeUpdate[]>
   /** Format a concise, byte-stable, non-quarantined Personal Memory prompt block safely truncated to `maxChars`. */
   formatPersonalMemoryContext(options?: FormatPersonalMemoryOptions): string
+  /** Return lightweight active/quarantined memory counts without allocating recall arrays. */
+  getMemoryStats(query?: MemoryStatsQuery): MemoryStats
 }
 
 declare module '@deepseek-ai/cordis' {

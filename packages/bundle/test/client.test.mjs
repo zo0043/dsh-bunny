@@ -1361,3 +1361,258 @@ test('7. Native DSH Session Island integration (sessionPanelActivities + activit
     'icon and section slots must unregister on dispose',
   )
 })
+
+test('8. Wave 2 Client UI: localized Yes/No, verificationDetails/evidencePaths/lastCheckAt/warnings, Verify Now & Cancel Room, 9 commands, a11y, state sync, and 30s/10s polling', async () => {
+  const { mod, harness } = loadClientModule()
+
+  // 1) Localized Yes/No in both zh and en
+  assert.equal(mod.locales.zh.yesLabel, '是')
+  assert.equal(mod.locales.zh.noLabel, '否')
+  assert.equal(mod.locales.en.yesLabel, 'Yes')
+  assert.equal(mod.locales.en.noLabel, 'No')
+
+  // buildCommandLine for verify & hive-cancel
+  assert.equal(mod.buildCommandLine('verify', { sessionId: 's1', json: true }), '/bunny-verify s1 --json')
+  assert.equal(mod.buildCommandLine('hive-cancel', { roomId: 'room-1', reason: 'timeout' }), '/bunny-hive-cancel room-1 timeout')
+  assert.throws(() => mod.buildCommandLine('hive-cancel', {}), /roomId is required/)
+
+  // 2) BundleOverviewCard lists all 9 commands including --force/--peek, /bunny-verify, /bunny-hive-cancel
+  const overviewTree = harness.render(mod.BundleOverviewCard, {
+    view: 'full',
+    t: (k) => mod.locales.en[k] || k,
+  })
+  const overviewText = collectText(overviewTree)
+  for (const cmd of [
+    '/bunny-status',
+    '/bunny-approve-mcp',
+    '/bunny-approve-memory',
+    '/bunny-reconcile',
+    '/bunny-heartbeat [check|flush] [--force] [--peek] [--json]',
+    '/bunny-approve-seat',
+    '/bunny-memory-prune',
+    '/bunny-verify',
+    '/bunny-hive-cancel',
+  ]) {
+    assert.ok(overviewText.includes(cmd), `expected BundleOverviewCard to include "${cmd}"`)
+  }
+
+  // 3) Security tab uses localized yesLabel/noLabel (not hardcoded Yes/No)
+  harness.reset()
+  const zhSnapshot = {
+    version: 1,
+    sessionId: 'sess-w2',
+    plugins: { state: true, guard: true, hive: true, heartbeat: true },
+    warnings: ['bunnyGuard.getTaintState: degraded'],
+    ledger: {
+      goal: 'Ship Wave 2',
+      planSteps: [],
+      completed: [],
+      blockers: [],
+      evidenceCount: 2,
+      evidencePaths: ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts'],
+      verificationStatus: 'passed',
+      verificationDetails: 'All 6 checks green',
+      mutationRevision: 4,
+      verifiedAtRevision: 4,
+      isVerificationCurrent: true,
+      offloadedArtifactCount: 0,
+    },
+    guard: {
+      taint: { hasUntrustedInput: true, hasPrivateData: false, isLethalTrifectaActive: false, taintSources: [] },
+      mcpTrust: { pinnedCount: 1, changedTools: [], suspectTools: [] },
+      outbound: { pendingCount: 0, unknownCount: 0, needsReconcile: [] },
+    },
+    hive: {
+      totalRooms: 1,
+      activeRooms: 1,
+      pendingApprovalsCount: 0,
+      rooms: [
+        { roomId: 'room-active-1', roomName: 'Alpha Room', mode: 'split-work', active: true, runningSeats: 1, seats: [] },
+      ],
+    },
+    heartbeat: {
+      enabled: true,
+      quietHoursActive: false,
+      budgetRemaining: 3,
+      maxInterruptionsPerHour: 3,
+      lastCheckAt: 1700000000000,
+      pendingDigests: [],
+    },
+  }
+
+  const secTree = harness.render(mod.SessionDashboard, {
+    sessionId: 'sess-w2',
+    initialSnapshot: zhSnapshot,
+    initialTab: 'security',
+    t: (k) => mod.locales.zh[k] || k,
+  })
+  const secText = collectText(secTree)
+  assert.ok(secText.includes('外部不可信输入: 是'), 'expected localized zh yesLabel')
+  assert.ok(secText.includes('私有敏感数据: 否'), 'expected localized zh noLabel')
+  assert.ok(!secText.includes(': Yes') && !secText.includes(': No'), 'must not contain hardcoded Yes/No')
+  assert.ok(secText.includes('诊断告警 (1)'), 'expected warnings banner')
+  assert.ok(secText.includes('bunnyGuard.getTaintState: degraded'))
+
+  // 4) Overview tab renders verificationDetails, capped evidencePaths (5 of 6), and Verify Now button
+  let verifiedCalled = []
+  harness.reset()
+  const ovTree = harness.render(mod.SessionDashboard, {
+    sessionId: 'sess-w2',
+    initialSnapshot: zhSnapshot,
+    initialTab: 'overview',
+    t: (k) => mod.locales.en[k] || k,
+    verifySession: async (sid) => {
+      verifiedCalled.push(sid)
+      return { ok: true, text: 'Verified!' }
+    },
+  })
+  const ovText = collectText(ovTree)
+  assert.ok(ovText.includes('All 6 checks green'))
+  assert.ok(ovText.includes('src/a.ts') && ovText.includes('src/e.ts'))
+  assert.ok(!ovText.includes('src/f.ts'), 'evidencePaths should be capped at 5 in UI')
+  const verifyBtn = findNodes(ovTree, (n) => n.tag === 'button' && collectText(n).includes('Verify Now'))[0]
+  assert.ok(verifyBtn, 'expected Verify Now button')
+  await verifyBtn.props.onClick()
+  assert.deepEqual(verifiedCalled, ['sess-w2'])
+
+  // 5) Hive & Heartbeat tab renders lastCheckAt and Cancel Room button
+  let cancelledRooms = []
+  harness.reset()
+  const hiveTree = harness.render(mod.SessionDashboard, {
+    sessionId: 'sess-w2',
+    initialSnapshot: zhSnapshot,
+    initialTab: 'hive',
+    t: (k) => mod.locales.en[k] || k,
+    cancelHiveRoom: async (roomId) => {
+      cancelledRooms.push(roomId)
+      return { ok: true, text: 'Cancelled!' }
+    },
+  })
+  const hiveText = collectText(hiveTree)
+  assert.ok(hiveText.includes('Last check: 2023-11-14T22:13:20.000Z'), 'expected formatted lastCheckAt')
+  const cancelBtn = findNodes(hiveTree, (n) => n.tag === 'button' && collectText(n).includes('Cancel Room'))[0]
+  assert.ok(cancelBtn, 'expected Cancel Room button')
+  await cancelBtn.props.onClick()
+  assert.deepEqual(cancelledRooms, ['room-active-1'])
+
+  // 6) Accessibility: tab id + aria-controls, tabpanel aria-labelledby, Arrow/Home/End keys, aria-live="polite" on notice
+  const tabButtons = findNodes(hiveTree, (n) => n.tag === 'button' && n.props?.role === 'tab')
+  assert.equal(tabButtons.length, 4)
+  for (const btn of tabButtons) {
+    assert.ok(btn.props.id?.startsWith('bunny-tab-'))
+    assert.ok(btn.props['aria-controls']?.startsWith('bunny-tabpanel-'))
+  }
+  const tabPanel = findNodes(hiveTree, (n) => n.props?.role === 'tabpanel')[0]
+  assert.equal(tabPanel.props['aria-labelledby'], 'bunny-tab-hive')
+  assert.equal(tabPanel.props.id, 'bunny-tabpanel-hive')
+
+  // Keyboard navigation: End -> hive, Home -> overview, ArrowRight -> security, ArrowLeft -> overview
+  tabButtons[0].props.onKeyDown({ key: 'End', preventDefault() {} }, 0)
+  let navTree = harness.render(mod.SessionDashboard, { sessionId: 'sess-w2', initialSnapshot: zhSnapshot, t: (k) => mod.locales.en[k] || k })
+  assert.equal(findNodes(navTree, (n) => n.props?.role === 'tabpanel')[0].props.id, 'bunny-tabpanel-hive')
+  tabButtons[3].props.onKeyDown({ key: 'Home', preventDefault() {} }, 3)
+  navTree = harness.render(mod.SessionDashboard, { sessionId: 'sess-w2', initialSnapshot: zhSnapshot, t: (k) => mod.locales.en[k] || k })
+  assert.equal(findNodes(navTree, (n) => n.props?.role === 'tabpanel')[0].props.id, 'bunny-tabpanel-overview')
+  tabButtons[0].props.onKeyDown({ key: 'ArrowRight', preventDefault() {} }, 0)
+  navTree = harness.render(mod.SessionDashboard, { sessionId: 'sess-w2', initialSnapshot: zhSnapshot, t: (k) => mod.locales.en[k] || k })
+  assert.equal(findNodes(navTree, (n) => n.props?.role === 'tabpanel')[0].props.id, 'bunny-tabpanel-security')
+  tabButtons[1].props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} }, 1)
+  navTree = harness.render(mod.SessionDashboard, { sessionId: 'sess-w2', initialSnapshot: zhSnapshot, t: (k) => mod.locales.en[k] || k })
+  assert.equal(findNodes(navTree, (n) => n.props?.role === 'tabpanel')[0].props.id, 'bunny-tabpanel-overview')
+
+  // Notice has aria-live="polite" after an action (cancelBtn in step 5 set notice to 'Cancelled!')
+  const afterActionTree = harness.render(mod.SessionDashboard, {
+    sessionId: 'sess-w2',
+    initialSnapshot: zhSnapshot,
+    t: (k) => mod.locales.en[k] || k,
+  })
+  const noticeAfter = findNodes(afterActionTree, (n) => n.props?.role === 'status' && n.props?.['aria-live'] === 'polite' && collectText(n) === 'Cancelled!')
+  assert.equal(noticeAfter.length, 1, 'notice must have role="status" and aria-live="polite"')
+
+  // 7) State sync: clearing stale error on store recovery & resetting notice/error on sessionId change
+  const parsedZh = mod.parseDashboardSnapshot(zhSnapshot)
+  let storeState = { snapshot: parsedZh, error: 'transient failure', loading: false }
+  const storeListeners = new Set()
+  const mockStore = {
+    getState: () => storeState,
+    getRevision: () => 1,
+    subscribe: (_sid, fn) => {
+      storeListeners.add(fn)
+      return () => storeListeners.delete(fn)
+    },
+    refresh: async () => ({ ok: true, snapshot: parsedZh }),
+  }
+  harness.reset()
+  harness.render(mod.SessionDashboard, { sessionId: 's-sync-1', sessionStore: mockStore, t: (k) => mod.locales.en[k] || k })
+  const cleanups = harness.flushEffects()
+  let syncTree = harness.render(mod.SessionDashboard, { sessionId: 's-sync-1', sessionStore: mockStore, t: (k) => mod.locales.en[k] || k })
+  assert.equal(findNodes(syncTree, (n) => n.props?.role === 'alert').length, 1, 'error should show initially')
+  // Recover storeState.error -> null and notify
+  storeState = { snapshot: parsedZh, error: null, loading: false }
+  for (const fn of storeListeners) fn()
+  syncTree = harness.render(mod.SessionDashboard, { sessionId: 's-sync-1', sessionStore: mockStore, t: (k) => mod.locales.en[k] || k })
+  assert.equal(findNodes(syncTree, (n) => n.props?.role === 'alert').length, 0, 'stale error must clear on recovery')
+  for (const c of cleanups) c()
+
+  // 8) Polling optimization: passive-only (30s) vs active SessionDashboard (10s)
+  const ctx = new CordisContext()
+  ctx.provide('slots')
+  ctx.provide('locale')
+  ctx.provide('remote')
+  ctx.provide('remote:commands')
+  ctx.provide('sessionPanelActivities')
+  const registeredSlots = []
+  const registeredActivities = new Map()
+  ctx.slots = {
+    inject(_k, cb) { return cb() },
+    register(opts, comp) {
+      const entry = { ...opts, component: comp }
+      registeredSlots.push(entry)
+      return () => {}
+    },
+  }
+  ctx.locale = {
+    bind: (ns) => (k) => `${ns}.${k}`,
+    register: () => () => {},
+  }
+  ctx.remote = {
+    commands: {
+      async execute() {
+        return { ok: true, value: { result: { kind: 'success', text: JSON.stringify(zhSnapshot) } } }
+      },
+    },
+  }
+  ctx.sessionPanelActivities = {
+    register(act) {
+      registeredActivities.set(act.id, act)
+      return () => registeredActivities.delete(act.id)
+    },
+  }
+
+  const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms))
+  const fiber = ctx.plugin({
+    name: '@dsh-bunny/bundle-client-poll-opt',
+    inject: mod.inject,
+    apply: (c) => mod.apply(c), // default: 10000ms active, 30000ms passive
+  })
+  await tick()
+
+  const section = registeredSlots.find((s) => s.id === 'bunny-dashboard')
+  const injected = section.inject('sess-poll-1')
+  const act = registeredActivities.get('bunny-alerts')
+  const observed = act.observe('sess-poll-1')
+
+  const unsubPassive = observed.subscribe(() => {})
+  assert.equal(injected.sessionStore.getPollInterval('sess-poll-1'), 30000, 'passive-only subscriber must use 30s idle poll')
+
+  const unsubActive = injected.sessionStore.subscribe('sess-poll-1', () => {}, { mode: 'active' })
+  assert.equal(injected.sessionStore.getPollInterval('sess-poll-1'), 10000, 'active SessionDashboard subscriber must use 10s poll')
+
+  unsubActive()
+  assert.equal(injected.sessionStore.getPollInterval('sess-poll-1'), 30000, 'dropping active subscriber must revert to 30s idle poll')
+
+  unsubPassive()
+  assert.equal(injected.sessionStore.getPollInterval('sess-poll-1'), 0, 'all unsubscribed must stop timer')
+
+  await fiber.dispose()
+})

@@ -12,6 +12,7 @@ import {
   extractChangedPaths,
   MUTATING_TOOLS,
   registerChangeTrackingHooks,
+  SHELL_TOOLS,
 } from './changes.js'
 import { formatPassedChecksSummary, runDeterministicChecks } from './checks.js'
 import { Config, DEFAULT_CONFIG, readConfig } from './config.js'
@@ -71,7 +72,7 @@ export {
   extractFinalAssistantText,
   extractInitialUserPrompt,
 }
-export { MUTATING_TOOLS, extractChangedPaths }
+export { MUTATING_TOOLS, SHELL_TOOLS, extractChangedPaths }
 export { createVerifyNowTool }
 export type {
   BunnyVerifierService,
@@ -167,93 +168,109 @@ export function apply(ctx: Context, config?: ConfigInput): void {
     // verification begins so concurrent mutations cannot be falsely marked verified.
     const targetRevision = runtimeCtx.bunnyState.getLedger(sessionId)?.mutationRevision ?? 0
 
-    // Step 1: Deterministic fast checks (zero-LLM)
-    let passedCheckResults: readonly DeterministicCheckResult[] = []
-    if (cfg.checkCommands.length > 0) {
-      const cwd = agent.session.header?.cwd ?? process.cwd()
-      const checkOutcome = await runDeterministicChecks(cfg.checkCommands, {
-        cwd,
-        timeoutMs: cfg.checkTimeoutMs,
-        parallel: cfg.runChecksInParallel,
-        ...(signal === undefined ? {} : { signal }),
+    try {
+      // Step 1: Deterministic fast checks (zero-LLM)
+      let passedCheckResults: readonly DeterministicCheckResult[] = []
+      if (cfg.checkCommands.length > 0) {
+        const cwd = agent.session.header?.cwd ?? process.cwd()
+        const checkOutcome = await runDeterministicChecks(cfg.checkCommands, {
+          cwd,
+          timeoutMs: cfg.checkTimeoutMs,
+          parallel: cfg.runChecksInParallel,
+          ...(signal === undefined ? {} : { signal }),
+        })
+        if (!checkOutcome.passed && checkOutcome.failureVerdict) {
+          if (options?.updateLedger) {
+            await runtimeCtx.bunnyState.setVerificationStatus(
+              sessionId,
+              'failed',
+              formatVerdictSummary(checkOutcome.failureVerdict),
+            )
+          }
+          return checkOutcome.failureVerdict
+        }
+        passedCheckResults = checkOutcome.results
+      }
+
+      // Step 2: Independent read-only Verifier isolation
+      const evidence = options?.evidence
+        ?? await changeTracker.collectEvidence(runtimeCtx, agent, turn, signal)
+      const ledgerContext = runtimeCtx.bunnyState.formatLedgerContext(sessionId)
+      const initialUserPrompt = extractInitialUserPrompt(agent.session)
+      const lastAssistantReply = cfg.blindToAssistantProse
+        ? ''
+        : extractFinalAssistantText(agent.session)
+      const sanitizedReadOnly = sanitizeReadOnlyTools(cfg.readOnlyTools)
+
+      const promptText = buildVerifierPrompt({
+        sessionId,
+        turn,
+        ...(agent.session.header?.cwd === undefined ? {} : { cwd: agent.session.header.cwd }),
+        ledgerContext,
+        evidence,
+        ...(initialUserPrompt.length > 0 ? { initialUserPrompt } : {}),
+        ...(lastAssistantReply.length > 0 ? { lastAssistantReply } : {}),
+        blindToAssistantProse: cfg.blindToAssistantProse,
+        ...(passedCheckResults.length > 0 ? { passedCheckResults } : {}),
+        readOnlyTools: sanitizedReadOnly,
       })
-      if (!checkOutcome.passed && checkOutcome.failureVerdict) {
-        if (options?.updateLedger) {
+
+      const rawVerdict = cfg.isolation === 'subagent-caller'
+        ? await runSubagentCallerVerifier(runnerDeps, {
+            agent,
+            turn,
+            promptText,
+            config: cfg,
+            ...(signal === undefined ? {} : { signal }),
+          })
+        : await runEphemeralVerifier(runnerDeps, {
+            agent,
+            turn,
+            promptText,
+            config: cfg,
+            ...(signal === undefined ? {} : { signal }),
+          })
+
+      const verdict: VerificationVerdict = passedCheckResults.length > 0 && rawVerdict.checkResults === undefined
+        ? { ...rawVerdict, checkResults: passedCheckResults }
+        : rawVerdict
+
+      if (options?.updateLedger) {
+        if (!shouldTriggerRework(verdict, cfg.reworkOnSeverity)) {
+          const summary = verdict.passed
+            ? formatVerdictSummary(verdict)
+            : formatPassedWithNotesSummary(verdict)
+          await runtimeCtx.bunnyState.setVerificationStatus(
+            sessionId,
+            'passed',
+            summary,
+            targetRevision,
+          )
+        } else {
           await runtimeCtx.bunnyState.setVerificationStatus(
             sessionId,
             'failed',
-            formatVerdictSummary(checkOutcome.failureVerdict),
+            formatVerdictSummary(verdict),
           )
         }
-        return checkOutcome.failureVerdict
       }
-      passedCheckResults = checkOutcome.results
-    }
 
-    // Step 2: Independent read-only Verifier isolation
-    const evidence = options?.evidence
-      ?? await changeTracker.collectEvidence(runtimeCtx, agent, turn, signal)
-    const ledgerContext = runtimeCtx.bunnyState.formatLedgerContext(sessionId)
-    const initialUserPrompt = extractInitialUserPrompt(agent.session)
-    const lastAssistantReply = cfg.blindToAssistantProse
-      ? ''
-      : extractFinalAssistantText(agent.session)
-    const sanitizedReadOnly = sanitizeReadOnlyTools(cfg.readOnlyTools)
-
-    const promptText = buildVerifierPrompt({
-      sessionId,
-      turn,
-      ...(agent.session.header?.cwd === undefined ? {} : { cwd: agent.session.header.cwd }),
-      ledgerContext,
-      evidence,
-      ...(initialUserPrompt.length > 0 ? { initialUserPrompt } : {}),
-      ...(lastAssistantReply.length > 0 ? { lastAssistantReply } : {}),
-      blindToAssistantProse: cfg.blindToAssistantProse,
-      ...(passedCheckResults.length > 0 ? { passedCheckResults } : {}),
-      readOnlyTools: sanitizedReadOnly,
-    })
-
-    const rawVerdict = cfg.isolation === 'subagent-caller'
-      ? await runSubagentCallerVerifier(runnerDeps, {
-          agent,
-          turn,
-          promptText,
-          config: cfg,
-          ...(signal === undefined ? {} : { signal }),
-        })
-      : await runEphemeralVerifier(runnerDeps, {
-          agent,
-          turn,
-          promptText,
-          config: cfg,
-          ...(signal === undefined ? {} : { signal }),
-        })
-
-    const verdict: VerificationVerdict = passedCheckResults.length > 0 && rawVerdict.checkResults === undefined
-      ? { ...rawVerdict, checkResults: passedCheckResults }
-      : rawVerdict
-
-    if (options?.updateLedger) {
-      if (!shouldTriggerRework(verdict, cfg.reworkOnSeverity)) {
-        const summary = verdict.passed
-          ? formatVerdictSummary(verdict)
-          : formatPassedWithNotesSummary(verdict)
-        await runtimeCtx.bunnyState.setVerificationStatus(
-          sessionId,
-          'passed',
-          summary,
-          targetRevision,
-        )
-      } else {
-        await runtimeCtx.bunnyState.setVerificationStatus(
-          sessionId,
-          'failed',
-          formatVerdictSummary(verdict),
-        )
+      return verdict
+    } catch (error: unknown) {
+      if (options?.updateLedger && !signal?.aborted) {
+        const message = error instanceof Error ? error.message : String(error)
+        try {
+          await runtimeCtx.bunnyState.setVerificationStatus(
+            sessionId,
+            'failed',
+            `Verification execution failed: ${message}`,
+          )
+        } catch {
+          // Preserve original error if ledger update also fails.
+        }
       }
+      throw error
     }
-
-    return verdict
   }
 
   const service: BunnyVerifierService = {
@@ -262,6 +279,12 @@ export function apply(ctx: Context, config?: ConfigInput): void {
     isVerifierSession,
     getReworkCount(sessionId: string): number {
       return reworkBySession.get(sessionId)?.count ?? 0
+    },
+    recordExternalMutation(sessionId: string, paths?: readonly string[]): void {
+      if (typeof sessionId !== 'string' || sessionId.trim().length === 0 || isVerifierSession(sessionId)) {
+        return
+      }
+      changeTracker.recordMutation(sessionId, paths ?? [])
     },
   }
 
@@ -417,12 +440,14 @@ export function apply(ctx: Context, config?: ConfigInput): void {
 
       const state = reworkBySession.get(sessionId)
       if (state?.lastSteeredMessageId !== undefined) {
-        // In real DSH, ReactLoopAgent drains its private inbox (or cancel clears it)
-        // before transitioning to 'idle'. When `agent.inbox` is exposed (e.g. mock
-        // agents) and our just-steered message is still unconsumed in nextStep,
-        // preserve the turn's rework state until the turn actually settles. When
-        // `agent.inbox` is private/undefined, fall through cleanly to reset.
-        const nextStep = agent?.inbox?.nextStep
+        if (agent?.inbox === undefined) {
+          // Real DSH ReactLoopAgent keeps `inbox` private (`undefined`).
+          // Preserve reworkBySession across transient 'idle' events; rely on
+          // turn change in `agent/turn-stopping` or `session/disposed` instead.
+          changeTracker.clearSession(sessionId)
+          return
+        }
+        const nextStep = agent.inbox.nextStep
         const stillQueued = Array.isArray(nextStep)
           && nextStep.some(m => m?.id === state.lastSteeredMessageId)
         if (stillQueued) return

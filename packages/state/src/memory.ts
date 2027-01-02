@@ -45,6 +45,8 @@ import type {
   MemoryPruneOptions,
   MemoryPruneResult,
   MemoryReward,
+  MemoryStats,
+  MemoryStatsQuery,
   ProceduralRule,
   ProfileFact,
   ProfileFactCategory,
@@ -1187,6 +1189,7 @@ export interface PersonalMemoryStore {
   approveQuarantinedMemory(id: string, decision: QuarantinedMemoryDecision): Promise<ApproveQuarantinedResult>
   recordMemoryOutcome(ids: readonly string[], reward: MemoryReward): Promise<readonly MemoryOutcomeUpdate[]>
   formatPersonalMemoryContext(options?: FormatPersonalMemoryOptions): string
+  getMemoryStats(query?: MemoryStatsQuery): MemoryStats
   consolidateLedgerEpisode(sessionId: string, ledger: WorkLedger, cwd?: string): Promise<MemoryEpisode | undefined>
   markClosed(): void
 }
@@ -1234,6 +1237,9 @@ function isRecordExpired(
   now: number,
   memoryTtlDays: number,
 ): boolean {
+  if (record.pinned === true) {
+    return false
+  }
   if (record.expiresAt !== undefined && Number.isFinite(record.expiresAt) && record.expiresAt <= now) {
     return true
   }
@@ -1241,7 +1247,6 @@ function isRecordExpired(
     const refTs = record.updatedAt ?? record.timestamp ?? now
     const ageDays = Math.max(0, now - refTs) / MS_PER_DAY
     if (ageDays > memoryTtlDays) {
-      if (record.pinned === true) return false
       if (record.provenance === 'user_explicit' && record.utilityScore >= 2.0) return false
       return true
     }
@@ -1811,7 +1816,8 @@ export function createPersonalMemoryStore(options: {
         if (byId !== undefined && !byId.quarantined) {
           existing = byId
         }
-      } else {
+      }
+      if (existing === undefined) {
         existing = findCleanMatch()
       }
 
@@ -1963,7 +1969,7 @@ export function createPersonalMemoryStore(options: {
         normalizedKey,
         value,
         confidence,
-        provenance,
+        provenance: existing.provenance === 'user_explicit' ? 'user_explicit' : provenance,
         quarantined: false,
         utilityScore: existing.utilityScore,
         recallCount: existing.recallCount,
@@ -2637,14 +2643,25 @@ export function createPersonalMemoryStore(options: {
     const newlyEmbedded: Array<{ readonly entry: RecallCandidateEntry; readonly vec: readonly number[] }> = []
 
     if (isValidEmbedding(queryEmbedding)) {
+      const toEmbed: RecallCandidateEntry[] = []
       for (const entry of entries) {
         if (isValidEmbedding(entry.embedding)) {
           resolvedEmbeddings.set(entry.docId, entry.embedding)
         } else {
-          const lazyVec = await computeEmbeddingAsync(entry.text)
-          if (lazyVec !== undefined) {
-            resolvedEmbeddings.set(entry.docId, lazyVec)
-            newlyEmbedded.push({ entry, vec: lazyVec })
+          toEmbed.push(entry)
+        }
+      }
+      if (toEmbed.length > 0) {
+        const computed = await Promise.all(
+          toEmbed.map(async (entry) => ({
+            entry,
+            vec: await computeEmbeddingAsync(entry.text),
+          })),
+        )
+        for (const { entry, vec } of computed) {
+          if (vec !== undefined) {
+            resolvedEmbeddings.set(entry.docId, vec)
+            newlyEmbedded.push({ entry, vec })
           }
         }
       }
@@ -3400,6 +3417,64 @@ export function createPersonalMemoryStore(options: {
     return formatted
   }
 
+  const getMemoryStats = (query: MemoryStatsQuery = {}): MemoryStats => {
+    if (closed) {
+      return {
+        activeCounts: { profile: 0, episode: 0, procedure: 0 },
+        quarantinedCount: 0,
+      }
+    }
+    const hasScopeFilter = query.scope !== undefined
+      || query.cwd !== undefined
+      || (query.projectScopes !== undefined && query.projectScopes.length > 0)
+    const allowedScopes = hasScopeFilter
+      ? resolveAllowedScopes({
+        cwd: query.cwd,
+        scope: query.scope,
+        projectScopes: query.projectScopes,
+      })
+      : undefined
+    const now = typeof query.now === 'number' && Number.isFinite(query.now) ? query.now : Date.now()
+    const memoryTtlDays = getConfig().memoryTtlDays
+
+    let profile = 0
+    let episode = 0
+    let procedure = 0
+    let quarantinedCount = 0
+
+    for (const [, fact] of profileFactsTable.entries()) {
+      if (allowedScopes !== undefined && !allowedScopes.has(fact.scope)) continue
+      if (fact.quarantined) {
+        quarantinedCount += 1
+      } else if (!isRecordExpired(fact, now, memoryTtlDays)) {
+        profile += 1
+      }
+    }
+
+    for (const [, ep] of episodesTable.entries()) {
+      if (allowedScopes !== undefined && !allowedScopes.has(ep.scope)) continue
+      if (ep.quarantined) {
+        quarantinedCount += 1
+      } else if (!isRecordExpired(ep, now, memoryTtlDays)) {
+        episode += 1
+      }
+    }
+
+    for (const [, proc] of proceduresTable.entries()) {
+      if (allowedScopes !== undefined && !allowedScopes.has(proc.scope)) continue
+      if (proc.quarantined) {
+        quarantinedCount += 1
+      } else if (!isRecordExpired(proc, now, memoryTtlDays)) {
+        procedure += 1
+      }
+    }
+
+    return {
+      activeCounts: { profile, episode, procedure },
+      quarantinedCount,
+    }
+  }
+
   return {
     deriveRepoScope,
     setMemoryEmbedder,
@@ -3414,6 +3489,7 @@ export function createPersonalMemoryStore(options: {
     approveQuarantinedMemory,
     recordMemoryOutcome,
     formatPersonalMemoryContext,
+    getMemoryStats,
     consolidateLedgerEpisode,
     markClosed(): void {
       closed = true

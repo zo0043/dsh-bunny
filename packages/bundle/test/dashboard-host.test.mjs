@@ -108,7 +108,7 @@ test('bunny-dashboard plugin metadata, headless mount without commands, reactive
   assert.equal(emptySnapshot.hive, null)
   assert.equal(emptySnapshot.heartbeat, null)
 
-  // 2. Late-mounting `commands` reactively registers all 7 slash commands
+  // 2. Late-mounting `commands` reactively registers all 9 slash commands
   const commands = createMockCommandsService()
   headlessCtx.provide('commands', commands)
   assert.deepEqual(
@@ -118,15 +118,18 @@ test('bunny-dashboard plugin metadata, headless mount without commands, reactive
       'bunny-approve-memory',
       'bunny-approve-seat',
       'bunny-heartbeat',
+      'bunny-hive-cancel',
       'bunny-memory-prune',
       'bunny-reconcile',
       'bunny-status',
+      'bunny-verify',
     ],
   )
+  assert.equal(commands.registered.get('bunny-heartbeat')?.input?.hint, '[check|flush] [--force] [--peek] [--json]')
 
-  // 3. Disposing the context cleanly unregisters all 7 commands
+  // 3. Disposing the context cleanly unregisters all 9 commands
   await headlessCtx.dispose()
-  assert.equal(commands.registered.size, 0, 'expected all 7 commands unregistered after ctx.dispose()')
+  assert.equal(commands.registered.size, 0, 'expected all 9 commands unregistered after ctx.dispose()')
 })
 
 test('Full 7-plugin Host dashboard bridge: /bunny-status (--json & Markdown), /bunny-approve-mcp, /bunny-approve-memory, /bunny-reconcile, and /bunny-heartbeat', async () => {
@@ -795,6 +798,9 @@ test('Live /bunny-approve-seat (approve & reject) + hive.pendingApprovalsList an
     'bunny-guard': {
       requireHumanApprovalForAdminTools: false,
     },
+    'bunny-hive': {
+      escalateChildApprovalsToIm: true,
+    },
   })
 
   const state = harness.ctx.get('bunnyState')
@@ -974,10 +980,156 @@ test('registerBunnyDashboardCommands works with minimal scope without scope.effe
   }
 
   apply(minimalCtx)
-  assert.equal(commands.registered.size, 7)
+  assert.equal(commands.registered.size, 9)
   assert.equal(typeof capturedCleanup, 'function')
   capturedCleanup()
   assert.equal(commands.registered.size, 0)
   // Idempotent second call must not throw
   capturedCleanup()
+})
+
+test('Wave 2: getMemoryStats optimization, warnings surfacing + debug log, /bunny-verify, and /bunny-hive-cancel', async () => {
+  // 1) getMemoryStats is used instead of 3x recallMemory(limit: 1000) when available
+  let recallCalls = 0
+  let statsQuerySeen
+  const optimizedSnap = collectBunnyDashboardSnapshot(
+    {
+      get(name) {
+        if (name === 'bunnyState') {
+          return {
+            getLedger: () => undefined,
+            listArtifacts: () => [],
+            isVerificationCurrent: () => false,
+            getMemoryStats(query) {
+              statsQuerySeen = query
+              return {
+                activeCounts: { profile: 4, episode: 7, procedure: 2 },
+                quarantinedCount: 0,
+              }
+            },
+            recallMemory() {
+              recallCalls += 1
+              return []
+            },
+            listQuarantinedMemories() {
+              recallCalls += 1
+              return []
+            },
+          }
+        }
+        return undefined
+      },
+    },
+    'sess-stats',
+    { cwd: '/repo/stats', now: 1700000000000 },
+  )
+  assert.equal(recallCalls, 0, 'getMemoryStats must avoid recallMemory/listQuarantinedMemories scans when quarantinedCount === 0')
+  assert.equal(statsQuerySeen.cwd, '/repo/stats')
+  assert.equal(statsQuerySeen.now, 1700000000000)
+  assert.deepEqual(optimizedSnap.memory.activeCounts, { facts: 4, episodes: 7, procedures: 2, total: 13 })
+  assert.equal(optimizedSnap.warnings, undefined)
+
+  // 2) safeGetService / safeCall errors surface in snapshot.warnings and log via ctx.logger.debug
+  const debugLogs = []
+  const warnSnap = collectBunnyDashboardSnapshot(
+    {
+      logger: {
+        debug(...args) {
+          debugLogs.push(args)
+        },
+      },
+      get(name) {
+        if (name === 'bunnyGuard') throw new Error('guard boom')
+        if (name === 'bunnyHeartbeat') {
+          return {
+            getStatus() {
+              throw new Error('heartbeat status boom')
+            },
+            listDigests: () => [],
+          }
+        }
+        return undefined
+      },
+    },
+    'sess-warn',
+  )
+  assert.ok(Array.isArray(warnSnap.warnings))
+  assert.equal(warnSnap.warnings.length, 2)
+  assert.match(warnSnap.warnings[0], /bunnyGuard.*guard boom/)
+  assert.match(warnSnap.warnings[1], /bunnyHeartbeat\.getStatus.*heartbeat status boom/)
+  assert.equal(debugLogs.length, 2)
+
+  // 3) /bunny-verify (with verifySession and fallback diagnostics) + /bunny-hive-cancel
+  const commands = createMockCommandsService()
+  let verifyCalls = []
+  let cancelCalls = []
+  const mockCtx = {
+    inject(deps, cb) {
+      if (deps.includes('commands')) cb({ commands })
+    },
+    get(name) {
+      if (name === 'bunnyState') {
+        return {
+          getLedger: (sid) => ({
+            sessionId: sid,
+            verificationStatus: 'passed',
+            verificationDetails: '2/2 checks passed',
+            evidencePaths: ['src/index.ts', 'test/index.test.mjs'],
+            mutationRevision: 3,
+            verifiedAtRevision: 3,
+          }),
+          isVerificationCurrent: () => true,
+        }
+      }
+      if (name === 'bunnyVerifier') {
+        return {
+          async verifySession(sid) {
+            verifyCalls.push(sid)
+            return { passed: true, summary: 'Verified OK' }
+          },
+        }
+      }
+      if (name === 'bunnyHive') {
+        return {
+          async cancelRoom(roomId, reason) {
+            cancelCalls.push({ roomId, reason })
+            return { roomId, status: 'cancelled', cancelledSeats: 2 }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  apply(mockCtx)
+
+  const verifyDef = commands.registered.get('bunny-verify')
+  const cancelDef = commands.registered.get('bunny-hive-cancel')
+  assert.equal(verifyDef?.recordInput, false)
+  assert.equal(cancelDef?.recordInput, false)
+
+  const verifyJson = await commands.execute('bunny-verify', 'sess-v1 --json', { id: 'lead', session: { id: 'lead' } })
+  assert.equal(verifyJson.kind, 'success')
+  assert.deepEqual(verifyCalls, ['sess-v1'])
+  const parsedVerify = JSON.parse(verifyJson.text)
+  assert.equal(parsedVerify.triggered, true)
+  assert.equal(parsedVerify.verificationStatus, 'passed')
+  assert.equal(parsedVerify.verificationDetails, '2/2 checks passed')
+  assert.deepEqual(parsedVerify.evidencePaths, ['src/index.ts', 'test/index.test.mjs'])
+
+  const verifyText = await commands.execute('bunny-verify', '', { id: 'lead', session: { id: 'lead' } })
+  assert.equal(verifyText.kind, 'success')
+  assert.match(verifyText.text, /2\/2 checks passed/)
+  assert.match(verifyText.text, /src\/index\.ts/)
+
+  const cancelJson = await commands.execute('bunny-hive-cancel', 'room-99 user aborted --json', { id: 'lead' })
+  assert.equal(cancelJson.kind, 'success')
+  assert.deepEqual(cancelCalls, [{ roomId: 'room-99', reason: 'user aborted' }])
+  const parsedCancel = JSON.parse(cancelJson.text)
+  assert.equal(parsedCancel.roomId, 'room-99')
+  assert.equal(parsedCancel.status, 'cancelled')
+  assert.equal(parsedCancel.cancelledSeats, 2)
+
+  const cancelMissing = await commands.execute('bunny-hive-cancel', '', { id: 'lead' })
+  assert.equal(cancelMissing.kind, 'error')
+  assert.match(cancelMissing.text, /Usage: \/bunny-hive-cancel/)
 })

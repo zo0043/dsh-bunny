@@ -205,7 +205,7 @@ export interface DshAgent {
   readonly options?: DshAgentOptions
   readonly session: DshSession
   readonly status?: DshAgentStatus
-  steer(message: DshUserMessage): void
+  steer(message: DshUserMessage): void | Promise<void>
 }
 
 export type DshPreStepDecision =
@@ -283,9 +283,18 @@ export interface DshPromptSection {
   readonly retirement?: string
 }
 
+export interface DshPromptContext {
+  readonly name: string
+  readonly order: number
+  readonly text: string | ((context: DshAssembleContext) => string)
+  readonly interpolate?: boolean
+}
+
 export interface DshSystemPromptService {
   section(def: DshPromptSection): () => void
+  context?(def: DshPromptContext): () => void
   getSectionOrder?(name: string): number
+  getContextOrder?(name: string): number
 }
 
 export interface DshImSendOptions {

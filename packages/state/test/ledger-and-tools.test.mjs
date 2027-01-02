@@ -512,3 +512,62 @@ test('P1-3: NOOA bunny_context_offload & bunny_context_recall support sliced rec
 
   await ctx2.dispose()
 })
+
+test('P1 ledger truncation: caps evidencePaths to last 12 and reserves budget for Notes, Offloaded Artifacts, and Compaction Notice', () => {
+  const manyPaths = Array.from({ length: 16 }, (_, i) => `/workspace/src/file_${i + 1}.ts`)
+  const longSteps = Array.from({ length: 20 }, (_, i) => ({
+    id: `step-${i + 1}`,
+    title: `Implement subsystem component number ${i + 1} with thorough validation`,
+    status: 'in_progress',
+  }))
+
+  const rendered = formatWorkLedgerContext(
+    {
+      goal: 'Ship Plan 4 cleanly',
+      planSteps: longSteps,
+      completed: ['step-0'],
+      blockers: [],
+      evidencePaths: manyPaths,
+      verificationStatus: 'unverified',
+      notes: 'CRITICAL_NOTE_KEEP_INTACT',
+      updatedAt: Date.now(),
+    },
+    {
+      totalTokens: 70_000,
+      contextWindow: 128_000,
+      effectiveWindow: 100_000,
+      ratio: 0.70,
+    },
+    {
+      maxChars: 1200,
+      softCompactRatio: 0.6,
+      artifacts: [{ artifactId: 'art_keep', title: 'Important Offloaded Trace' }],
+    },
+  )
+
+  assert.ok(rendered.length <= 1200, `Expected length <= 1200, got ${rendered.length}`)
+  assert.match(rendered, /CRITICAL_NOTE_KEEP_INTACT/)
+  assert.match(rendered, /art_keep: Important Offloaded Trace/)
+  assert.match(rendered, /Compaction Notice:/)
+
+  // Test evidencePaths cap when body fits
+  const capped = formatWorkLedgerContext(
+    {
+      goal: 'Check evidence cap',
+      planSteps: [],
+      completed: [],
+      blockers: [],
+      evidencePaths: manyPaths,
+      verificationStatus: 'passed',
+      notes: '',
+      updatedAt: Date.now(),
+    },
+    undefined,
+    { maxChars: 4000 },
+  )
+  assert.doesNotMatch(capped, /file_1\.ts/)
+  assert.doesNotMatch(capped, /file_4\.ts/)
+  assert.match(capped, /file_5\.ts/)
+  assert.match(capped, /file_16\.ts/)
+  assert.match(capped, /\.\.\. \(\+4 more\)/)
+})

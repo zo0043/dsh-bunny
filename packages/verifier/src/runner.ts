@@ -7,6 +7,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { MUTATING_TOOLS } from './changes.js'
 import type {
   DshAgent,
   DshAgentOptions,
@@ -39,6 +40,27 @@ export const DELEGATION_DENY_TOOLS: readonly string[] = Object.freeze([
 const DELEGATION_DENY_SET = new Set<string>(DELEGATION_DENY_TOOLS)
 const RESERVED_TOOL_NAME = 'run_code'
 
+/** Mutating and shell tools that MUST NEVER be exposed to a read-only Verifier. */
+export const READ_ONLY_DENY_SET: ReadonlySet<string> = new Set<string>([
+  'bash',
+  'shell',
+  'exec',
+  'write',
+  'edit',
+  'multi_edit',
+  'patch',
+  'rm',
+  'mv',
+  'cp',
+  'delete',
+  'create_file',
+  'write_file',
+  'edit_file',
+  RESERVED_TOOL_NAME,
+  ...MUTATING_TOOLS,
+  ...DELEGATION_DENY_TOOLS,
+])
+
 /** Build a `UserMessage` authored by `bunny-verifier`. */
 export function createVerifierUserMessage(text: string): DshUserMessage {
   return {
@@ -49,13 +71,13 @@ export function createVerifierUserMessage(text: string): DshUserMessage {
   }
 }
 
-/** Sanitize `readOnlyTools` by removing delegation tools and reserved names. */
+/** Sanitize `readOnlyTools` by removing mutating, shell, delegation, and reserved tools. */
 export function sanitizeReadOnlyTools(readOnlyTools: readonly string[]): string[] {
   const seen = new Set<string>()
   const out: string[] = []
   for (const name of readOnlyTools) {
     const trimmed = name.trim()
-    if (trimmed.length === 0 || trimmed === RESERVED_TOOL_NAME || DELEGATION_DENY_SET.has(trimmed)) {
+    if (trimmed.length === 0 || READ_ONLY_DENY_SET.has(trimmed)) {
       continue
     }
     if (!seen.has(trimmed)) {
@@ -277,7 +299,7 @@ function createAbortError(reason?: unknown): Error {
   return err
 }
 
-async function waitForAgentIdle(agent: DshAgent, signal?: AbortSignal): Promise<void> {
+async function awaitIdleOnce(agent: DshAgent, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
     agent.cancel?.('aborted')
     throw createAbortError(signal.reason)
@@ -306,6 +328,20 @@ async function waitForAgentIdle(agent: DshAgent, signal?: AbortSignal): Promise<
       },
     )
   })
+}
+
+async function waitForAgentIdle(agent: DshAgent, signal?: AbortSignal): Promise<void> {
+  // Yield a microtask so asynchronous followup()/steer() loops can transition
+  // the agent out of its pre-start idle state before we inspect whenIdle().
+  await Promise.resolve()
+  await awaitIdleOnce(agent, signal)
+
+  // If whenIdle() resolved immediately before any assistant output landed, yield
+  // one macrotask and re-await whenIdle() once in case the loop started on next tick.
+  if (typeof agent.whenIdle === 'function' && extractFinalAssistantText(agent.session).length === 0) {
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+    await awaitIdleOnce(agent, signal)
+  }
 }
 
 function extractPromptReturnText(value: unknown): string | undefined {

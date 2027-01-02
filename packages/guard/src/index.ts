@@ -105,7 +105,13 @@ const PRE_DISPATCH_ERROR_CODES = new Set([
   'BUNNY_MCP_TOOL_POISONING_BLOCKED',
   'BUNNY_LETHAL_TRIFECTA_BLOCKED',
   'BUNNY_SEAT_POLICY_DENIED',
+  'BUNNY_SEAT_TOOL_DENIED',
+  'BUNNY_SEAT_WRITE_SCOPE_DENIED',
+  'BUNNY_SEAT_APPROVAL_DENIED',
+  'BUNNY_OUTBOX_UNVERIFIED',
+  'BUNNY_OUTBOX_L2_DENIED',
   'BUNNY_IDEMPOTENCY_DUPLICATE',
+  'BUNNY_IDEMPOTENCY_KEY_MISMATCH',
   'BUNNY_IDEMPOTENCY_RECONCILE_REQUIRED',
 ])
 
@@ -300,6 +306,14 @@ interface InflightReservation {
   readonly previousReceipt: OutboundReceiptRecord | undefined
 }
 
+interface DeferredAskReservation {
+  readonly opKey: string
+  readonly sessionId: string
+  readonly toolName: string
+  readonly canonicalArgsHash: string
+  readonly turn: number | undefined
+}
+
 interface MutableTaintState {
   hasPrivateData: boolean
   privateSources: string[]
@@ -345,6 +359,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
 
   const seatPolicyHooks = new Set<SeatPolicyHook>()
   const inflightByCallId = new Map<string, InflightReservation>()
+  const deferredAskByCallId = new Map<string, DeferredAskReservation>()
   const reservingOpKeys = new Set<string>()
   const reservingCallByOpKey = new Map<string, string>()
   const pendingRollbackByOpKey = new Map<string, Promise<void>>()
@@ -363,6 +378,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
     reservingCallByOpKey.clear()
     pendingRollbackByOpKey.clear()
     inflightByCallId.clear()
+    deferredAskByCallId.clear()
     warnedMcpCalls.clear()
     activeTurnBySession.clear()
     taintBySession.clear()
@@ -1234,14 +1250,19 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
   // Pre-Execute Pipeline (P0-1 + Guard 2 + Seat hooks + P1-2 + Guard 3)
   // -------------------------------------------------------------------------
 
-  const deriveOutboundKey = (exec: Readonly<ToolExecution>): { readonly opKey: string; readonly canonicalArgsHash: string; readonly sessionId: string } => {
+  const deriveOutboundKey = (exec: Readonly<ToolExecution>): {
+    readonly opKey: string
+    readonly canonicalArgsHash: string
+    readonly sessionId: string
+    readonly hasExplicitKey: boolean
+  } => {
     const sessionId = exec.agent?.session?.id ?? exec.agent?.id ?? 'unscoped'
     const canonicalArgsHash = sha256Hex(canonicalJson(exec.arguments))
     const explicitKey = extractIdempotencyKey(exec.arguments)
     const opKey = explicitKey !== undefined
       ? `${sessionId}:${exec.name}:${explicitKey}`
       : `${sessionId}:${exec.name}:hash:${canonicalArgsHash}`
-    return { opKey, canonicalArgsHash, sessionId }
+    return { opKey, canonicalArgsHash, sessionId, hasExplicitKey: explicitKey !== undefined }
   }
 
   const releaseOpKeyLock = (opKey: string, callId: string): void => {
@@ -1388,7 +1409,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
       return guardAskDecision ?? downstream
     }
 
-    const { opKey, canonicalArgsHash, sessionId } = deriveOutboundKey(exec)
+    const { opKey, canonicalArgsHash, sessionId, hasExplicitKey } = deriveOutboundKey(exec)
 
     // P0-5: Synchronous concurrency check BEFORE any await so same-tick duplicates never race through!
     if (reservingOpKeys.has(opKey)) {
@@ -1407,9 +1428,15 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
       }
     }
 
-    // Acquire in-memory lock SYNCHRONOUSLY before any await (including pending rollback flush or storage put).
-    reservingOpKeys.add(opKey)
-    reservingCallByOpKey.set(opKey, exec.callId)
+    const deferLockForAsk = guardAskDecision !== undefined
+
+    // Acquire in-memory lock SYNCHRONOUSLY before any await when we will proceed to dispatch.
+    // When `guardAskDecision` is present, defer locking & persisting 'pending' so an
+    // aborted/cancelled approval prompt never leaves a stuck 'pending' receipt.
+    if (!deferLockForAsk) {
+      reservingOpKeys.add(opKey)
+      reservingCallByOpKey.set(opKey, exec.callId)
+    }
 
     try {
       const inflightRollback = pendingRollbackByOpKey.get(opKey)
@@ -1424,7 +1451,43 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
         && (now - existing.updatedAt) <= cfg.idempotencyWindowMs
 
       if (existing !== undefined) {
-        if (existing.status === 'committed' && withinWindow) {
+        const isActiveCommitted = existing.status === 'committed' && withinWindow
+        const isActiveUnsettled = (existing.status === 'pending' || existing.status === 'unknown')
+          && (cfg.reconcileRequiredNeverExpires || withinWindow)
+
+        if (isActiveUnsettled) {
+          releaseOpKeyLock(opKey, exec.callId)
+          return {
+            kind: 'deny',
+            reason: (
+              `Outbound reconciliation required for "${exec.name}" (key="${opKey}", status="${existing.status}", previous callId="${existing.callId}"). `
+              + 'The previous attempt did not settle cleanly and may have committed externally. '
+              + `Verify external state first and obtain explicit human operator confirmation before requesting bunny_outbound_reconcile(action: "resolve", key: "${opKey}", resolution: "committed" | "failed" | "reset").`
+            ),
+            info: {
+              name: 'BunnyIdempotencyError',
+              code: 'BUNNY_IDEMPOTENCY_RECONCILE_REQUIRED',
+            },
+          }
+        }
+
+        if (hasExplicitKey && isActiveCommitted && existing.canonicalArgsHash !== canonicalArgsHash) {
+          releaseOpKeyLock(opKey, exec.callId)
+          return {
+            kind: 'deny',
+            reason: (
+              `Idempotency key mismatch for "${exec.name}" (key="${opKey}", status="${existing.status}"): `
+              + `explicit idempotency_key was previously used with different arguments (expected hash ${existing.canonicalArgsHash.slice(0, 12)}..., got ${canonicalArgsHash.slice(0, 12)}...). `
+              + 'Use a new idempotency_key for distinct arguments.'
+            ),
+            info: {
+              name: 'BunnyIdempotencyError',
+              code: 'BUNNY_IDEMPOTENCY_KEY_MISMATCH',
+            },
+          }
+        }
+
+        if (isActiveCommitted) {
           releaseOpKeyLock(opKey, exec.callId)
           const refDetail = existing.externalRef ? `, externalRef="${existing.externalRef}"` : ''
           return {
@@ -1440,30 +1503,26 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
             },
           }
         }
+      }
 
-        if (
-          (existing.status === 'pending' || existing.status === 'unknown')
-          && (cfg.reconcileRequiredNeverExpires || withinWindow)
-        ) {
-          releaseOpKeyLock(opKey, exec.callId)
-          return {
-            kind: 'deny',
-            reason: (
-              `Outbound reconciliation required for "${exec.name}" (key="${opKey}", status="${existing.status}", previous callId="${existing.callId}"). `
-              + 'The previous attempt did not settle cleanly and may have committed externally. '
-              + `Verify external state first and obtain explicit human operator confirmation before requesting bunny_outbound_reconcile(action: "resolve", key: "${opKey}", resolution: "committed" | "failed" | "reset").`
-            ),
-            info: {
-              name: 'BunnyIdempotencyError',
-              code: 'BUNNY_IDEMPOTENCY_RECONCILE_REQUIRED',
-            },
-          }
+      const activeTurn = activeTurnBySession.get(sessionId)
+      if (deferLockForAsk) {
+        const downstream = await next()
+        if (downstream.kind === 'deny' || downstream.kind === 'cancel') {
+          return downstream
         }
+        deferredAskByCallId.set(exec.callId, {
+          opKey,
+          sessionId,
+          toolName: exec.name,
+          canonicalArgsHash,
+          turn: activeTurn,
+        })
+        return guardAskDecision
       }
 
       inflightByCallId.set(exec.callId, { opKey, previousReceipt: existing })
 
-      const activeTurn = activeTurnBySession.get(sessionId)
       const pendingRecord: OutboundReceiptRecord = {
         key: opKey,
         sessionId,
@@ -1483,7 +1542,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
         await rollbackReservation(exec.callId)
         return downstream
       }
-      return guardAskDecision ?? downstream
+      return downstream
     } catch (err) {
       if (inflightByCallId.has(exec.callId)) {
         await rollbackReservation(exec.callId).catch(() => {})
@@ -1498,6 +1557,52 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
     exec: Readonly<ToolExecution>,
     result: Readonly<ToolExecutionResult>,
   ): Promise<void> => {
+    const deferred = deferredAskByCallId.get(exec.callId)
+    if (deferred !== undefined) {
+      deferredAskByCallId.delete(exec.callId)
+      if (closed) return
+      const now = Date.now()
+      if (!result.isError) {
+        const externalRef = extractExternalRef(result.value)
+        const committed: OutboundReceiptRecord = {
+          key: deferred.opKey,
+          sessionId: deferred.sessionId,
+          toolName: deferred.toolName,
+          callId: exec.callId,
+          canonicalArgsHash: deferred.canonicalArgsHash,
+          status: 'committed',
+          ...(deferred.turn === undefined ? {} : { turn: deferred.turn }),
+          ...(externalRef === undefined ? {} : { externalRef }),
+          createdAt: now,
+          updatedAt: now,
+        }
+        await putReceipt(committed)
+        triggerLazyReceiptGc()
+        return
+      }
+      const errorCode = result.error.info?.code
+      if (errorCode !== undefined && PRE_DISPATCH_ERROR_CODES.has(errorCode)) {
+        return
+      }
+      const nextStatus: OutboundReceiptStatus = isUncertainFailure(exec, result) ? 'unknown' : 'failed'
+      const settled: OutboundReceiptRecord = {
+        key: deferred.opKey,
+        sessionId: deferred.sessionId,
+        toolName: deferred.toolName,
+        callId: exec.callId,
+        canonicalArgsHash: deferred.canonicalArgsHash,
+        status: nextStatus,
+        ...(deferred.turn === undefined ? {} : { turn: deferred.turn }),
+        ...(errorCode === undefined ? {} : { errorCode }),
+        errorMessage: result.error.message,
+        createdAt: now,
+        updatedAt: now,
+      }
+      await putReceipt(settled)
+      triggerLazyReceiptGc()
+      return
+    }
+
     const reservation = inflightByCallId.get(exec.callId)
     if (reservation === undefined) return
     inflightByCallId.delete(exec.callId)
@@ -1697,7 +1802,7 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
     }
 
     // Guard 3 fallback: settle or roll back any reservation that bypassed post-execute
-    const pendingReservation = inflightByCallId.get(exec.callId)
+    const pendingReservation = inflightByCallId.get(exec.callId) ?? deferredAskByCallId.get(exec.callId)
     if (pendingReservation !== undefined) {
       const { opKey } = pendingReservation
       const settlement = settleReservation(exec, result).catch((err: unknown) => {
@@ -1733,6 +1838,14 @@ export async function apply(ctx: GuardContextLike, config: ConfigInput = {}): Pr
       toMarkUnknown.push(record)
     }
     for (const record of toMarkUnknown) {
+      for (const [callId, reservation] of inflightByCallId.entries()) {
+        if (reservation.opKey === record.key || callId === record.callId) {
+          inflightByCallId.delete(callId)
+        }
+      }
+      reservingCallByOpKey.delete(record.key)
+      reservingOpKeys.delete(record.key)
+
       const updated: OutboundReceiptRecord = {
         ...record,
         status: 'unknown',

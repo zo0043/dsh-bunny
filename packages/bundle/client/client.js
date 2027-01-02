@@ -13,7 +13,7 @@
 //    (DSH 0.4) and `remote.commands` (DSH 0.3).
 // 2. `plugins.bundle.config` (key: '@dsh-bunny/bundle')
 //    Bundle overview card on the Plugins page summarizing the 6 core plugins,
-//    the `bunny-dashboard` Host bridge, and all 7 operator slash commands.
+//    the `bunny-dashboard` Host bridge, and all 9 operator slash commands.
 // 3. Optional `sessionPanelActivities` (`id: 'bunny-alerts'`, `order: 155`) +
 //    `conversation.session.panel.activity.icon` (`key: 'bunny-alerts'`) for
 //    native DSH Session Island live attention/running badges.
@@ -35,6 +35,7 @@ window.__ModuleLoader__.load({
 		const NS = 'bunny-dashboard'
 		const BUNDLE_ID = '@dsh-bunny/bundle'
 		const DEFAULT_POLL_INTERVAL_MS = 10000
+		const DEFAULT_IDLE_POLL_INTERVAL_MS = 30000
 		const VALID_RECONCILE_RESOLUTIONS = new Set(['committed', 'failed', 'reset'])
 		const VALID_APPROVAL_DECISIONS = new Set(['approve', 'reject'])
 		const NORMALIZED_SNAPSHOT_SYM = Symbol('bunny.normalizedSnapshot')
@@ -71,9 +72,11 @@ window.__ModuleLoader__.load({
 			cmdApproveMcpDesc: '批准已变更或可疑的 MCP 工具指纹变更',
 			cmdApproveMemoryDesc: '批准或拒绝隔离区中的待审记忆记录',
 			cmdReconcileDesc: '手动对账未知/挂起的外发操作回执（committed/failed/reset）',
-			cmdHeartbeatDesc: '立即触发心跳巡检（check）或刷新待发摘要（flush）',
+			cmdHeartbeatDesc: '立即触发心跳巡检（check，支持 --force）或刷新待发摘要（flush，支持 --peek）',
 			cmdApproveSeatDesc: '批准或拒绝蜂巢子席位挂起的工具调用审批单',
 			cmdMemoryPruneDesc: '清理已过期或超出容量上限的个人记忆（支持 --dry-run 预览）',
+			cmdVerifyDesc: '手动触发会话验证或查看验证诊断详情与证据路径',
+			cmdHiveCancelDesc: '取消活跃蜂巢房间及其运行中的子席位',
 			refresh: '刷新状态',
 			loading: '正在读取 Bunny 状态…',
 			emptySnapshot: '暂无会话状态快照，可点击刷新重试。',
@@ -110,12 +113,21 @@ window.__ModuleLoader__.load({
 			evidenceLabel: '证据',
 			artifactsLabel: '外置产物',
 			verifiedAtLabel: '已验修订',
+			verificationDetailsLabel: '验证详情',
+			evidencePathsLabel: '证据路径',
+			verifyNowBtn: '立即验证',
+			cancelRoomBtn: '取消房间',
+			lastCheckLabel: '上次巡检',
+			lastCheckNever: '尚未巡检',
+			warningsLabel: '诊断告警',
 			inboxPolicyLabel: '收件箱策略',
 			outboxLevelLabel: '发件箱级别',
 			alwaysOnLabel: '常驻守护',
 			approvedToolsLabel: '会话授权工具',
 			enabledYes: '已启用',
 			enabledNo: '已停用',
+			yesLabel: '是',
+			noLabel: '否',
 			untrustedInputLabel: '外部不可信输入',
 			privateDataLabel: '私有敏感数据',
 			taintSourcesLabel: '污点来源',
@@ -184,9 +196,11 @@ window.__ModuleLoader__.load({
 			cmdApproveMcpDesc: 'Approve a changed or suspect MCP tool fingerprint',
 			cmdApproveMemoryDesc: 'Approve or reject a quarantined personal memory record',
 			cmdReconcileDesc: 'Reconcile an unknown/pending outbound receipt (committed/failed/reset)',
-			cmdHeartbeatDesc: 'Run an immediate heartbeat check or flush pending digest items',
+			cmdHeartbeatDesc: 'Run an immediate heartbeat check (--force) or flush/peek pending digests (--peek)',
 			cmdApproveSeatDesc: 'Approve or reject a pending Hive child-seat tool approval ticket',
 			cmdMemoryPruneDesc: 'Prune expired or over-capacity personal memories (supports --dry-run)',
+			cmdVerifyDesc: 'Trigger manual session verification or inspect verification diagnostics',
+			cmdHiveCancelDesc: 'Cancel an active Hive room and its running child seats',
 			refresh: 'Refresh status',
 			loading: 'Loading Bunny status…',
 			emptySnapshot: 'No session snapshot yet. Click refresh to retry.',
@@ -223,12 +237,21 @@ window.__ModuleLoader__.load({
 			evidenceLabel: 'Evidence',
 			artifactsLabel: 'Offloaded',
 			verifiedAtLabel: 'Verified rev',
+			verificationDetailsLabel: 'Verification details',
+			evidencePathsLabel: 'Evidence paths',
+			verifyNowBtn: 'Verify Now',
+			cancelRoomBtn: 'Cancel Room',
+			lastCheckLabel: 'Last check',
+			lastCheckNever: 'Never',
+			warningsLabel: 'Diagnostics warnings',
 			inboxPolicyLabel: 'Inbox policy',
 			outboxLevelLabel: 'Outbox default',
 			alwaysOnLabel: 'Always on',
 			approvedToolsLabel: 'Approved tools',
 			enabledYes: 'Enabled',
 			enabledNo: 'Disabled',
+			yesLabel: 'Yes',
+			noLabel: 'No',
 			untrustedInputLabel: 'Untrusted input',
 			privateDataLabel: 'Private data',
 			taintSourcesLabel: 'Taint sources',
@@ -344,6 +367,22 @@ window.__ModuleLoader__.load({
 					if (opts.json === true) parts.push('--json')
 					return parts.join(' ')
 				}
+				case 'verify': {
+					const parts = ['/bunny-verify']
+					const sid = sanitizeToken(opts.sessionId)
+					if (sid) parts.push(sid)
+					if (opts.json === true) parts.push('--json')
+					return parts.join(' ')
+				}
+				case 'hive-cancel': {
+					const roomId = sanitizeToken(opts.roomId)
+					if (!roomId) throw new Error('roomId is required for /bunny-hive-cancel')
+					const parts = ['/bunny-hive-cancel', roomId]
+					const reason = sanitizeToken(opts.reason)
+					if (reason) parts.push(reason)
+					if (opts.json === true) parts.push('--json')
+					return parts.join(' ')
+				}
 				default:
 					throw new Error(`unknown bunny dashboard command action: ${String(action)}`)
 			}
@@ -386,6 +425,7 @@ window.__ModuleLoader__.load({
 			const planSteps = Array.isArray(raw.planSteps) ? raw.planSteps : []
 			const completed = Array.isArray(raw.completed) ? raw.completed : []
 			const blockers = asStringArray(raw.blockers)
+			const evidencePaths = asStringArray(raw.evidencePaths).slice(0, 10)
 			const evidenceCount = typeof raw.evidenceCount === 'number'
 				? raw.evidenceCount
 				: typeof raw.evidencePathsCount === 'number'
@@ -411,7 +451,11 @@ window.__ModuleLoader__.load({
 				completed: asStringArray(completed),
 				blockers,
 				evidenceCount: asNumber(evidenceCount, 0),
+				evidencePaths,
 				verificationStatus: asString(raw.verificationStatus, 'unverified'),
+				verificationDetails: typeof raw.verificationDetails === 'string' && raw.verificationDetails.trim() !== ''
+					? raw.verificationDetails.trim()
+					: null,
 				mutationRevision: asNumber(raw.mutationRevision, 0),
 				verifiedAtRevision: rawVerifiedRev >= 0 ? rawVerifiedRev : null,
 				isVerificationCurrent: Boolean(raw.isVerificationCurrent),
@@ -627,6 +671,9 @@ window.__ModuleLoader__.load({
 				quietHoursActive: Boolean(raw.quietHoursActive),
 				budgetRemaining: asNumber(raw.budgetRemaining, 0),
 				maxInterruptionsPerHour: asNumber(raw.maxInterruptionsPerHour, 0),
+				lastCheckAt: typeof raw.lastCheckAt === 'number' && Number.isFinite(raw.lastCheckAt) && raw.lastCheckAt > 0
+					? raw.lastCheckAt
+					: null,
 				pendingDigestCount: asNumber(raw.pendingDigestCount, pendingDigests.length),
 				pendingDigests,
 			}
@@ -677,6 +724,7 @@ window.__ModuleLoader__.load({
 				steward: normalizeSteward(raw.steward),
 				hive: normalizeHive(raw.hive),
 				heartbeat: normalizeHeartbeat(raw.heartbeat),
+				warnings: asStringArray(raw.warnings),
 			}
 			Object.defineProperty(normalized, NORMALIZED_SNAPSHOT_SYM, {
 				value: true,
@@ -1180,6 +1228,8 @@ window.__ModuleLoader__.load({
 			const approveSeat = props && props.approveSeat
 			const runHeartbeatCheck = props && props.runHeartbeatCheck
 			const flushHeartbeatDigest = props && props.flushHeartbeatDigest
+			const verifySession = props && props.verifySession
+			const cancelHiveRoom = props && props.cancelHiveRoom
 			const initialSnapshot = props && props.initialSnapshot !== undefined
 				? parseDashboardSnapshot(props.initialSnapshot)
 				: null
@@ -1205,6 +1255,7 @@ window.__ModuleLoader__.load({
 			const [notice, setNotice] = useState(null)
 			const [busyKey, setBusyKey] = useState(null)
 			const mountedRef = useRef(true)
+			const prevSessionIdRef = useRef(sessionId)
 
 			const refresh = useCallback(async () => {
 				if (sessionStore && sessionId) {
@@ -1233,17 +1284,20 @@ window.__ModuleLoader__.load({
 
 			useEffect(() => {
 				mountedRef.current = true
+				if (prevSessionIdRef.current !== sessionId) {
+					prevSessionIdRef.current = sessionId
+					setNotice(null)
+					setError(null)
+				}
 				if (sessionStore && sessionId) {
 					const syncFromStore = () => {
 						if (!mountedRef.current) return
 						const st = sessionStore.getState(sessionId)
 						setSnapshot(st.snapshot)
 						setLoading(st.loading)
-						if (st.error !== null) {
-							setError(st.error)
-						}
+						setError(st.error)
 					}
-					const unsubscribe = sessionStore.subscribe(sessionId, syncFromStore)
+					const unsubscribe = sessionStore.subscribe(sessionId, syncFromStore, { mode: 'active' })
 					syncFromStore()
 					return () => {
 						mountedRef.current = false
@@ -1326,14 +1380,29 @@ window.__ModuleLoader__.load({
 					? Math.max(ledger.completed.length, ledger.planSteps.filter((s) => s.done).length)
 					: 0
 				const pct = totalSteps > 0 ? Math.min(100, Math.round((completedSteps / totalSteps) * 100)) : 0
+				const canVerify = !isBusy && typeof verifySession === 'function'
+				const shownEvidence = ledger && Array.isArray(ledger.evidencePaths)
+					? ledger.evidencePaths.slice(0, 5)
+					: []
 
 				return h('div', { key: 'overview-body', style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
 					h('div', { key: 'ledger', style: styles.card }, [
 						h('div', { key: 'title', style: styles.cardTitle }, [
 							h('span', { key: 'l' }, translate('sectionLedger')),
-							ledger
-								? h('span', { key: 'r', style: styles.muted }, `${translate('badgeRev')} ${ledger.mutationRevision}`)
-								: null,
+							h('div', { key: 'right', style: { display: 'flex', alignItems: 'center', gap: 6 } }, [
+								ledger
+									? h('span', { key: 'r', style: styles.muted }, `${translate('badgeRev')} ${ledger.mutationRevision}`)
+									: null,
+								typeof verifySession === 'function'
+									? h('button', {
+										key: 'verify-btn',
+										type: 'button',
+										disabled: !canVerify,
+										style: { ...styles.actionBtn, opacity: !canVerify ? 0.6 : 1 },
+										onClick: () => runAction('ledger:verify', () => verifySession(sessionId)),
+									}, busyKey === 'ledger:verify' ? translate('approvingBtn') : translate('verifyNowBtn'))
+									: null,
+							]),
 						]),
 						ledger
 							? h('div', { key: 'content', style: { display: 'flex', flexDirection: 'column', gap: 6 } }, [
@@ -1363,6 +1432,19 @@ window.__ModuleLoader__.load({
 										),
 										...ledger.blockers.map((blocker, i) =>
 											h('div', { key: `b-${i}`, style: { fontSize: 11, color: 'var(--dsw-alias-state-error-primary, #d93f3f)' } }, `• ${blocker}`),
+										),
+									])
+									: null,
+								ledger.verificationDetails
+									? h('div', { key: 'vdetails', style: { fontSize: 11, wordBreak: 'break-word', ...styles.muted } },
+										`${translate('verificationDetailsLabel')}: ${ledger.verificationDetails}`,
+									)
+									: null,
+								shownEvidence.length > 0
+									? h('div', { key: 'evpaths', style: { display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' } }, [
+										h('span', { key: 'lbl', style: styles.muted }, `${translate('evidencePathsLabel')}:`),
+										...shownEvidence.map((p, i) =>
+											h('span', { key: `ep-${i}`, style: { ...styles.pill, ...styles.code } }, p),
 										),
 									])
 									: null,
@@ -1425,11 +1507,11 @@ window.__ModuleLoader__.load({
 							h('span', {
 								key: 'untrusted',
 								style: guard.taint.hasUntrustedInput ? { ...styles.pill, ...styles.pillWarn } : styles.pill,
-							}, `${translate('untrustedInputLabel')}: ${guard.taint.hasUntrustedInput ? 'Yes' : 'No'}`),
+							}, `${translate('untrustedInputLabel')}: ${guard.taint.hasUntrustedInput ? translate('yesLabel') : translate('noLabel')}`),
 							h('span', {
 								key: 'private',
 								style: guard.taint.hasPrivateData ? { ...styles.pill, ...styles.pillWarn } : styles.pill,
-							}, `${translate('privateDataLabel')}: ${guard.taint.hasPrivateData ? 'Yes' : 'No'}`),
+							}, `${translate('privateDataLabel')}: ${guard.taint.hasPrivateData ? translate('yesLabel') : translate('noLabel')}`),
 						]),
 						guard.taint.taintSources.length > 0
 							? h('div', { key: 'sources', style: { display: 'flex', flexWrap: 'wrap', gap: 4 } },
@@ -1697,11 +1779,24 @@ window.__ModuleLoader__.load({
 									: null,
 								hive.rooms.length === 0
 									? h('div', { key: 'empty', style: styles.muted }, translate('noHiveRooms'))
-									: hive.rooms.map((room) =>
-										h('div', { key: room.id, style: { ...styles.rowItem, flexDirection: 'column', alignItems: 'stretch' } }, [
-											h('div', { key: 'rh', style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 } }, [
+									: hive.rooms.map((room) => {
+										const cancelKey = `hive:cancel:${room.id}`
+										const canCancelRoom = !isBusy && typeof cancelHiveRoom === 'function'
+										return h('div', { key: room.id, style: { ...styles.rowItem, flexDirection: 'column', alignItems: 'stretch' } }, [
+											h('div', { key: 'rh', style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' } }, [
 												h('span', { key: 'n', style: { fontWeight: 500 } }, room.name),
-												h('span', { key: 'm', style: styles.pill }, `${room.mode} · ${room.status}`),
+												h('div', { key: 'right', style: { display: 'flex', alignItems: 'center', gap: 6 } }, [
+													h('span', { key: 'm', style: styles.pill }, `${room.mode} · ${room.status}`),
+													room.active && typeof cancelHiveRoom === 'function'
+														? h('button', {
+															key: 'cancel',
+															type: 'button',
+															disabled: !canCancelRoom,
+															style: { ...styles.actionBtnDanger, opacity: !canCancelRoom ? 0.6 : 1 },
+															onClick: () => runAction(cancelKey, () => cancelHiveRoom(room.id)),
+														}, busyKey === cancelKey ? translate('approvingBtn') : translate('cancelRoomBtn'))
+														: null,
+												]),
 											]),
 											room.seats.length > 0
 												? h('div', { key: 'seats', style: { display: 'flex', flexWrap: 'wrap', gap: 4 } },
@@ -1712,8 +1807,8 @@ window.__ModuleLoader__.load({
 													),
 												)
 												: null,
-										]),
-									),
+										])
+									}),
 							]),
 					]),
 					h('div', { key: 'heartbeat', style: styles.card }, [
@@ -1750,6 +1845,9 @@ window.__ModuleLoader__.load({
 										}, busyKey === 'hb:flush' ? translate('approvingBtn') : translate('flushBtn')),
 									]),
 								]),
+								h('div', { key: 'last-check', style: styles.muted },
+									`${translate('lastCheckLabel')}: ${heartbeat.lastCheckAt ? new Date(heartbeat.lastCheckAt).toISOString() : translate('lastCheckNever')}`,
+								),
 								heartbeat.pendingDigests.length === 0
 									? h('div', { key: 'empty', style: styles.muted }, translate('noPendingDigests'))
 									: heartbeat.pendingDigests.map((item) =>
@@ -1795,6 +1893,26 @@ window.__ModuleLoader__.load({
 				bodyNode = renderOverview()
 			}
 
+			const warnings = snapshot && Array.isArray(snapshot.warnings) ? snapshot.warnings : []
+
+			const onTabKeyDown = (event, index) => {
+				if (!event || typeof event.key !== 'string') return
+				let nextIdx = -1
+				if (event.key === 'ArrowRight') {
+					nextIdx = (index + 1) % tabs.length
+				} else if (event.key === 'ArrowLeft') {
+					nextIdx = (index - 1 + tabs.length) % tabs.length
+				} else if (event.key === 'Home') {
+					nextIdx = 0
+				} else if (event.key === 'End') {
+					nextIdx = tabs.length - 1
+				}
+				if (nextIdx >= 0) {
+					if (typeof event.preventDefault === 'function') event.preventDefault()
+					setActiveTab(tabs[nextIdx].id)
+				}
+			}
+
 			return h('div', { style: styles.panelRoot, 'data-bunny-dashboard': 'session-panel' }, [
 				h('div', { key: 'header', style: styles.headerBar }, [
 					h('div', { key: 'pills', style: styles.pillRow }, [
@@ -1825,24 +1943,51 @@ window.__ModuleLoader__.load({
 						}, '×'),
 					])
 					: null,
+				warnings.length > 0
+					? h('div', {
+						key: 'warnings',
+						role: 'status',
+						'aria-live': 'polite',
+						'data-bunny-warnings': 'true',
+						style: {
+							...styles.notice,
+							borderColor: 'var(--dsw-alias-state-warn-primary, #c27803)',
+							color: 'var(--dsw-alias-state-warn-primary, #c27803)',
+						},
+					}, [
+						h('div', { key: 'wh', style: { fontWeight: 600, marginBottom: 2 } }, `${translate('warningsLabel')} (${warnings.length})`),
+						...warnings.slice(0, 5).map((w, i) =>
+							h('div', { key: `w-${i}`, style: { wordBreak: 'break-word' } }, `• ${w}`),
+						),
+					])
+					: null,
 				notice !== null
-					? h('div', { key: 'notice', role: 'status', style: styles.notice }, notice)
+					? h('div', { key: 'notice', role: 'status', 'aria-live': 'polite', style: styles.notice }, notice)
 					: null,
 				h('div', { key: 'tabs', role: 'tablist', style: styles.tabBar },
-					tabs.map((tab) => {
+					tabs.map((tab, index) => {
 						const selected = activeTab === tab.id
 						const label = tab.count > 0 ? `${tab.label} (${tab.count})` : tab.label
 						return h('button', {
 							key: tab.id,
+							id: `bunny-tab-${tab.id}`,
 							type: 'button',
 							role: 'tab',
+							tabIndex: selected ? 0 : -1,
 							'aria-selected': selected,
+							'aria-controls': `bunny-tabpanel-${tab.id}`,
 							style: selected ? { ...styles.tabBtn, ...styles.tabBtnActive } : styles.tabBtn,
 							onClick: () => setActiveTab(tab.id),
+							onKeyDown: (e) => onTabKeyDown(e, index),
 						}, label)
 					}),
 				),
-				h('div', { key: 'tabpanel', role: 'tabpanel' }, bodyNode),
+				h('div', {
+					key: 'tabpanel',
+					id: `bunny-tabpanel-${activeTab}`,
+					role: 'tabpanel',
+					'aria-labelledby': `bunny-tab-${activeTab}`,
+				}, bodyNode),
 			])
 		}
 
@@ -1861,9 +2006,11 @@ window.__ModuleLoader__.load({
 			['/bunny-approve-mcp <toolName> [note]', 'cmdApproveMcpDesc'],
 			['/bunny-approve-memory <memoryId> [approve|reject]', 'cmdApproveMemoryDesc'],
 			['/bunny-reconcile <opKey> <committed|failed|reset> [note]', 'cmdReconcileDesc'],
-			['/bunny-heartbeat [check|flush] [--json]', 'cmdHeartbeatDesc'],
+			['/bunny-heartbeat [check|flush] [--force] [--peek] [--json]', 'cmdHeartbeatDesc'],
 			['/bunny-approve-seat <ticketId> [approve|reject] [reason]', 'cmdApproveSeatDesc'],
 			['/bunny-memory-prune [--dry-run] [--scope <scope>] [--json]', 'cmdMemoryPruneDesc'],
+			['/bunny-verify [sessionId] [--json]', 'cmdVerifyDesc'],
+			['/bunny-hive-cancel <roomId> [reason] [--json]', 'cmdHiveCancelDesc'],
 		]
 
 		/**
@@ -1943,6 +2090,22 @@ window.__ModuleLoader__.load({
 			return DEFAULT_POLL_INTERVAL_MS
 		}
 
+		function resolveIdlePollIntervalMs(config, pollIntervalMs) {
+			if (pollIntervalMs <= 0) return 0
+			const raw = config && typeof config === 'object'
+				? (config.idlePollIntervalMs && typeof config.idlePollIntervalMs.get === 'function'
+					? config.idlePollIntervalMs.get()
+					: config.idlePollIntervalMs)
+				: undefined
+			if (typeof raw === 'number' && Number.isFinite(raw)) {
+				if (raw <= 0) return 0
+				return Math.max(10, Math.floor(raw))
+			}
+			return pollIntervalMs === DEFAULT_POLL_INTERVAL_MS
+				? DEFAULT_IDLE_POLL_INTERVAL_MS
+				: Math.max(pollIntervalMs * 3, 30)
+		}
+
 		function getActiveDocument() {
 			if (typeof window !== 'undefined' && window && typeof window === 'object' && window.document && typeof window.document === 'object') {
 				return window.document
@@ -1960,18 +2123,50 @@ window.__ModuleLoader__.load({
 
 		/**
 		 * Create a reference-counted per-`sessionId` reactive snapshot store shared by
-		 * `SessionDashboard` and `sessionPanelActivities` (`bunny-alerts`).
+		 * `SessionDashboard` (active 10s poll) and `sessionPanelActivities` (passive 30s poll).
 		 */
-		function createSessionStore({ fetchSessionStatus, pollIntervalMs, t }) {
+		function createSessionStore({ fetchSessionStatus, pollIntervalMs, idlePollIntervalMs, t }) {
 			const entries = new Map()
 			const MAX_IDLE_ENTRIES = 32
+			const effectiveIdleMs = typeof idlePollIntervalMs === 'number'
+				? idlePollIntervalMs
+				: (pollIntervalMs === DEFAULT_POLL_INTERVAL_MS ? DEFAULT_IDLE_POLL_INTERVAL_MS : pollIntervalMs * 3)
 			let storeDisposed = false
+
+			function getEffectivePollMs(entry) {
+				if (entry.listeners.size === 0) return 0
+				for (const mode of entry.listeners.values()) {
+					if (mode === 'active') return pollIntervalMs
+				}
+				return effectiveIdleMs
+			}
+
+			function syncEntryTimer(entry) {
+				const nextMs = getEffectivePollMs(entry)
+				if (nextMs === entry.currentPollMs) return
+				if (entry.timer !== null) {
+					clearInterval(entry.timer)
+					entry.timer = null
+				}
+				entry.currentPollMs = nextMs
+				if (nextMs > 0) {
+					entry.timer = setInterval(() => {
+						if (storeDisposed || entry.listeners.size === 0) return
+						if (isDocumentHidden()) return
+						void refresh(entry.sessionId)
+					}, nextMs)
+					if (entry.timer && typeof entry.timer.unref === 'function') {
+						entry.timer.unref()
+					}
+				}
+			}
 
 			function stopEntryRuntime(entry) {
 				if (entry.timer !== null) {
 					clearInterval(entry.timer)
 					entry.timer = null
 				}
+				entry.currentPollMs = 0
 				if (typeof entry.removeVisibilityListener === 'function') {
 					try {
 						entry.removeVisibilityListener()
@@ -2007,7 +2202,8 @@ window.__ModuleLoader__.load({
 						requestSeq: 0,
 						appliedSeq: 0,
 						inFlight: null,
-						listeners: new Set(),
+						listeners: new Map(),
+						currentPollMs: 0,
 						timer: null,
 						removeVisibilityListener: null,
 					}
@@ -2019,7 +2215,7 @@ window.__ModuleLoader__.load({
 
 			function notifyEntry(entry) {
 				if (storeDisposed || entry.listeners.size === 0) return
-				for (const listener of [...entry.listeners]) {
+				for (const listener of [...entry.listeners.keys()]) {
 					try {
 						listener()
 					} catch {
@@ -2090,16 +2286,7 @@ window.__ModuleLoader__.load({
 
 			function startEntryRuntime(entry) {
 				stopEntryRuntime(entry)
-				if (pollIntervalMs > 0) {
-					entry.timer = setInterval(() => {
-						if (storeDisposed || entry.listeners.size === 0) return
-						if (isDocumentHidden()) return
-						void refresh(entry.sessionId)
-					}, pollIntervalMs)
-					if (entry.timer && typeof entry.timer.unref === 'function') {
-						entry.timer.unref()
-					}
-				}
+				syncEntryTimer(entry)
 				const doc = getActiveDocument()
 				if (doc && typeof doc.addEventListener === 'function') {
 					const onVisibilityChange = () => {
@@ -2133,6 +2320,10 @@ window.__ModuleLoader__.load({
 					const entry = entries.get(String(sessionId))
 					return entry ? entry.revision : 0
 				},
+				getPollInterval(sessionId) {
+					const entry = entries.get(String(sessionId))
+					return entry ? entry.currentPollMs : 0
+				},
 				hasSubscribers(sessionId) {
 					const entry = entries.get(String(sessionId))
 					return Boolean(entry && entry.listeners.size > 0)
@@ -2142,18 +2333,21 @@ window.__ModuleLoader__.load({
 					if (entry) entry.hasFetched = false
 				},
 				refresh,
-				subscribe(sessionId, listener) {
+				subscribe(sessionId, listener, options) {
 					if (storeDisposed || typeof listener !== 'function') return () => {}
 					const key = String(sessionId)
+					const mode = options && options.mode === 'passive' ? 'passive' : 'active'
 					const entry = ensureEntry(key)
 					const wasEmpty = entry.listeners.size === 0
-					entry.listeners.add(listener)
+					entry.listeners.set(listener, mode)
 
 					if (wasEmpty) {
 						startEntryRuntime(entry)
 						if (!isDocumentHidden() && entry.inFlight === null) {
 							void refresh(key)
 						}
+					} else {
+						syncEntryTimer(entry)
 					}
 
 					let active = true
@@ -2163,6 +2357,8 @@ window.__ModuleLoader__.load({
 						entry.listeners.delete(listener)
 						if (entry.listeners.size === 0) {
 							stopEntryRuntime(entry)
+						} else {
+							syncEntryTimer(entry)
 						}
 					}
 				},
@@ -2186,10 +2382,11 @@ window.__ModuleLoader__.load({
 		 * per-session `conversation.session.panel.section` dashboard, and optional
 		 * `sessionPanelActivities` (`bunny-alerts`) Session Island integration.
 		 * @param ctx - client root context.
-		 * @param config - optional client plugin configuration (`{ pollIntervalMs }`).
+		 * @param config - optional client plugin configuration (`{ pollIntervalMs, idlePollIntervalMs }`).
 		 */
 		function apply(ctx, config) {
 			const pollIntervalMs = resolvePollIntervalMs(config)
+			const idlePollIntervalMs = resolveIdlePollIntervalMs(config, pollIntervalMs)
 
 			ctx.inject(['slots', 'locale'], (scope) => {
 				const t = scope.locale.bind(NS)
@@ -2231,6 +2428,7 @@ window.__ModuleLoader__.load({
 					const sessionStore = createSessionStore({
 						fetchSessionStatus,
 						pollIntervalMs,
+						idlePollIntervalMs,
 						t,
 					})
 
@@ -2301,6 +2499,21 @@ window.__ModuleLoader__.load({
 										data: res.ok ? tryParseJson(res.text) : null,
 									})
 								},
+								async verifySession(targetSessionId) {
+									const cmd = buildCommandLine('verify', {
+										sessionId: targetSessionId || sessionId,
+										json: true,
+									})
+									const res = await exec(sessionId, cmd)
+									return refreshAfterAction(sessionId, {
+										...res,
+										data: res.ok ? tryParseJson(res.text) : null,
+									})
+								},
+								async cancelHiveRoom(roomId, reason) {
+									const cmd = buildCommandLine('hive-cancel', { roomId, reason })
+									return refreshAfterAction(sessionId, await exec(sessionId, cmd))
+								},
 							}),
 						}, SessionDashboard))
 
@@ -2351,7 +2564,7 @@ window.__ModuleLoader__.load({
 													listener()
 												}
 											}
-											const unsubStore = sessionStore.subscribe(key, onChange)
+											const unsubStore = sessionStore.subscribe(key, onChange, { mode: 'passive' })
 											const unsubLocale = scope.locale && typeof scope.locale.subscribe === 'function'
 												? scope.locale.subscribe(onChange)
 												: null

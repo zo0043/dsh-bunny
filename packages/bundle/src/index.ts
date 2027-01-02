@@ -117,11 +117,11 @@ export const BUNDLE_PLUGINS: readonly BundlePluginEntry[] = Object.freeze([
 /**
  * Activate the `bunny-dashboard` Host plugin on a Cordis Context.
  *
- * Uses optional Fiber-safe `ctx.inject(['commands'], ...)` to register the 7
+ * Uses optional Fiber-safe `ctx.inject(['commands'], ...)` to register the 9
  * human-direct operator slash commands (`/bunny-status`, `/bunny-approve-mcp`,
  * `/bunny-approve-memory`, `/bunny-reconcile`, `/bunny-heartbeat`,
- * `/bunny-approve-seat`, `/bunny-memory-prune`) without blocking headless
- * profiles that omit `commands`.
+ * `/bunny-approve-seat`, `/bunny-memory-prune`, `/bunny-verify`,
+ * `/bunny-hive-cancel`) without blocking headless profiles that omit `commands`.
  */
 export function apply(
   ctx: BunnyDashboardContextLike,

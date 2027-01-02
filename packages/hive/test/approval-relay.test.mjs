@@ -81,6 +81,7 @@ describe('@dsh-bunny/hive — unified child approval relay', () => {
   it('suspends child pre-execute (never hitting ask), notifies Lead, and unblocks on hive_seat_approve allow-once', async () => {
     const { harness, lead, bashExecutions, getAskShortCircuitHits } = await setupHarness({
       approvalRelayTimeoutMs: 10_000,
+      escalateChildApprovalsToIm: true,
     })
     const ac = new AbortController()
 
@@ -193,6 +194,7 @@ describe('@dsh-bunny/hive — unified child approval relay', () => {
   it('denies execution and updates ticket status on hive_seat_approve deny', async () => {
     const { harness, lead, bashExecutions, getAskShortCircuitHits } = await setupHarness({
       approvalRelayTimeoutMs: 10_000,
+      escalateChildApprovalsToIm: true,
     })
     const ac = new AbortController()
 
@@ -259,6 +261,7 @@ describe('@dsh-bunny/hive — unified child approval relay', () => {
     const relayTimeout = volatile(60)
     const { harness, lead, bashExecutions, getAskShortCircuitHits } = await setupHarness({
       approvalRelayTimeoutMs: relayTimeout,
+      escalateChildApprovalsToIm: true,
     })
     const ac = new AbortController()
 
@@ -331,6 +334,7 @@ describe('@dsh-bunny/hive — unified child approval relay', () => {
   it('cancels pending ticket cleanly when child exec.signal aborts', async () => {
     const { harness, lead, bashExecutions } = await setupHarness({
       approvalRelayTimeoutMs: 30_000,
+      escalateChildApprovalsToIm: true,
     })
     const roomAc = new AbortController()
     const childToolAc = new AbortController()
@@ -453,6 +457,7 @@ describe('@dsh-bunny/hive — unified child approval relay', () => {
   it('preserves downstream monotonic tools.guard denials even after hive_seat_approve allow-once', async () => {
     const { harness, lead, bashExecutions } = await setupHarness({
       approvalRelayTimeoutMs: 10_000,
+      escalateChildApprovalsToIm: true,
     })
     const ac = new AbortController()
 
@@ -653,6 +658,7 @@ describe('@dsh-bunny/hive — unified child approval relay', () => {
   it('P0-2: uses steer + hive_seat_approve when wait:false, policy is never, or approval.request throws', async () => {
     const { harness, lead } = await setupHarness({
       approvalRelayTimeoutMs: 5_000,
+      escalateChildApprovalsToIm: true,
     })
     const ac = new AbortController()
     const httpPosts = []
@@ -850,6 +856,61 @@ describe('@dsh-bunny/hive — unified child approval relay', () => {
     await roomPromise
     assert.equal(childToolResult.isError, false)
     assert.equal(bashExecutions.length, 1)
+
+    await harness.ctx.dispose()
+  })
+
+  it('P1: fails fast on guaranteed approval relay deadlock when wait:true, native approval is unavailable/never, and escalateChildApprovalsToIm is false', async () => {
+    const { harness, lead, bashExecutions } = await setupHarness({
+      approvalRelayTimeoutMs: 120_000,
+      escalateChildApprovalsToIm: false,
+    })
+    const ac = new AbortController()
+
+    let childToolResult
+    harness.subagents.setRunner(async (_spec, childAgent) => {
+      childToolResult = await harness.tools.executeTool({
+        callId: 'child-deadlock-1',
+        name: 'bash',
+        agent: childAgent,
+        signal: ac.signal,
+        arguments: { command: 'npm test' },
+      })
+      return { output: [{ type: 'text', text: 'finished' }], stopReason: 'completed' }
+    })
+
+    const startedAt = Date.now()
+    const roomRes = await harness.tools.executeTool({
+      callId: 'split-deadlock-1',
+      name: 'hive_split_work',
+      agent: lead,
+      signal: ac.signal,
+      arguments: {
+        room_name: 'deadlock-fail-fast',
+        wait: true,
+        seats: [
+          {
+            seat_id: 'worker',
+            prompt: 'Run command',
+            allowed_tools: ['bash'],
+            approval_required_tools: ['bash'],
+          },
+        ],
+      },
+    })
+    const elapsedMs = Date.now() - startedAt
+
+    assert.equal(roomRes.isError, false)
+    assert.ok(elapsedMs < 2_000, `Expected fail-fast well under 120s, took ${elapsedMs}ms`)
+    assert.equal(bashExecutions.length, 0)
+    assert.equal(childToolResult.isError, true)
+    assert.equal(childToolResult.error.info?.code, 'BUNNY_SEAT_APPROVAL_DENIED')
+    assert.match(childToolResult.error.message, /failed fast/i)
+    assert.match(childToolResult.error.message, /escalateChildApprovalsToIm is false/i)
+
+    const room = harness.ctx.bunnyHive.getRoom(roomRes.value.roomId)
+    assert.equal(room.pendingApprovals.length, 1)
+    assert.equal(room.pendingApprovals[0].status, 'denied')
 
     await harness.ctx.dispose()
   })

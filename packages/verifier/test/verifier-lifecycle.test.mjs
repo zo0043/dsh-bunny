@@ -609,8 +609,12 @@ test('P0-6: bunnySteward.wasSteeredInTurn(sessionId, turn) === true skips verifi
   assert.equal(rawAgent.steeredMessages.length, 1)
   assert.equal(harness.ctx.bunnyVerifier.getReworkCount('sess-p0-6'), 1)
 
-  // agent/status 'idle' cleans up rework state cleanly even when agent.inbox is undefined
+  // agent/status 'idle' preserves reworkBySession when agent.inbox is undefined;
+  // session/disposed (or turn change) cleans it up cleanly.
   harness.ctx.emit('agent/status', { agent: agentWithoutInbox, status: 'idle' })
+  assert.equal(harness.ctx.bunnyVerifier.getReworkCount('sess-p0-6'), 1)
+
+  harness.ctx.emit('session/disposed', { id: 'sess-p0-6' })
   assert.equal(harness.ctx.bunnyVerifier.getReworkCount('sess-p0-6'), 0)
 
   await harness.ctx.dispose()
@@ -843,6 +847,105 @@ test('P1-4: nit-only findings pass with notes without silent rework under blocke
   assert.equal(mainAgent.steeredMessages.length, 3, 'Failed safety aspect must force fail-closed rework')
   assert.match(mainAgent.steeredMessages[2].content[0].text, /Failed aspects: safety/)
   assert.equal(harness.ctx.bunnyState.getLedger('sess-severity')?.verificationStatus, 'failed')
+
+  await harness.ctx.dispose()
+})
+
+test('P1 change tracking: shell calls trigger verification when workspaceChanges is absent, and recordExternalMutation marks Lead session dirty', async () => {
+  // 1. Without workspaceChanges service: bash tool call triggers verification in on-workspace-changes mode
+  const harness = await setupHarness({ mode: 'on-workspace-changes' })
+  const origGet = harness.ctx.get.bind(harness.ctx)
+  harness.ctx.get = name => (name === 'workspaceChanges' ? undefined : origGet(name))
+
+  const leadAgent = harness.agents.createMockAgent({ header: { id: 'sess-shell-nows' } })
+
+  let verifierCalls = 0
+  harness.agents.setMessageHandler((agent) => {
+    if (agent.id === leadAgent.id) return undefined
+    verifierCalls += 1
+    return JSON.stringify({ passed: true, aspects: { completeness: true, correctness: true, safety: true }, findings: [] })
+  })
+
+  await harness.tools.executeTool({
+    callId: 'b1',
+    name: 'bash',
+    arguments: { command: 'echo hi > out.txt' },
+    agent: leadAgent,
+    signal: new AbortController().signal,
+  })
+
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: leadAgent,
+    turn: 1,
+    signal: new AbortController().signal,
+  })
+  assert.equal(verifierCalls, 1, 'bash call without workspaceChanges must trigger verification')
+
+  // Reset via idle, then test recordExternalMutation onto Lead session
+  harness.ctx.emit('agent/status', { agent: leadAgent, status: 'idle' })
+  harness.ctx.bunnyVerifier.recordExternalMutation('sess-shell-nows', ['src/child-output.ts'])
+
+  await harness.ctx.serial('agent/turn-stopping', {
+    agent: leadAgent,
+    turn: 2,
+    signal: new AbortController().signal,
+  })
+  assert.equal(verifierCalls, 2, 'recordExternalMutation must trigger verification on Lead session')
+
+  await harness.ctx.dispose()
+})
+
+test('P2 error handling & runner: verifyAgentTurn with updateLedger=true records failed on throw, and waitForAgentIdle guards pre-start idle', async () => {
+  const harness = await setupHarness({ mode: 'manual' })
+  const mainAgent = harness.agents.createMockAgent({ header: { id: 'sess-p2-err' } })
+
+  // 1. Throw during Step-2 ephemeral agent creation -> updateLedger=true must record 'failed'
+  const origCreate = harness.agents.create.bind(harness.agents)
+  harness.agents.create = async () => {
+    throw new Error('ephemeral creation boom')
+  }
+
+  await assert.rejects(
+    () => harness.ctx.bunnyVerifier.verifyAgentTurn(mainAgent, 1, undefined, { updateLedger: true }),
+    /ephemeral creation boom/,
+  )
+  const ledger = harness.ctx.bunnyState.getLedger('sess-p2-err')
+  assert.equal(ledger?.verificationStatus, 'failed')
+  assert.match(ledger?.verificationDetails ?? '', /ephemeral creation boom/)
+
+  // 2. waitForAgentIdle guards against pre-start immediate idle resolution on followup()
+  harness.agents.create = async (opts) => {
+    const handle = await origCreate(opts)
+    const child = handle.agent
+    // Remove prompt() so runEphemeralVerifier uses followup() + waitForAgentIdle()
+    delete child.prompt
+    let preStartIdle = true
+    let resolveRun
+    const runDone = new Promise((resolve) => {
+      resolveRun = resolve
+    })
+    child.whenIdle = () => (preStartIdle ? Promise.resolve() : runDone)
+    child.followup = () => {
+      // Agent transitions to running on next microtask, then completes after 10ms
+      queueMicrotask(() => {
+        preStartIdle = false
+        setTimeout(() => {
+          child.session.append('assistant/message', {
+            message: {
+              role: 'assistant',
+              content: [{ type: 'text', text: JSON.stringify({ passed: true, aspects: { completeness: true, correctness: true, safety: true }, findings: [] }) }],
+            },
+          })
+          resolveRun()
+        }, 10)
+      })
+    }
+    return handle
+  }
+
+  const verdict = await harness.ctx.bunnyVerifier.verifyAgentTurn(mainAgent, 2, undefined, { updateLedger: true })
+  assert.equal(verdict.passed, true)
+  assert.equal(harness.ctx.bunnyState.getLedger('sess-p2-err')?.verificationStatus, 'passed')
 
   await harness.ctx.dispose()
 })

@@ -12,6 +12,7 @@ import {
   inject,
   name,
   readConfig,
+  STEWARD_POLICY_CONTEXT_NAME,
   STEWARD_SECTION_NAME,
   STEWARD_SECTION_RETIREMENT,
 } from '../dist/index.js'
@@ -167,19 +168,28 @@ test('registers bunny:steward prompt section, bunnySteward service, optional set
   const renderedInitial = harness.systemPrompt.renderSections()
   assert.match(renderedInitial, /bunny_ledger_update/)
   assert.match(renderedInitial, /planStep/)
-  assert.match(renderedInitial, /Always-On execution is active/)
-  assert.match(renderedInitial, /policy: `guarded`/)
 
-  // Volatile live update reflects immediately on next render
+  const policyCtx = harness.systemPrompt.getContexts().find(c => c.name === STEWARD_POLICY_CONTEXT_NAME)
+  assert.ok(policyCtx, 'bunny:steward-policy context must be registered')
+  const renderedCtxInitial = harness.systemPrompt.renderContexts()
+  assert.match(renderedCtxInitial, /alwaysOn: `true`/)
+  assert.match(renderedCtxInitial, /inboxPolicy: `guarded`/)
+  assert.match(renderedCtxInitial, /outboxDefaultLevel: `L1`/)
+  assert.match(renderedCtxInitial, /requireVerificationBeforeOutboxDeliverable: `true`/)
+
+  // Volatile live update keeps section byte-identical (KV cache stability) and updates context immediately
   alwaysOnHandle.set(false)
   inboxPolicyHandle.set('strict')
   const renderedUpdated = harness.systemPrompt.renderSections()
-  assert.match(renderedUpdated, /Always-On auto-nudging is currently paused/)
-  assert.match(renderedUpdated, /policy: `strict`/)
+  assert.equal(renderedUpdated, renderedInitial, 'bunny:steward section must remain static across volatile config changes')
+  const renderedCtxUpdated = harness.systemPrompt.renderContexts()
+  assert.match(renderedCtxUpdated, /alwaysOn: `false`/)
+  assert.match(renderedCtxUpdated, /inboxPolicy: `strict`/)
 
-  // Clean disposal removes all listeners and prompt sections
+  // Clean disposal removes all listeners, prompt sections, and contexts
   await harness.ctx.dispose()
   assert.equal(harness.systemPrompt.getSections().find(s => s.name === STEWARD_SECTION_NAME), undefined)
+  assert.equal(harness.systemPrompt.getContexts().find(c => c.name === STEWARD_POLICY_CONTEXT_NAME), undefined)
   assert.equal(harness.ctx.listenerCount('agent/pre-step'), 0)
   assert.equal(harness.ctx.listenerCount('tools/pre-execute'), 0)
   assert.equal(harness.ctx.listenerCount('agent/turn-stopping'), 0)

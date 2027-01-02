@@ -78,8 +78,13 @@ test('plugin exports metadata, volatile Schemastery Config (volatileForm parity)
     'intervalMs',
     'maxInterruptionsPerHour',
     'quietHours',
+    'quietHoursTimezone',
     'allowCriticalDuringQuietHours',
     'deliverToIm',
+    'targetSessionId',
+    'targetChatKey',
+    'maxDigestEntries',
+    'digestTtlMs',
   ]
   assert.equal(Config.type, 'object')
   assert.deepEqual(Object.keys(Config.dict ?? {}), expectedFields)
@@ -112,6 +117,7 @@ test('plugin exports metadata, volatile Schemastery Config (volatileForm parity)
       deliverToIm: true,
     }),
     {
+      ...DEFAULT_CONFIG,
       enabled: false,
       intervalMs: 0,
       maxInterruptionsPerHour: 0,
@@ -744,8 +750,13 @@ test('passes real DSH volatileForm, defineDomain, assertToolDefinition, assertOb
         'intervalMs',
         'maxInterruptionsPerHour',
         'quietHours',
+        'quietHoursTimezone',
         'allowCriticalDuringQuietHours',
         'deliverToIm',
+        'targetSessionId',
+        'targetChatKey',
+        'maxDigestEntries',
+        'digestTtlMs',
       ]);
 
       // 2. defineDomain(bunnyHeartbeatDomainSpec)
@@ -1266,6 +1277,155 @@ test('P1.2: emits zero disk writes (0 domain/changed) across repeated all-clear 
   assert.equal(heartbeatWrites.length, 4, 'expected 0 writes after returning to steady all-clear state')
 
   await harness.ctx.dispose()
+})
+
+test('P1: autonomous background ticks pass targetSessionId/targetChatKey (and discover sessions) for Work Ledger checks & IM delivery', async () => {
+  // 1. Explicit targetSessionId & targetChatKey
+  const harness1 = createFullMockHarness()
+  const imMessages1 = []
+  harness1.ctx.provide('im', {
+    async sendMarkdown(chatKey, text, options) {
+      imMessages1.push({ chatKey, text, options })
+      return { status: 'sent' }
+    },
+  })
+  harness1.ctx.provide('bunnyState', {
+    getLedger(sessionId) {
+      if (sessionId === 'lead-explicit') {
+        return {
+          blockers: ['CI failing'],
+          verificationStatus: 'failed',
+          verificationDetails: 'exit 1',
+        }
+      }
+      return undefined
+    },
+  })
+
+  await apply(harness1.ctx, {
+    intervalMs: 40,
+    deliverToIm: true,
+    targetSessionId: 'lead-explicit',
+    targetChatKey: 'im-room-42',
+  })
+  const hb1 = harness1.ctx.get('bunnyHeartbeat')
+  hb1.registerCheck('crit-tick', () => [{
+    id: 'crit-tick-1',
+    category: 'outbound_reconcile',
+    severity: 'critical',
+    source: 'test',
+    summary: 'Critical alert on autonomous tick',
+  }])
+
+  await new Promise(resolve => setTimeout(resolve, 110))
+  assert.ok(imMessages1.length >= 1, 'expected autonomous tick to deliver IM alert')
+  assert.equal(imMessages1[0].chatKey, 'im-room-42')
+  assert.equal(imMessages1[0].options?.session, 'lead-explicit')
+  assert.ok(hb1.listDigests().length === 0, 'critical item passed gate and was not queued')
+  await harness1.ctx.dispose()
+
+  // 2. Omitting targetSessionId discovers active top-level session from ctx.get('sessions')
+  const harness2 = createFullMockHarness()
+  const seenSessionIds = []
+  const leadSession = harness2.sessions.create({ id: 'lead-discovered', delegationDepth: 0 })
+  assert.ok(leadSession)
+  harness2.ctx.provide('bunnyState', {
+    getLedger(sessionId) {
+      seenSessionIds.push(sessionId)
+      return { blockers: ['Waiting for review'], verificationStatus: 'unverified' }
+    },
+  })
+
+  await apply(harness2.ctx, {
+    intervalMs: 40,
+    deliverToIm: false,
+  })
+  await new Promise(resolve => setTimeout(resolve, 110))
+  assert.ok(seenSessionIds.includes('lead-discovered'), 'expected periodic tick to discover session from ctx.get("sessions")')
+  await harness2.ctx.dispose()
+})
+
+test('P1: emits bunny-heartbeat/interrupt event and updates getLastInterrupt/lastInterrupt when gate passes with deliverToIm=false', async () => {
+  const harness = createFullMockHarness()
+  const emitted = []
+  harness.ctx.on('bunny-heartbeat/interrupt', (payload) => {
+    emitted.push(payload)
+  })
+
+  await apply(harness.ctx, { deliverToIm: false })
+  const hb = harness.ctx.get('bunnyHeartbeat')
+  assert.equal(hb.getLastInterrupt(), undefined)
+  assert.equal(hb.lastInterrupt, undefined)
+
+  hb.registerCheck('in-app-crit', () => [{
+    id: 'in-app-1',
+    category: 'mcp_security',
+    severity: 'critical',
+    source: 'test',
+    summary: 'In-app critical alert',
+  }])
+
+  const res = await hb.runCheck({ sessionId: 'sess-in-app', now: 1_700_000_000_000 })
+  assert.equal(res.action, 'interrupt')
+  assert.equal(res.imDelivered, false)
+  assert.equal(emitted.length, 1)
+  assert.equal(emitted[0].snapshotHash, res.snapshotHash)
+  assert.equal(emitted[0].maxSeverity, 'critical')
+  assert.equal(emitted[0].sessionId, 'sess-in-app')
+  assert.equal(emitted[0].imDelivered, false)
+  assert.deepEqual(hb.getLastInterrupt(), emitted[0])
+  assert.deepEqual(hb.lastInterrupt, emitted[0])
+
+  await harness.ctx.dispose()
+})
+
+test('P2: enforces maxDigestEntries cap and digestTtlMs eviction, quietHoursTimezone IANA evaluation, and registerCheck closed guard', async () => {
+  // 1. quietHoursTimezone (IANA timezone)
+  // 2027-01-02T14:30:00Z is 22:30 in Asia/Singapore (UTC+8) and 09:30 in America/New_York (UTC-5)
+  const utcMoment = Date.UTC(2027, 0, 2, 14, 30, 0)
+  assert.equal(isWithinQuietHours('22:00-08:00', utcMoment, 'Asia/Singapore'), true)
+  assert.equal(isWithinQuietHours('22:00-08:00', utcMoment, 'America/New_York'), false)
+
+  // 2. maxDigestEntries & digestTtlMs eviction
+  const harness = createFullMockHarness()
+  await apply(harness.ctx, {
+    maxInterruptionsPerHour: 0,
+    maxDigestEntries: 2,
+    digestTtlMs: 1_000,
+  })
+  const hb = harness.ctx.get('bunnyHeartbeat')
+
+  let batch = [
+    { id: 'd1', category: 'ledger_attention', severity: 'low', source: 't', summary: 'First' },
+  ]
+  hb.registerCheck('cap-test', () => batch)
+
+  await hb.runCheck({ now: 1_000 })
+  assert.equal(hb.listDigests().length, 1)
+
+  // At now = 1_500: add d2 and d3 (total 3 > maxDigestEntries=2 -> oldest d1 evicted, d2 & d3 kept)
+  batch = [
+    { id: 'd2', category: 'ledger_attention', severity: 'normal', source: 't', summary: 'Second' },
+    { id: 'd3', category: 'ledger_attention', severity: 'high', source: 't', summary: 'Third' },
+  ]
+  const capRes = await hb.runCheck({ now: 1_500 })
+  assert.equal(capRes.queuedDigestCount, 2)
+  assert.deepEqual(hb.listDigests().map(d => d.id), ['d3', 'd2'])
+
+  // At now = 3_000 (> 1_500 + digestTtlMs=1_000): d2 & d3 expire, only d4 remains
+  batch = [
+    { id: 'd4', category: 'ledger_attention', severity: 'normal', source: 't', summary: 'Fourth' },
+  ]
+  const ttlRes = await hb.runCheck({ now: 3_000 })
+  assert.equal(ttlRes.queuedDigestCount, 1)
+  assert.deepEqual(hb.listDigests().map(d => d.id), ['d4'])
+
+  // 3. closed guard in registerCheck
+  await harness.ctx.dispose()
+  const postDisposeUnreg = hb.registerCheck('after-close', () => [])
+  assert.equal(typeof postDisposeUnreg, 'function')
+  postDisposeUnreg()
+  assert.equal(hb.getStatus().registeredCheckCount, 0)
 })
 
 
